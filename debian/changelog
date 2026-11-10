@@ -1,0 +1,12 @@
+chia-plot-vault (0.1.0) trixie; urgency=medium
+
+  * Initial release of chia-plot-vault management package:
+    - chia-vault-setup: hardware-verified tuned ext4 formatting, chattr +i
+      mountpoint protection, resilient systemd .mount generation, and
+      single-drive loss verification.
+    - chia-vault-migrate: multi-stream zero-downtime plot migration with
+      atomic renames, free-space safety floor, and Chia harvester cleanup.
+    - chia-vault-ctl: vault status, live hot-add/hot-remove branch control,
+      and post-migration ZFS dataset reclamation.
+
+ -- Matthew Kennedy <mattkenn4545@gmail.com>  Mon, 09 Nov 2026 17:58:00 -0800

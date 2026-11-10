@@ -1,0 +1,14 @@
+[Unit]
+Description=Chia Plot Vault Single Namespace (mergerfs)
+Wants=@DISK_UNITS@
+After=@DISK_UNITS@
+
+[Mount]
+What=@DISK_MOUNT_BASE@/disk*/plots
+Where=@VAULT_MOUNT@
+Type=mergerfs
+Options=@MERGERFS_OPTIONS@
+TimeoutSec=15
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,22 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "purge" ]; then
+    if command -v deb-systemd-invoke >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+        deb-systemd-invoke stop mnt-plots.mount >/dev/null 2>&1 || true
+    fi
+    rm -f /etc/systemd/system/mnt-plots.mount
+    rm -f /etc/systemd/system/multi-user.target.wants/mnt-plots.mount
+    for u in /etc/systemd/system/mnt-plot\\x2ddisks-disk*.mount; do
+        [ -e "$u" ] || continue
+        uname="$(basename "$u")"
+        if command -v deb-systemd-invoke >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+            deb-systemd-invoke stop "$uname" >/dev/null 2>&1 || true
+        fi
+        rm -f "$u" "/etc/systemd/system/multi-user.target.wants/$uname"
+    done
+fi
+
+#DEBHELPER#
+
+exit 0

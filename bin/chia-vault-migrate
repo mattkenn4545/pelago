@@ -1,0 +1,255 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ==============================================================================
+# chia-vault-migrate — Zero-downtime Chia plot migration into /mnt/plots
+# Runs unprivileged as VAULT_USER (vaultuser)
+# ==============================================================================
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONF_FILE="${CHIA_VAULT_CONF:-/etc/chia-plot-vault/vault.conf}"
+if [[ ! -f "${CONF_FILE}" && -f "${SCRIPT_DIR}/../etc/chia-plot-vault/vault.conf" ]]; then
+  CONF_FILE="${SCRIPT_DIR}/../etc/chia-plot-vault/vault.conf"
+fi
+if [[ ! -f "${CONF_FILE}" ]]; then
+  echo "ERROR: Configuration file not found: ${CONF_FILE}" >&2
+  exit 1
+fi
+# shellcheck source=/dev/null
+source "${CONF_FILE}"
+
+STATE_DIR="${XDG_STATE_HOME:-${HOME}/.local/state}/chia-plot-vault"
+mkdir -p "${STATE_DIR}"
+LOG_FILE="${STATE_DIR}/migration.log"
+LOCK_FILE="/tmp/chia-plot-migration-${UID}.lock"
+MIN_AVAIL_BYTES=$(( MIN_FREE_GIB * 1024 * 1024 * 1024 ))
+
+usage() {
+  cat <<EOF
+Usage: chia-vault-migrate [--start-background | --status | --help]
+
+Drains finalized .plot files from MIGRATION_SOURCES in ${CONF_FILE}
+into ${VAULT_MOUNT} using hidden temp files + atomic rename + --remove-source-files.
+
+Options:
+  --start-background   Launch inside a detached screen session ('chia-migration')
+  --status             Display active migration session status and recent logs
+  --help, -h           Show this help text
+EOF
+}
+
+case "${1:-}" in
+  --help|-h)
+    usage
+    exit 0
+    ;;
+  --status)
+    if screen -list | grep -q "\.chia-migration[[:space:]]"; then
+      echo "Migration screen session 'chia-migration' is RUNNING."
+    else
+      echo "No 'chia-migration' screen session is currently running."
+    fi
+    echo "Log file: ${LOG_FILE}"
+    if [[ -f "${LOG_FILE}" ]]; then
+      echo "--- Recent log entries ---"
+      tail -n 15 "${LOG_FILE}"
+    fi
+    exit 0
+    ;;
+  --start-background)
+    if screen -list | grep -q "\.chia-migration[[:space:]]"; then
+      echo "Migration screen session 'chia-migration' is already running."
+      echo "Attach with: screen -r chia-migration   |   Tail log: tail -f ${LOG_FILE}"
+      exit 0
+    fi
+    screen -dmS chia-migration "${BASH_SOURCE[0]}"
+    sleep 1
+    echo "Started background migration in screen session 'chia-migration'."
+    echo "  View live log:    tail -f ${LOG_FILE}"
+    echo "  Check status:     chia-vault-migrate --status"
+    echo "  Attach session:   screen -r chia-migration"
+    exit 0
+    ;;
+  "")
+    ;;
+  *)
+    echo "Unknown argument: $1" >&2
+    usage >&2
+    exit 1
+    ;;
+esac
+
+fstype="$(findmnt -rn -o FSTYPE "${VAULT_MOUNT}" 2>/dev/null || true)"
+if [[ "${fstype}" != "fuse.mergerfs" ]]; then
+  echo "ERROR: ${VAULT_MOUNT} is not mounted as fuse.mergerfs (got '${fstype}'). Run 'sudo chia-vault-setup' first." >&2
+  exit 1
+fi
+
+exec 9>"${LOCK_FILE}"
+if ! flock -n 9; then
+  echo "Another instance of chia-vault-migrate is already running." >&2
+  exit 1
+fi
+
+log() {
+  local msg="[$(date '+%Y-%m-%d %H:%M:%S')] $*"
+  echo "${msg}" | tee -a "${LOG_FILE}"
+}
+
+check_space() {
+  local needed_bytes="$1"
+  local avail_bytes
+  avail_bytes="$(df -PB1 "${VAULT_MOUNT}" | awk 'NR==2 {print $4}')"
+  if (( avail_bytes < needed_bytes || avail_bytes < MIN_AVAIL_BYTES )); then
+    return 1
+  fi
+  return 0
+}
+
+migrate_single_file() {
+  local worker_tag="$1"
+  local src_file="$2"
+
+  [[ -f "${src_file}" ]] || return 0
+  [[ "${src_file}" == *.plot ]] || return 0
+
+  local base_name
+  base_name="$(basename "${src_file}")"
+  local per_file_lock="/tmp/chia-mig-${base_name}.lock"
+
+  (
+    exec 8>"${per_file_lock}"
+    flock -n 8 || exit 11
+
+    if [[ ! -f "${src_file}" ]]; then
+      rm -f "${per_file_lock}" 2>/dev/null || true
+      exit 11
+    fi
+    local fsize
+    fsize="$(stat -c '%s' "${src_file}" 2>/dev/null || echo 0)"
+    if (( fsize == 0 )); then
+      rm -f "${per_file_lock}" 2>/dev/null || true
+      exit 11
+    fi
+
+    if ! check_space "$(( fsize + 2 * 1024 * 1024 * 1024 ))"; then
+      log "[${worker_tag}] STOP: ${VAULT_MOUNT} reached capacity (<${MIN_FREE_GIB} GiB free). Skipping ${base_name}."
+      exit 42
+    fi
+
+    log "[${worker_tag}] START: ${src_file} ($(( fsize / 1024 / 1024 / 1024 )) GiB) -> ${VAULT_MOUNT}/"
+    local t0
+    t0="$(date +%s)"
+    rsync -a --remove-source-files "${src_file}" "${VAULT_MOUNT}/"
+    local t1
+    t1="$(date +%s)"
+    local elapsed=$(( t1 - t0 ))
+    (( elapsed == 0 )) && elapsed=1
+    local mbps=$(( (fsize / 1024 / 1024) / elapsed ))
+    log "[${worker_tag}] DONE:  ${base_name} in ${elapsed}s (~${mbps} MiB/s)"
+    rm -f "${per_file_lock}" 2>/dev/null || true
+  )
+  return $?
+}
+
+worker_loop() {
+  local worker_tag="$1"
+  local src_dir="$2"
+
+  if [[ ! -d "${src_dir}" ]]; then
+    log "[${worker_tag}] Source directory ${src_dir} does not exist; skipping."
+    return 0
+  fi
+
+  log "[${worker_tag}] Worker started for ${src_dir}"
+  while true; do
+    shopt -s nullglob
+    local plots=( "${src_dir}"/*.plot )
+    shopt -u nullglob
+
+    if (( ${#plots[@]} == 0 )); then
+      log "[${worker_tag}] No finalized .plot files remaining in ${src_dir}."
+      break
+    fi
+
+    local progressed=0
+    for pf in "${plots[@]}"; do
+      [[ -f "${pf}" ]] || continue
+      local rc=0
+      migrate_single_file "${worker_tag}" "${pf}" || rc=$?
+      if (( rc == 0 )); then
+        progressed=1
+      elif (( rc == 11 )); then
+        continue
+      elif (( rc == 42 )); then
+        log "[${worker_tag}] Exiting worker cleanly due to vault capacity limit."
+        return 0
+      else
+        log "[${worker_tag}] ERROR (rc=${rc}) migrating ${pf}; will retry."
+      fi
+    done
+
+    (( progressed == 0 )) && sleep 5
+  done
+}
+
+maybe_remove_chia_plot_dir() {
+  local dir="$1"
+  [[ -d "${dir}" ]] || return 0
+
+  shopt -s nullglob
+  local rem_plots=( "${dir}"/*.plot )
+  local rem_tmps=( "${dir}"/*.tmp )
+  shopt -u nullglob
+
+  if (( ${#rem_plots[@]} == 0 && ${#rem_tmps[@]} == 0 )); then
+    if pgrep -af bladebit | grep -Fq " ${dir}"; then
+      log "[CLEANUP] Skipping 'chia plots remove -d ${dir}' because BladeBit is still targeting ${dir}."
+      return 0
+    fi
+    if [[ -x "${CHIA_BIN}" ]]; then
+      log "[CLEANUP] ${dir} is empty; removing from Chia harvester plot_directories..."
+      "${CHIA_BIN}" plots remove -d "${dir}" >>"${LOG_FILE}" 2>&1 || true
+      log "[CLEANUP] Removed ${dir} from Chia config.yaml."
+    fi
+  else
+    log "[CLEANUP] Keeping ${dir} in Chia config (${#rem_plots[@]} .plot files, ${#rem_tmps[@]} .tmp files remain)."
+  fi
+}
+
+log "=================================================================="
+log "Starting Chia Plot Vault Migration -> ${VAULT_MOUNT}"
+for src_spec in "${MIGRATION_SOURCES[@]}"; do
+  sdir="${src_spec%:*}"
+  if [[ -d "${sdir}" ]]; then
+    log "Initial ${sdir} count: $(find "${sdir}" -maxdepth 1 -name '*.plot' | wc -l) plots"
+  fi
+done
+log "=================================================================="
+
+WORKER_PIDS=()
+for src_spec in "${MIGRATION_SOURCES[@]}"; do
+  sdir="${src_spec%:*}"
+  streams="${src_spec##*:}"
+  tag_base="$(basename "$(dirname "${sdir}")")-$(basename "${sdir}")"
+  for (( i = 1; i <= streams; i++ )); do
+    worker_loop "${tag_base}-${i}" "${sdir}" &
+    WORKER_PIDS+=("$!")
+    sleep 1
+  done
+done
+
+for pid in "${WORKER_PIDS[@]}"; do
+  wait "${pid}" || true
+done
+
+for src_spec in "${MIGRATION_SOURCES[@]}"; do
+  sdir="${src_spec%:*}"
+  maybe_remove_chia_plot_dir "${sdir}"
+done
+
+log "=================================================================="
+log "Migration pass finished."
+log "Vault (${VAULT_MOUNT}) total plots: $(find "${VAULT_MOUNT}" -maxdepth 1 -name '*.plot' | wc -l)"
+log "Run 'chia-vault-ctl status' to inspect."
+log "=================================================================="

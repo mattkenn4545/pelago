@@ -1,0 +1,28 @@
+_chia_vault_ctl() {
+  local cur prev
+  COMPREPLY=()
+  cur="${COMP_WORDS[COMP_CWORD]}"
+  prev="${COMP_WORDS[COMP_CWORD-1]}"
+
+  if [[ "${COMP_CWORD}" -eq 1 ]]; then
+    mapfile -t COMPREPLY < <(compgen -W "status hot-remove hot-add reclaim-zfs help" -- "${cur}")
+    return 0
+  fi
+
+  if [[ "${prev}" == "hot-remove" || "${prev}" == "hot-add" ]]; then
+    local disks=""
+    if [[ -d /mnt/plot-disks ]]; then
+      disks="$(find /mnt/plot-disks -mindepth 1 -maxdepth 1 -type d -printf '%f ' 2>/dev/null)"
+    fi
+    mapfile -t COMPREPLY < <(compgen -W "${disks}" -- "${cur}")
+    return 0
+  fi
+}
+
+_chia_vault_migrate() {
+  local cur="${COMP_WORDS[COMP_CWORD]}"
+  mapfile -t COMPREPLY < <(compgen -W "--start-background --status --help" -- "${cur}")
+}
+
+complete -F _chia_vault_ctl chia-vault-ctl
+complete -F _chia_vault_migrate chia-vault-migrate

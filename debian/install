@@ -1,0 +1,7 @@
+bin/chia-vault-ctl usr/bin/
+bin/chia-vault-migrate usr/bin/
+sbin/chia-vault-setup usr/sbin/
+etc/chia-plot-vault/vault.conf etc/chia-plot-vault/
+systemd/disk.mount.in usr/share/chia-plot-vault/systemd/
+systemd/vault.mount.in usr/share/chia-plot-vault/systemd/
+completions/chia-vault-ctl usr/share/bash-completion/completions/

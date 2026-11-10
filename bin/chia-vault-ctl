@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ==============================================================================
+# chia-vault-ctl — Status, hot-plug drive lifecycle, and ZFS cleanup helper
+# ==============================================================================
+
+export PATH="/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONF_FILE="${CHIA_VAULT_CONF:-/etc/chia-plot-vault/vault.conf}"
+if [[ ! -f "${CONF_FILE}" && -f "${SCRIPT_DIR}/../etc/chia-plot-vault/vault.conf" ]]; then
+  CONF_FILE="${SCRIPT_DIR}/../etc/chia-plot-vault/vault.conf"
+fi
+if [[ ! -f "${CONF_FILE}" ]]; then
+  echo "ERROR: Configuration file not found: ${CONF_FILE}" >&2
+  exit 1
+fi
+# shellcheck source=/dev/null
+source "${CONF_FILE}"
+
+STATE_DIR="/home/${VAULT_USER}/.local/state/chia-plot-vault"
+LOG_FILE="${STATE_DIR}/migration.log"
+
+usage() {
+  cat <<EOF
+Usage:
+  chia-vault-ctl status
+  sudo chia-vault-ctl hot-remove <disk01|disk02|disk03|...>
+  sudo chia-vault-ctl hot-add    <disk01|disk02|disk03|...>
+  sudo chia-vault-ctl reclaim-zfs
+EOF
+}
+
+cmd="${1:-status}"
+
+case "${cmd}" in
+  --help|-h|help)
+    usage
+    ;;
+
+  status)
+    echo "=== Unified Vault (${VAULT_MOUNT}) ==="
+    if findmnt -rn "${VAULT_MOUNT}" >/dev/null 2>&1; then
+      df -h "${VAULT_MOUNT}"
+      branches="$(getfattr --only-values -n user.mergerfs.srcmounts "${VAULT_MOUNT}/.mergerfs" 2>/dev/null || true)"
+      echo "Active mergerfs branches: ${branches}"
+      echo "Total .plot files in ${VAULT_MOUNT}: $(find "${VAULT_MOUNT}" -maxdepth 1 -name '*.plot' 2>/dev/null | wc -l)"
+    else
+      echo "${VAULT_MOUNT} is NOT currently mounted."
+    fi
+
+    echo ""
+    echo "=== Per-Drive Breakdown (${DISK_MOUNT_BASE}) ==="
+    shopt -s nullglob
+    disk_dirs=( "${DISK_MOUNT_BASE}"/disk* )
+    shopt -u nullglob
+    if (( ${#disk_dirs[@]} == 0 )); then
+      echo "  (no disk mountpoints initialized yet — run 'sudo chia-vault-setup')"
+    else
+      for d in "${disk_dirs[@]}"; do
+        if findmnt -rn "${d}" >/dev/null 2>&1; then
+          cnt="$(find "${d}/plots" -maxdepth 1 -name '*.plot' 2>/dev/null | wc -l)"
+          avail="$(df -h "${d}" | awk 'NR==2 {print $4 " free / " $2 " total (" $5 " used)"}')"
+          echo "  $(basename "${d}"): ONLINE  | ${cnt} plots | ${avail}"
+        else
+          echo "  $(basename "${d}"): OFFLINE (unmounted)"
+        fi
+      done
+    fi
+
+    echo ""
+    echo "=== Legacy Migration Sources ==="
+    for src_spec in "${MIGRATION_SOURCES[@]}"; do
+      src="${src_spec%:*}"
+      if [[ -d "${src}" ]]; then
+        pcnt="$(find "${src}" -maxdepth 1 -name '*.plot' 2>/dev/null | wc -l)"
+        tcnt="$(find "${src}" -maxdepth 1 -name '*.tmp' 2>/dev/null | wc -l)"
+        echo "  ${src}: ${pcnt} .plot files, ${tcnt} .tmp files"
+      else
+        echo "  ${src}: (removed)"
+      fi
+    done
+
+    if pgrep -f "chia-vault-migrate" >/dev/null 2>&1 && [[ "${cmd}" == "status" ]]; then
+      if screen -list 2>/dev/null | grep -q "\.chia-migration[[:space:]]"; then
+        echo ""
+        echo "=== Active Migration ==="
+        echo "Screen session 'chia-migration' is RUNNING. Recent log entries:"
+        tail -n 8 "${LOG_FILE}" 2>/dev/null || true
+      fi
+    fi
+    ;;
+
+  hot-remove)
+    disk_name="${2:-}"
+    if [[ -z "${disk_name}" || "${EUID}" -ne 0 ]]; then
+      echo "Usage: sudo chia-vault-ctl hot-remove <disk01|disk02|...>" >&2
+      exit 1
+    fi
+    branch="${DISK_MOUNT_BASE}/${disk_name}/plots"
+    echo "Removing branch ${branch} live from ${VAULT_MOUNT}..."
+    setfattr -n user.mergerfs.srcmounts -v "-${branch}" "${VAULT_MOUNT}/.mergerfs"
+    escaped_unit="$(systemd-escape -p --suffix=mount "${DISK_MOUNT_BASE}/${disk_name}")"
+    systemctl stop "${escaped_unit}" || umount -l "${DISK_MOUNT_BASE}/${disk_name}"
+    echo "Disk ${disk_name} safely detached and unmounted. Active branches:"
+    getfattr --only-values -n user.mergerfs.srcmounts "${VAULT_MOUNT}/.mergerfs"
+    echo ""
+    ;;
+
+  hot-add)
+    disk_name="${2:-}"
+    if [[ -z "${disk_name}" || "${EUID}" -ne 0 ]]; then
+      echo "Usage: sudo chia-vault-ctl hot-add <disk01|disk02|...>" >&2
+      exit 1
+    fi
+    escaped_unit="$(systemd-escape -p --suffix=mount "${DISK_MOUNT_BASE}/${disk_name}")"
+    systemctl start "${escaped_unit}"
+    mkdir -p "${DISK_MOUNT_BASE}/${disk_name}/plots"
+    chown "${VAULT_USER}:${VAULT_GROUP}" "${DISK_MOUNT_BASE}/${disk_name}" "${DISK_MOUNT_BASE}/${disk_name}/plots"
+    chmod 0775 "${DISK_MOUNT_BASE}/${disk_name}/plots"
+    branch="${DISK_MOUNT_BASE}/${disk_name}/plots"
+    echo "Adding branch ${branch} live to ${VAULT_MOUNT}..."
+    setfattr -n user.mergerfs.srcmounts -v "+${branch}" "${VAULT_MOUNT}/.mergerfs"
+    echo "Disk ${disk_name} online! Active branches:"
+    getfattr --only-values -n user.mergerfs.srcmounts "${VAULT_MOUNT}/.mergerfs"
+    echo ""
+    ;;
+
+  reclaim-zfs)
+    if [[ "${EUID}" -ne 0 ]]; then
+      echo "Usage: sudo chia-vault-ctl reclaim-zfs" >&2
+      exit 1
+    fi
+    for src_spec in "${MIGRATION_SOURCES[@]}"; do
+      src="${src_spec%:*}"
+      if [[ -d "${src}" ]]; then
+        rem="$(find "${src}" -maxdepth 1 \( -name '*.plot' -o -name '*.tmp' \) | wc -l)"
+        if (( rem > 0 )); then
+          echo "ERROR: ${src} still contains ${rem} plot/tmp files! Aborting ZFS cleanup." >&2
+          exit 1
+        fi
+      fi
+    done
+
+    chia_cfg="/home/${VAULT_USER}/.chia/mainnet/config/config.yaml"
+    if [[ -f "${chia_cfg}" ]] && grep -Eq '/portable/plots|/tank/bulk/plots' "${chia_cfg}"; then
+      echo "Removing legacy directories from Chia harvester config..."
+      su -s /bin/bash "${VAULT_USER}" -c "
+        '${CHIA_BIN}' plots remove -d /portable/plots || true
+        '${CHIA_BIN}' plots remove -d /tank/bulk/plots || true
+      "
+    fi
+
+    if zfs list tank/bulk/plots >/dev/null 2>&1; then
+      echo "Destroying empty dataset tank/bulk/plots..."
+      zfs destroy tank/bulk/plots
+    fi
+    if zpool list portable >/dev/null 2>&1; then
+      echo "Exporting empty ZFS pool portable..."
+      zpool export portable
+    fi
+    echo "Legacy ZFS plot datasets cleanly reclaimed/exported."
+    ;;
+
+  *)
+    usage >&2
+    exit 1
+    ;;
+esac

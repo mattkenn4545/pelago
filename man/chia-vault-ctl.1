@@ -1,0 +1,27 @@
+.TH CHIA-VAULT-CTL 1 "November 2026" "chia-plot-vault 0.1.0" "User Commands"
+.SH NAME
+chia-vault-ctl \- inspect and manage the single-namespace Chia plot vault
+.SH SYNOPSIS
+.B chia-vault-ctl
+[\fBstatus\fR | \fBhot-remove\fR \fIdiskXX\fR | \fBhot-add\fR \fIdiskXX\fR | \fBreclaim-zfs\fR]
+.SH DESCRIPTION
+\fBchia-vault-ctl\fR inspects the unified \fBmergerfs\fR Chia plot vault and
+performs live hot-plug branch addition/removal as well as post-migration ZFS
+dataset cleanup.
+.SH COMMANDS
+.TP
+.B status
+Show aggregate vault space, per-disk plot counts, active mergerfs branches, and
+remaining files in legacy migration sources.
+.TP
+.BI "hot-remove " diskXX
+Detach \fIdiskXX\fR live from mergerfs and unmount it without stopping the Chia harvester.
+.TP
+.BI "hot-add " diskXX
+Mount \fIdiskXX\fR, ensure its \fIplots/\fR directory exists, and attach it live to mergerfs.
+.TP
+.B reclaim-zfs
+Verify legacy plot directories are completely empty, remove them from Chia
+harvester configuration, destroy \fItank/bulk/plots\fR, and export \fIportable\fR.
+.SH FILES
+.I /etc/chia-plot-vault/vault.conf

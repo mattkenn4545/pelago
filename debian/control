@@ -1,0 +1,30 @@
+Source: chia-plot-vault
+Section: admin
+Priority: optional
+Maintainer: Matthew Kennedy <mattkenn4545@gmail.com>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+Homepage: https://github.com/mattkenn4545/pelago
+Vcs-Git: https://github.com/mattkenn4545/pelago.git
+Vcs-Browser: https://github.com/mattkenn4545/pelago
+
+Package: chia-plot-vault
+Architecture: all
+Depends:
+ attr,
+ e2fsprogs,
+ mergerfs (>= 2.35),
+ parted,
+ rsync,
+ screen,
+ smartmontools,
+ systemd,
+ ${misc:Depends}
+Description: Non-redundant single-namespace Chia plot vault management tools
+ Management, provisioning, and zero-downtime plot migration utilities for a
+ non-redundant multi-drive Chia plot vault backed by independent tuned ext4
+ filesystems pooled under a single mergerfs namespace.
+ .
+ Losing any single physical drive loses only the plots stored on that drive
+ while keeping the remaining namespace mounted and accessible across reboots.

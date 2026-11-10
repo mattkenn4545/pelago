@@ -1,0 +1,13 @@
+[Unit]
+Description=Chia Plot Vault Disk @SLOT@ (@DISK_ID@)
+After=local-fs-pre.target
+
+[Mount]
+What=/dev/disk/by-label/@LABEL@
+Where=@MOUNT_PATH@
+Type=ext4
+Options=noatime,nodiratime,nofail,x-systemd.device-timeout=5s
+TimeoutSec=10
+
+[Install]
+WantedBy=multi-user.target
