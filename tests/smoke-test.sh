@@ -24,19 +24,20 @@ tmpdir="$(mktemp -d)"
 trap 'rm -rf "${tmpdir}"' EXIT
 
 disk_unit="$(systemd-escape -p --suffix=mount /mnt/plot-disks/disk01)"
-sed \
-  -e "s|@SLOT@|01|g" \
-  -e "s|@DISK_ID@|ata-EXAMPLE_DRIVE_01|g" \
-  -e "s|@LABEL@|plot-disk01|g" \
-  -e "s|@MOUNT_PATH@|/mnt/plot-disks/disk01|g" \
-  "${REPO_ROOT}/systemd/disk.mount.in" > "${tmpdir}/${disk_unit}"
+disk_tpl="$(<"${REPO_ROOT}/systemd/disk.mount.in")"
+disk_tpl="${disk_tpl//@SLOT@/01}"
+disk_tpl="${disk_tpl//@DISK_ID@/ata-EXAMPLE_DRIVE_01}"
+disk_tpl="${disk_tpl//@LABEL@/plot-disk01}"
+disk_tpl="${disk_tpl//@MOUNT_PATH@//mnt/plot-disks/disk01}"
+printf '%s\n' "${disk_tpl}" > "${tmpdir}/${disk_unit}"
 
-sed \
-  -e "s|@DISK_UNITS@|${disk_unit}|g" \
-  -e "s|@DISK_MOUNT_BASE@|/mnt/plot-disks|g" \
-  -e "s|@VAULT_MOUNT@|/mnt/plots|g" \
-  -e "s|@MERGERFS_OPTIONS@|cache.files=off,dropcacheonclose=true,category.create=mfs,ignorepponrename=true,minfreespace=80G,moveonenospc=true,fsname=chia-vault|g" \
-  "${REPO_ROOT}/systemd/vault.mount.in" > "${tmpdir}/mnt-plots.mount"
+vault_tpl="$(<"${REPO_ROOT}/systemd/vault.mount.in")"
+vault_tpl="${vault_tpl//@DISK_UNITS@/${disk_unit}}"
+vault_tpl="${vault_tpl//@DISK_MOUNT_BASE@//mnt/plot-disks}"
+vault_tpl="${vault_tpl//@VAULT_MOUNT@//mnt/plots}"
+vault_tpl="${vault_tpl//@MERGERFS_OPTIONS@/cache.files=off,dropcacheonclose=true,category.create=mfs,ignorepponrename=true,minfreespace=80G,moveonenospc=true,fsname=chia-vault}"
+printf '%s\n' "${vault_tpl}" > "${tmpdir}/mnt-plots.mount"
 
+grep -Fq 'mnt-plot\x2ddisks-disk01.mount' "${tmpdir}/mnt-plots.mount"
 systemd-analyze verify "${tmpdir}/${disk_unit}" "${tmpdir}/mnt-plots.mount" 2>/dev/null || true
 echo "All smoke tests passed."

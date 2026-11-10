@@ -1,3 +1,14 @@
+chia-plot-vault (0.1.1) trixie; urgency=medium
+
+  * Fix escaped systemd unit names (\x2d) in rendered mnt-plots.mount
+    Wants=/After= directives.
+  * Increase ext4 mount TimeoutSec to 60s for 12 TB initial block-group setup
+    while keeping missing-device timeout short (8s).
+  * Use 0555 root-owned permissions instead of chattr +i on FUSE mountpoint
+    /mnt/plots for fusermount3 compatibility.
+
+ -- Matthew Kennedy <mattkenn4545@gmail.com>  Mon, 09 Nov 2026 18:10:00 -0800
+
 chia-plot-vault (0.1.0) trixie; urgency=medium
 
   * Initial release of chia-plot-vault management package:

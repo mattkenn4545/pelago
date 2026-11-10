@@ -131,32 +131,34 @@ for entry in "${VAULT_DISKS[@]}"; do
     echo "Locked unmounted mountpoint ${mount_path} (chattr +i)."
   fi
 
-  sed \
-    -e "s|@SLOT@|${slot}|g" \
-    -e "s|@DISK_ID@|${disk_id}|g" \
-    -e "s|@LABEL@|${label}|g" \
-    -e "s|@MOUNT_PATH@|${mount_path}|g" \
-    "${TEMPLATE_DIR}/disk.mount.in" > "/etc/systemd/system/${unit_name}"
+  disk_tpl="$(<"${TEMPLATE_DIR}/disk.mount.in")"
+  disk_tpl="${disk_tpl//@SLOT@/${slot}}"
+  disk_tpl="${disk_tpl//@DISK_ID@/${disk_id}}"
+  disk_tpl="${disk_tpl//@LABEL@/${label}}"
+  disk_tpl="${disk_tpl//@MOUNT_PATH@/${mount_path}}"
+  printf '%s\n' "${disk_tpl}" > "/etc/systemd/system/${unit_name}"
   chmod 0644 "/etc/systemd/system/${unit_name}"
 done
 
 mkdir -p "${VAULT_MOUNT}"
 if ! findmnt -rn "${VAULT_MOUNT}" >/dev/null 2>&1; then
+  chattr -i "${VAULT_MOUNT}" 2>/dev/null || true
   if [[ -n "$(ls -A "${VAULT_MOUNT}")" ]]; then
     echo "ERROR: Unmounted mountpoint ${VAULT_MOUNT} is not empty! Aborting." >&2
     exit 1
   fi
-  chattr +i "${VAULT_MOUNT}"
-  echo "Locked unmounted mountpoint ${VAULT_MOUNT} (chattr +i)."
+  chown root:root "${VAULT_MOUNT}"
+  chmod 0555 "${VAULT_MOUNT}"
+  echo "Protected unmounted FUSE mountpoint ${VAULT_MOUNT} (root:root 0555)."
 fi
 
 disk_units_joined="${DISK_UNIT_LIST[*]}"
-sed \
-  -e "s|@DISK_UNITS@|${disk_units_joined}|g" \
-  -e "s|@DISK_MOUNT_BASE@|${DISK_MOUNT_BASE}|g" \
-  -e "s|@VAULT_MOUNT@|${VAULT_MOUNT}|g" \
-  -e "s|@MERGERFS_OPTIONS@|${MERGERFS_OPTIONS}|g" \
-  "${TEMPLATE_DIR}/vault.mount.in" > "/etc/systemd/system/${vault_unit}"
+vault_tpl="$(<"${TEMPLATE_DIR}/vault.mount.in")"
+vault_tpl="${vault_tpl//@DISK_UNITS@/${disk_units_joined}}"
+vault_tpl="${vault_tpl//@DISK_MOUNT_BASE@/${DISK_MOUNT_BASE}}"
+vault_tpl="${vault_tpl//@VAULT_MOUNT@/${VAULT_MOUNT}}"
+vault_tpl="${vault_tpl//@MERGERFS_OPTIONS@/${MERGERFS_OPTIONS}}"
+printf '%s\n' "${vault_tpl}" > "/etc/systemd/system/${vault_unit}"
 chmod 0644 "/etc/systemd/system/${vault_unit}"
 
 systemctl daemon-reload

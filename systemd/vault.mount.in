@@ -8,7 +8,7 @@ What=@DISK_MOUNT_BASE@/disk*/plots
 Where=@VAULT_MOUNT@
 Type=mergerfs
 Options=@MERGERFS_OPTIONS@
-TimeoutSec=15
+TimeoutSec=30
 
 [Install]
 WantedBy=multi-user.target
