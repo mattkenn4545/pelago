@@ -1,3 +1,10 @@
+chia-plot-vault (0.1.2) trixie; urgency=medium
+
+  * Automatically remove interrupted rsync hidden temp files (.plot-*) on
+    chia-vault-migrate startup after an unclean shutdown or crash.
+
+ -- Matthew Kennedy <mattkenn4545@gmail.com>  Tue, 10 Nov 2026 16:48:30 -0800
+
 chia-plot-vault (0.1.1) trixie; urgency=medium
 
   * Fix escaped systemd unit names (\x2d) in rendered mnt-plots.mount

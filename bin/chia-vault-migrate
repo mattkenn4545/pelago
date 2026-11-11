@@ -219,6 +219,10 @@ maybe_remove_chia_plot_dir() {
 
 log "=================================================================="
 log "Starting Chia Plot Vault Migration -> ${VAULT_MOUNT}"
+while IFS= read -r -d '' orphan; do
+  log "[RECOVERY] Removing interrupted rsync temp file: ${orphan}"
+  rm -f "${orphan}"
+done < <(find "${VAULT_MOUNT}" -maxdepth 1 -type f -name '.plot-*' -print0 2>/dev/null)
 for src_spec in "${MIGRATION_SOURCES[@]}"; do
   sdir="${src_spec%:*}"
   if [[ -d "${sdir}" ]]; then
