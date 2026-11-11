@@ -1,3 +1,11 @@
+chia-plot-vault (0.1.3) trixie; urgency=medium
+
+  * Check maximum per-branch free space rather than summed mergerfs free space
+    in chia-vault-migrate so workers exit cleanly when no individual drive can
+    fit another plot.
+
+ -- Matthew Kennedy <mattkenn4545@gmail.com>  Wed, 11 Nov 2026 10:02:00 -0800
+
 chia-plot-vault (0.1.2) trixie; urgency=medium
 
   * Automatically remove interrupted rsync hidden temp files (.plot-*) on

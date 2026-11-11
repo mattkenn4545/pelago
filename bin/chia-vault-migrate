@@ -98,9 +98,25 @@ log() {
 
 check_space() {
   local needed_bytes="$1"
-  local avail_bytes
-  avail_bytes="$(df -PB1 "${VAULT_MOUNT}" | awk 'NR==2 {print $4}')"
-  if (( avail_bytes < needed_bytes || avail_bytes < MIN_AVAIL_BYTES )); then
+  local max_branch_avail=0
+  local branches=""
+  branches="$(getfattr --only-values -n user.mergerfs.srcmounts "${VAULT_MOUNT}/.mergerfs" 2>/dev/null || true)"
+
+  if [[ -n "${branches}" ]]; then
+    local IFS=':'
+    for br in ${branches}; do
+      [[ -d "${br}" ]] || continue
+      local br_avail
+      br_avail="$(df -PB1 "${br}" 2>/dev/null | awk 'NR==2 {print $4}')"
+      if [[ "${br_avail}" =~ ^[0-9]+$ ]] && (( br_avail > max_branch_avail )); then
+        max_branch_avail="${br_avail}"
+      fi
+    done
+  else
+    max_branch_avail="$(df -PB1 "${VAULT_MOUNT}" | awk 'NR==2 {print $4}')"
+  fi
+
+  if (( max_branch_avail < needed_bytes || max_branch_avail < MIN_AVAIL_BYTES )); then
     return 1
   fi
   return 0
