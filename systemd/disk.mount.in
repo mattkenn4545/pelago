@@ -6,8 +6,8 @@ After=local-fs-pre.target
 What=/dev/disk/by-label/@LABEL@
 Where=@MOUNT_PATH@
 Type=ext4
-Options=noatime,nodiratime,nofail,x-systemd.device-timeout=8s
-TimeoutSec=60
+Options=noatime,nodiratime,nofail,x-systemd.device-timeout=12s
+TimeoutSec=90
 
 [Install]
 WantedBy=multi-user.target

@@ -107,8 +107,9 @@ echo "=== Phase 2: Protected Mountpoints & Systemd Mount Units ==="
 mkdir -p "${DISK_MOUNT_BASE}"
 
 vault_unit="$(systemd-escape -p --suffix=mount "${VAULT_MOUNT}")"
-if findmnt -rn "${VAULT_MOUNT}" >/dev/null 2>&1; then
-  systemctl stop "${vault_unit}" || umount "${VAULT_MOUNT}"
+vault_already_mounted=0
+if [[ "$(findmnt -rn -o FSTYPE "${VAULT_MOUNT}" 2>/dev/null || true)" == "fuse.mergerfs" ]]; then
+  vault_already_mounted=1
 fi
 
 DISK_UNIT_LIST=()
@@ -176,7 +177,19 @@ for slot in "${DISK_SLOTS[@]}"; do
   chmod 0775 "${mount_path}/plots"
 done
 
-systemctl enable --now "${vault_unit}"
+if (( vault_already_mounted == 1 )); then
+  systemctl enable "${vault_unit}"
+  current_branches="$(getfattr --only-values -n user.mergerfs.srcmounts "${VAULT_MOUNT}/.mergerfs" 2>/dev/null || true)"
+  for slot in "${DISK_SLOTS[@]}"; do
+    branch="${DISK_MOUNT_BASE}/disk${slot}/plots"
+    if [[ ":${current_branches}:" != *":${branch}:"* ]]; then
+      echo "Hot-attaching new branch ${branch} live into ${VAULT_MOUNT}..."
+      setfattr -n user.mergerfs.srcmounts -v "+${branch}" "${VAULT_MOUNT}/.mergerfs"
+    fi
+  done
+else
+  systemctl enable --now "${vault_unit}"
+fi
 
 echo ""
 echo "=== Phase 3: Verification ==="

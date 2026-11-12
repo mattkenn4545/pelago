@@ -1,3 +1,14 @@
+chia-plot-vault (0.1.4) trixie; urgency=medium
+
+  * Add disk04 (24 TB Seagate Expansion HDD) to vault.conf and clear retired
+    legacy migration sources.
+  * Hot-attach newly provisioned disk branches live in chia-vault-setup without
+    unmounting an already-active /mnt/plots mergerfs union.
+  * Tune ext4 mount device-timeout (12s) and TimeoutSec (90s) for 24 TB USB
+    cold-boot spin-up.
+
+ -- Matthew Kennedy <mattkenn4545@gmail.com>  Wed, 11 Nov 2026 17:50:00 -0800
+
 chia-plot-vault (0.1.3) trixie; urgency=medium
 
   * Check maximum per-branch free space rather than summed mergerfs free space
