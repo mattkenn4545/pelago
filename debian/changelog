@@ -1,3 +1,10 @@
+chia-plot-vault (0.1.5) trixie; urgency=medium
+
+  * Use mergerfs 2.40 user.mergerfs.branches (+> / -) runtime xattr instead of
+    deprecated read-only user.mergerfs.srcmounts for live hot-add/hot-remove.
+
+ -- Matthew Kennedy <mattkenn4545@gmail.com>  Wed, 11 Nov 2026 17:52:00 -0800
+
 chia-plot-vault (0.1.4) trixie; urgency=medium
 
   * Add disk04 (24 TB Seagate Expansion HDD) to vault.conf and clear retired

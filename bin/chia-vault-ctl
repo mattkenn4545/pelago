@@ -100,11 +100,11 @@ case "${cmd}" in
     fi
     branch="${DISK_MOUNT_BASE}/${disk_name}/plots"
     echo "Removing branch ${branch} live from ${VAULT_MOUNT}..."
-    setfattr -n user.mergerfs.srcmounts -v "-${branch}" "${VAULT_MOUNT}/.mergerfs"
+    setfattr -n user.mergerfs.branches -v "-${branch}" "${VAULT_MOUNT}/.mergerfs"
     escaped_unit="$(systemd-escape -p --suffix=mount "${DISK_MOUNT_BASE}/${disk_name}")"
     systemctl stop "${escaped_unit}" || umount -l "${DISK_MOUNT_BASE}/${disk_name}"
     echo "Disk ${disk_name} safely detached and unmounted. Active branches:"
-    getfattr --only-values -n user.mergerfs.srcmounts "${VAULT_MOUNT}/.mergerfs"
+    getfattr --only-values -n user.mergerfs.branches "${VAULT_MOUNT}/.mergerfs"
     echo ""
     ;;
 
@@ -121,9 +121,9 @@ case "${cmd}" in
     chmod 0775 "${DISK_MOUNT_BASE}/${disk_name}/plots"
     branch="${DISK_MOUNT_BASE}/${disk_name}/plots"
     echo "Adding branch ${branch} live to ${VAULT_MOUNT}..."
-    setfattr -n user.mergerfs.srcmounts -v "+${branch}" "${VAULT_MOUNT}/.mergerfs"
+    setfattr -n user.mergerfs.branches -v "+>${branch}" "${VAULT_MOUNT}/.mergerfs"
     echo "Disk ${disk_name} online! Active branches:"
-    getfattr --only-values -n user.mergerfs.srcmounts "${VAULT_MOUNT}/.mergerfs"
+    getfattr --only-values -n user.mergerfs.branches "${VAULT_MOUNT}/.mergerfs"
     echo ""
     ;;
 

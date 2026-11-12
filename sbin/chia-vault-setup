@@ -184,7 +184,7 @@ if (( vault_already_mounted == 1 )); then
     branch="${DISK_MOUNT_BASE}/disk${slot}/plots"
     if [[ ":${current_branches}:" != *":${branch}:"* ]]; then
       echo "Hot-attaching new branch ${branch} live into ${VAULT_MOUNT}..."
-      setfattr -n user.mergerfs.srcmounts -v "+${branch}" "${VAULT_MOUNT}/.mergerfs"
+      setfattr -n user.mergerfs.branches -v "+>${branch}" "${VAULT_MOUNT}/.mergerfs"
     fi
   done
 else
