@@ -1,10 +1,10 @@
 [Unit]
-Description=Periodic Free-Space Rebalance Check for Chia Plot Vault
-Documentation=man:chia-vault-rebalance(1)
+Description=Periodic Pelago Free-Space Rebalance Check (%i)
+Documentation=man:pelago(1)
 
 [Timer]
 OnBootSec=3min
-OnActiveSec=30s
+OnActiveSec=10s
 OnUnitInactiveSec=30min
 RandomizedDelaySec=1min
 Persistent=true

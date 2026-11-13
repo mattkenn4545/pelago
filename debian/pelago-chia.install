@@ -1,0 +1,3 @@
+bin/pelago-chia-reclaim-zfs usr/bin/
+share/presets/chia-plots.conf usr/share/pelago/presets/
+share/hooks/post-drain.d/10-chia-harvester.sh usr/share/pelago/hooks/post-drain.d/

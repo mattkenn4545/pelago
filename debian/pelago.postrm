@@ -1,0 +1,22 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "purge" ]; then
+    for u in /etc/systemd/system/timers.target.wants/pelago-rebalance@*.timer; do
+        [ -e "$u" ] || [ -L "$u" ] || continue
+        uname="$(basename "$u")"
+        if command -v deb-systemd-invoke >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+            deb-systemd-invoke stop "$uname" >/dev/null 2>&1 || true
+        fi
+        rm -f "$u"
+    done
+    rmdir /etc/pelago/vaults.d /etc/pelago 2>/dev/null || true
+fi
+
+if { [ "$1" = "remove" ] || [ "$1" = "purge" ]; } && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl --system daemon-reload >/dev/null 2>&1 || true
+fi
+
+#DEBHELPER#
+
+exit 0

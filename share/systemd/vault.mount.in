@@ -1,10 +1,10 @@
 [Unit]
-Description=Chia Plot Vault Single Namespace (mergerfs)
+Description=Pelago Vault (@VAULT_NAME@) Single Namespace (mergerfs)
 Wants=@DISK_UNITS@
 After=@DISK_UNITS@
 
 [Mount]
-What=@DISK_MOUNT_BASE@/disk*/plots
+What=@DISK_MOUNT_BASE@/disk*/@BRANCH_SUBDIR@
 Where=@VAULT_MOUNT@
 Type=mergerfs
 Options=@MERGERFS_OPTIONS@

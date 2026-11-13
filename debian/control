@@ -1,4 +1,4 @@
-Source: chia-plot-vault
+Source: pelago
 Section: admin
 Priority: optional
 Maintainer: Matthew Kennedy <mattkenn4545@gmail.com>
@@ -9,7 +9,7 @@ Homepage: https://github.com/mattkenn4545/pelago
 Vcs-Git: https://github.com/mattkenn4545/pelago.git
 Vcs-Browser: https://github.com/mattkenn4545/pelago
 
-Package: chia-plot-vault
+Package: pelago
 Architecture: all
 Depends:
  attr,
@@ -21,10 +21,27 @@ Depends:
  smartmontools,
  systemd,
  ${misc:Depends}
-Description: Non-redundant single-namespace Chia plot vault management tools
- Management, provisioning, and zero-downtime plot migration utilities for a
- non-redundant multi-drive Chia plot vault backed by independent tuned ext4
- filesystems pooled under a single mergerfs namespace.
- .
- Losing any single physical drive loses only the plots stored on that drive
+Suggests:
+ pelago-chia
+Description: multi-vault JBOD union manager and split-level free-space equalizer
+ Pelago provisions, mounts, migrates, and rebalances non-redundant multi-drive
+ JBOD vaults backed by independent ext4 filesystems pooled under mergerfs.
+ Losing any single physical drive loses only the data stored on that drive
  while keeping the remaining namespace mounted and accessible across reboots.
+ .
+ Each vault supports configurable folder co-location granularity (split levels
+ via COLOCATE_DEPTH and COLOCATE_RULES) so category directories such as series/
+ span across all drives while atomic subtrees such as series/<showname> remain
+ co-located on a single drive during both live writes and background balancing.
+
+Package: pelago-chia
+Architecture: all
+Depends:
+ pelago (= ${binary:Version}),
+ procps,
+ ${misc:Depends}
+Description: Chia plot farming preset and harvester hooks for Pelago
+ Optional auxiliary Chia integration package for Pelago providing the
+ chia-plots workload preset (tuned ext4 largefile4, cache.files=off, and
+ file-level plot balancing), active BladeBit plotter guard, post-migration
+ Chia harvester directory cleanup hook, and ZFS plot reclamation helper.

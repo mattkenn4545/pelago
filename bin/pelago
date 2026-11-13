@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ==============================================================================
+# pelago — Multi-vault JBOD union & split-level free-space equalizer CLI
+# ==============================================================================
+
+export PATH="/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export PELAGO_BIN="${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
+
+if [[ -n "${PELAGO_LIB_DIR:-}" ]]; then
+  :
+elif [[ -d "${SCRIPT_DIR}/../lib" && -f "${SCRIPT_DIR}/../lib/common.sh" ]]; then
+  PELAGO_LIB_DIR="$(cd "${SCRIPT_DIR}/../lib" && pwd)"
+else
+  PELAGO_LIB_DIR="/usr/lib/pelago"
+fi
+export PELAGO_LIB_DIR
+
+# shellcheck source=../lib/common.sh
+source "${PELAGO_LIB_DIR}/common.sh"
+
+pelago_usage() {
+  cat <<EOF
+pelago ${PELAGO_VERSION} — Multi-vault JBOD union & split-level free-space equalizer
+
+Usage:
+  pelago status [<vault> | --all]
+  sudo pelago init <vault> [--preset <media|largefile|general|...>] [options]
+  sudo pelago setup [<vault>] [--skip-fail-test]
+  pelago rebalance [<vault>] [--plan | --status | --once | --sync-dirs]
+  pelago migrate [<vault>] [--start-background | --status]
+  sudo pelago hot-add [<vault>] <diskXX>
+  sudo pelago hot-remove [<vault>] <diskXX>
+
+Global options:
+  -v, --vault <vault>   Select target vault (/etc/pelago/vaults.d/<vault>.conf)
+  -V, --version         Print version and exit
+  -h, --help            Show this help message
+EOF
+}
+
+GLOBAL_VAULT=""
+while (( $# > 0 )); do
+  case "$1" in
+    -v|--vault)
+      shift
+      GLOBAL_VAULT="${1:-}"
+      shift
+      ;;
+    -V|--version|version)
+      echo "pelago ${PELAGO_VERSION}"
+      exit 0
+      ;;
+    -h|--help|help)
+      pelago_usage
+      exit 0
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+cmd="${1:-status}"
+if (( $# > 0 )); then
+  shift
+fi
+
+if [[ -n "${GLOBAL_VAULT}" ]]; then
+  set -- "-v" "${GLOBAL_VAULT}" "$@"
+fi
+
+case "${cmd}" in
+  status)
+    # shellcheck source=../lib/ctl.sh
+    source "${PELAGO_LIB_DIR}/ctl.sh"
+    pelago_status_main "$@"
+    ;;
+  init)
+    # shellcheck source=../lib/ctl.sh
+    source "${PELAGO_LIB_DIR}/ctl.sh"
+    pelago_init_main "$@"
+    ;;
+  setup)
+    # shellcheck source=../lib/setup.sh
+    source "${PELAGO_LIB_DIR}/setup.sh"
+    pelago_setup_main "$@"
+    ;;
+  rebalance)
+    # shellcheck source=../lib/rebalance.sh
+    source "${PELAGO_LIB_DIR}/rebalance.sh"
+    pelago_rebalance_main "$@"
+    ;;
+  migrate)
+    # shellcheck source=../lib/migrate.sh
+    source "${PELAGO_LIB_DIR}/migrate.sh"
+    pelago_migrate_main "$@"
+    ;;
+  hot-add)
+    # shellcheck source=../lib/ctl.sh
+    source "${PELAGO_LIB_DIR}/ctl.sh"
+    pelago_hot_add_main "$@"
+    ;;
+  hot-remove)
+    # shellcheck source=../lib/ctl.sh
+    source "${PELAGO_LIB_DIR}/ctl.sh"
+    pelago_hot_remove_main "$@"
+    ;;
+  presets)
+    pelago_list_presets
+    ;;
+  *)
+    echo "ERROR: Unknown subcommand '${cmd}'." >&2
+    pelago_usage >&2
+    exit 1
+    ;;
+esac

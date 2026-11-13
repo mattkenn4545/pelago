@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ==============================================================================
+# pelago-chia-reclaim-zfs — Post-migration Chia ZFS plot dataset cleanup helper
+# Part of optional package: pelago-chia
+# ==============================================================================
+
+export PATH="/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -n "${PELAGO_LIB_DIR:-}" ]]; then
+  :
+elif [[ -d "${SCRIPT_DIR}/../lib" && -f "${SCRIPT_DIR}/../lib/common.sh" ]]; then
+  PELAGO_LIB_DIR="$(cd "${SCRIPT_DIR}/../lib" && pwd)"
+else
+  PELAGO_LIB_DIR="/usr/lib/pelago"
+fi
+
+# shellcheck source=../lib/common.sh
+source "${PELAGO_LIB_DIR}/common.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: sudo pelago-chia-reclaim-zfs [<vault>] [--dataset <zfs_dataset>] [--pool <zpool>]
+
+Verifies all configured MIGRATION_SOURCES for a Chia plot vault (default: plots)
+contain zero remaining .plot or .tmp files, removes legacy plot directories from
+Chia harvester config.yaml, and destroys/exports retired ZFS plot datasets.
+
+Options:
+  --dataset <name>   ZFS dataset to destroy when empty (default: tank/bulk/plots)
+  --pool <name>      ZFS pool to export when empty (default: portable)
+  -h, --help         Show this help text
+EOF
+}
+
+VAULT_ARG="plots"
+ZFS_DATASET="tank/bulk/plots"
+ZFS_POOL="portable"
+
+while (( $# > 0 )); do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --dataset)
+      shift
+      ZFS_DATASET="${1:-}"
+      ;;
+    --pool)
+      shift
+      ZFS_POOL="${1:-}"
+      ;;
+    -*)
+      echo "Unknown option: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+    *)
+      VAULT_ARG="$1"
+      ;;
+  esac
+  shift
+done
+
+if [[ "${EUID}" -ne 0 ]]; then
+  echo "ERROR: Please run with sudo:" >&2
+  echo "  sudo pelago-chia-reclaim-zfs ${VAULT_ARG}" >&2
+  exit 1
+fi
+
+pelago_load_vault "${VAULT_ARG}"
+CHIA_BIN="${CHIA_BIN:-/opt/chia/resources/app.asar.unpacked/daemon/chia}"
+
+for src_spec in "${MIGRATION_SOURCES[@]}"; do
+  src="${src_spec%:*}"
+  if [[ -d "${src}" ]]; then
+    rem="$(find "${src}" -maxdepth 1 \( -name '*.plot' -o -name '*.tmp' \) 2>/dev/null | wc -l)"
+    if (( rem > 0 )); then
+      echo "ERROR: ${src} still contains ${rem} plot/tmp files! Aborting ZFS cleanup." >&2
+      exit 1
+    fi
+  fi
+done
+
+user_home="$(getent passwd "${VAULT_USER}" 2>/dev/null | cut -d: -f6 || echo "/home/${VAULT_USER}")"
+chia_cfg="${user_home}/.chia/mainnet/config/config.yaml"
+if [[ -f "${chia_cfg}" && -x "${CHIA_BIN}" ]]; then
+  for src_spec in "${MIGRATION_SOURCES[@]}"; do
+    src="${src_spec%:*}"
+    if grep -Fq "${src}" "${chia_cfg}"; then
+      if pgrep -af bladebit | grep -Fq " ${src}"; then
+        echo "Skipping 'chia plots remove -d ${src}' because BladeBit is still targeting ${src}."
+      else
+        echo "Removing ${src} from Chia harvester config..."
+        su -s /bin/bash "${VAULT_USER}" -- -c '"$1" plots remove -d "$2" || true' _ "${CHIA_BIN}" "${src}"
+      fi
+    fi
+  done
+fi
+
+if [[ -n "${ZFS_DATASET}" ]] && command -v zfs >/dev/null 2>&1 && zfs list "${ZFS_DATASET}" >/dev/null 2>&1; then
+  echo "Destroying empty dataset ${ZFS_DATASET}..."
+  zfs destroy "${ZFS_DATASET}"
+fi
+
+if [[ -n "${ZFS_POOL}" ]] && command -v zpool >/dev/null 2>&1 && zpool list "${ZFS_POOL}" >/dev/null 2>&1; then
+  echo "Exporting empty ZFS pool ${ZFS_POOL}..."
+  zpool export "${ZFS_POOL}"
+fi
+
+echo "Legacy ZFS plot datasets cleanly reclaimed/exported."

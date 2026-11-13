@@ -1,6 +1,7 @@
 dist/
 debian/.debhelper/
-debian/chia-plot-vault/
+debian/pelago/
+debian/pelago-chia/
 debian/debhelper-build-stamp
 debian/files
 debian/*.debhelper.log

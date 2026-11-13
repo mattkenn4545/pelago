@@ -1,5 +1,5 @@
 [Unit]
-Description=Chia Plot Vault Disk @SLOT@ (@DISK_ID@)
+Description=Pelago Vault (@VAULT_NAME@) Disk @SLOT@ (@DISK_ID@)
 After=local-fs-pre.target
 
 [Mount]

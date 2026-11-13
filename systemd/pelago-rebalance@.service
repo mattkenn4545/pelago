@@ -1,0 +1,11 @@
+[Unit]
+Description=Pelago Free-Space Rebalancer & Spanning-Dir Sync (%i)
+Documentation=man:pelago(1)
+After=local-fs.target
+ConditionPathExists=/etc/pelago/vaults.d/%i.conf
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+ExecStart=/usr/bin/pelago rebalance %i

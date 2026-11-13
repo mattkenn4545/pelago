@@ -1,5 +1,5 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
-Upstream-Name: chia-plot-vault
+Upstream-Name: pelago
 Source: https://github.com/mattkenn4545/pelago
 
 Files: *

@@ -1,7 +1,7 @@
-PACKAGE := chia-plot-vault
 VERSION := $(shell dpkg-parsechangelog -S Version)
 DIST_DIR := dist
-DEB_FILE := $(DIST_DIR)/$(PACKAGE)_$(VERSION)_all.deb
+CORE_DEB := $(DIST_DIR)/pelago_$(VERSION)_all.deb
+CHIA_DEB := $(DIST_DIR)/pelago-chia_$(VERSION)_all.deb
 
 .PHONY: all deb test lint clean
 
@@ -10,15 +10,15 @@ all: test deb lint
 deb:
 	mkdir -p $(DIST_DIR)
 	dpkg-buildpackage -us -uc -b
-	mv -f ../$(PACKAGE)_$(VERSION)_* $(DIST_DIR)/
+	mv -f ../pelago_$(VERSION)_* ../pelago-chia_$(VERSION)_* $(DIST_DIR)/
 	dh_clean
-	@echo "Built package: $(DEB_FILE)"
+	@echo "Built packages: $(CORE_DEB) $(CHIA_DEB)"
 
 test:
 	bash tests/smoke-test.sh
 
 lint: deb
-	lintian $(DEB_FILE)
+	lintian $(CORE_DEB) $(CHIA_DEB)
 
 clean:
 	dh_clean

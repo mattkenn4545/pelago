@@ -1,3 +1,17 @@
+pelago (0.3.0) trixie; urgency=medium
+
+  * Rebrand and generalize chia-plot-vault into multi-vault pelago core package
+    plus optional pelago-chia auxiliary package.
+  * Add configurable folder co-location split levels (COLOCATE_DEPTH and
+    per-prefix COLOCATE_RULES) with automatic spanning-directory mirroring,
+    category.create=mspmfs write co-location, atomic subtree rebalancing, and
+    self-healing split-unit consolidation.
+  * Add built-in media, largefile, and general presets in pelago and chia-plots
+    preset, post-drain BladeBit/harvester hook, pelago-chia-reclaim-zfs, and
+    zero-downtime chia-plot-vault config/timer upgrade migration in pelago-chia.
+
+ -- Matthew Kennedy <mattkenn4545@gmail.com>  Fri, 13 Nov 2026 15:10:00 -0800
+
 chia-plot-vault (0.2.1) trixie; urgency=medium
 
   * Match rsync random-suffix temp files (.rebalance.*) in in-flight status
@@ -62,13 +76,6 @@ chia-plot-vault (0.1.1) trixie; urgency=medium
 
 chia-plot-vault (0.1.0) trixie; urgency=medium
 
-  * Initial release of chia-plot-vault management package:
-    - chia-vault-setup: hardware-verified tuned ext4 formatting, chattr +i
-      mountpoint protection, resilient systemd .mount generation, and
-      single-drive loss verification.
-    - chia-vault-migrate: multi-stream zero-downtime plot migration with
-      atomic renames, free-space safety floor, and Chia harvester cleanup.
-    - chia-vault-ctl: vault status, live hot-add/hot-remove branch control,
-      and post-migration ZFS dataset reclamation.
+  * Initial release of chia-plot-vault management package.
 
  -- Matthew Kennedy <mattkenn4545@gmail.com>  Mon, 09 Nov 2026 17:58:00 -0800

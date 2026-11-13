@@ -1,0 +1,73 @@
+_pelago() {
+  local cur prev subcmd="" i
+  COMPREPLY=()
+  cur="${COMP_WORDS[COMP_CWORD]}"
+  prev="${COMP_WORDS[COMP_CWORD-1]}"
+
+  local subcommands="status init setup rebalance migrate hot-add hot-remove presets help"
+  local vaults=""
+  if [[ -d /etc/pelago/vaults.d ]]; then
+    vaults="$(find /etc/pelago/vaults.d -maxdepth 1 -type f -name '*.conf' -printf '%f\n' 2>/dev/null | sed 's/\.conf$//' | tr '\n' ' ')"
+  fi
+
+  if [[ "${prev}" == "-v" || "${prev}" == "--vault" ]]; then
+    mapfile -t COMPREPLY < <(compgen -W "${vaults}" -- "${cur}")
+    return 0
+  fi
+
+  if [[ "${prev}" == "--preset" || "${prev}" == "-p" ]]; then
+    local presets=""
+    if [[ -d /usr/share/pelago/presets ]]; then
+      presets="$(find /usr/share/pelago/presets -maxdepth 1 -type f -name '*.conf' -printf '%f\n' 2>/dev/null | sed 's/\.conf$//' | tr '\n' ' ')"
+    fi
+    mapfile -t COMPREPLY < <(compgen -W "${presets}" -- "${cur}")
+    return 0
+  fi
+
+  for (( i = 1; i < COMP_CWORD; i++ )); do
+    case "${COMP_WORDS[i]}" in
+      status|init|setup|rebalance|migrate|hot-add|hot-remove|presets|help)
+        subcmd="${COMP_WORDS[i]}"
+        break
+        ;;
+    esac
+  done
+
+  if [[ -z "${subcmd}" ]]; then
+    mapfile -t COMPREPLY < <(compgen -W "${subcommands} -v --vault --version --help" -- "${cur}")
+    return 0
+  fi
+
+  case "${subcmd}" in
+    status)
+      mapfile -t COMPREPLY < <(compgen -W "${vaults} --all --help" -- "${cur}")
+      ;;
+    init)
+      mapfile -t COMPREPLY < <(compgen -W "--preset --mount --disks-base --user --colocate-depth --force --list-presets --help" -- "${cur}")
+      ;;
+    setup)
+      mapfile -t COMPREPLY < <(compgen -W "${vaults} --skip-fail-test --help" -- "${cur}")
+      ;;
+    rebalance)
+      mapfile -t COMPREPLY < <(compgen -W "${vaults} --plan --status --once --sync-dirs --help" -- "${cur}")
+      ;;
+    migrate)
+      mapfile -t COMPREPLY < <(compgen -W "${vaults} --start-background --status --help" -- "${cur}")
+      ;;
+    hot-add|hot-remove)
+      local disks=""
+      if [[ -f "/etc/pelago/vaults.d/${prev}.conf" ]]; then
+        local dbase
+        dbase="$(bash -c "source '/etc/pelago/vaults.d/${prev}.conf' 2>/dev/null; printf '%s' \"\${DISK_MOUNT_BASE:-}\"")"
+        if [[ -n "${dbase}" && -d "${dbase}" ]]; then
+          disks="$(find "${dbase}" -mindepth 1 -maxdepth 1 -type d -printf '%f ' 2>/dev/null)"
+        fi
+        mapfile -t COMPREPLY < <(compgen -W "${disks}" -- "${cur}")
+      else
+        mapfile -t COMPREPLY < <(compgen -W "${vaults}" -- "${cur}")
+      fi
+      ;;
+  esac
+}
+
+complete -F _pelago pelago

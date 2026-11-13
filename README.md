@@ -1,61 +1,48 @@
-# chia-plot-vault
+# pelago
 
-Debian-packaged management, provisioning, and zero-downtime migration toolkit for a **non-redundant, single-namespace Chia plot vault** (`/mnt/plots`).
+Debian-packaged multi-vault JBOD union manager and **split-level free-space equalizer** backed by independent `ext4` filesystems pooled under `mergerfs`.
 
-Each drive is formatted independently with plot-tuned `ext4` (`-m 0 -T largefile4`, <0.05% filesystem overhead) and pooled at the file level via `mergerfs` (`category.create=mfs`, `cache.files=off`, `minfreespace=80G`). Losing any single drive loses **only** the plots stored on that drive—surviving plots remain accessible and online across reboots.
+Losing any single physical drive loses **only** the data stored on that drive while surviving drives remain mounted and accessible across reboots.
 
-## Package Contents
+## Packages
 
-Installing the `.deb` deploys:
+Building this repository (`make`) produces two `lintian`-clean Debian packages:
 
-| Path | Description |
-| :--- | :--- |
-| `/etc/chia-plot-vault/vault.conf` | Conffile defining target drive IDs, mountpoints, `mergerfs` options, and legacy migration sources |
-| `/usr/sbin/chia-vault-setup` | Hardware-verified drive partitioning/formatting, `chattr +i` root-pool protection, systemd `.mount` unit generation, and single-drive failure verification |
-| `/usr/bin/chia-vault-migrate` | Unprivileged zero-downtime plot migration (`rsync` hidden temp files + atomic rename + `--remove-source-files`) with detached `screen` mode |
-| `/usr/bin/chia-vault-rebalance` | Automatic free-space equalizer (`chia-vault-rebalance.timer`) that copies plots via `.rebalance.*.tmp` onto the least-full drive whenever drives become imbalanced |
-| `/usr/bin/chia-vault-ctl` | Unified status inspector, `rebalance` summary, live `hot-add` / `hot-remove` branch controller, and post-migration ZFS cleanup (`reclaim-zfs`) |
-| `/usr/share/chia-plot-vault/systemd/` | Templates (`disk.mount.in`, `vault.mount.in`) rendered by `chia-vault-setup` |
-| `/usr/share/bash-completion/completions/chia-vault-ctl` | Bash tab-completion for `chia-vault-ctl` and `chia-vault-migrate` |
+1. **`pelago`** (`dist/pelago_0.3.0_all.deb`): Workload-agnostic multi-vault manager (`/usr/bin/pelago`), presets (`media`, `largefile`, `general`), per-vault `pelago-rebalance@<vault>.timer`, live `hot-add` / `hot-remove`, zero-downtime `migrate`, and configurable **folder split-level co-location** (`COLOCATE_DEPTH` & `COLOCATE_RULES`).
+2. **`pelago-chia`** (`dist/pelago-chia_0.3.0_all.deb`): Optional auxiliary Chia farming integration providing the `chia-plots` preset, active BladeBit plotter guard, Chia harvester `post-drain.d` hook, `pelago-chia-reclaim-zfs` helper, and zero-downtime upgrade migration from `chia-plot-vault`.
+
+## Folder Split-Level Co-Location (`COLOCATE_DEPTH` & `COLOCATE_RULES`)
+
+In `/etc/pelago/vaults.d/<vault>.conf`:
+
+```bash
+COLOCATE_DEPTH=2
+COLOCATE_RULES=(
+  "series:2"      # series/ spans drives; series/<showname> stays together on 1 drive
+  "movies:2"      # movies/ spans drives; movies/<title> stays together on 1 drive
+  # "music:3"     # music/ & music/<artist>/ span drives; music/<artist>/<album> stays on 1 drive
+  # "downloads:0" # individual files land and rebalance independently
+)
+```
+
+- **At write time**: `pelago` mirrors spanning directories (`depth < target_depth`, e.g. `series/`, `movies/`) across all active `RW` branches and uses `category.create=mspmfs`. Creating `series/Severance` selects the drive with the most free space across all drives, while subsequent `Season 01/`, `Season 02/`, subtitles, and artwork inside `series/Severance` remain locked onto that same drive.
+- **At rebalance & migration time**: Directories shallower than the target depth are never moved as a block; directories at the target depth (`series/<showname>`) are moved and verified as indivisible atomic units, and split units are automatically consolidated onto a single drive.
 
 ## Build & Install
 
 ```bash
-cd ~/Projects/chia-plot-vault
-make          # runs smoke tests, builds dist/chia-plot-vault_0.1.0_all.deb, and runs lintian
-sudo apt install ./dist/chia-plot-vault_0.1.0_all.deb
+cd ~/Projects/pelago
+make          # runs tests/smoke-test.sh, builds both .deb packages, and runs lintian
+sudo apt install ./dist/pelago_0.3.0_all.deb               # core package
+sudo apt install ./dist/pelago_0.3.0_all.deb ./dist/pelago-chia_0.3.0_all.deb  # with Chia support
 ```
 
-## Workflow
-
-### 1. Review Configuration (Optional)
-Edit `/etc/chia-plot-vault/vault.conf` if adding or changing drives (`VAULT_DISKS`).
-
-### 2. Initialize & Mount the Vault
-```bash
-sudo chia-vault-setup
-```
-
-### 3. Switch Active Plotter & Start Zero-Downtime Plot Migration
-Point your Chia BladeBit plotting destination to `/mnt/plots`, then drain `/portable/plots` (1 sequential stream) and `/tank/bulk/plots` (2 parallel streams):
+## Quick Start (Media Vault Example)
 
 ```bash
-chia-vault-migrate --start-background
-chia-vault-migrate --status
-chia-vault-ctl status
+sudo pelago init media --preset media --mount /mnt/media
+# Edit /etc/pelago/vaults.d/media.conf and add VAULT_DISKS=("01:/dev/disk/by-id/...")
+sudo pelago setup media
+pelago status
+pelago rebalance media --plan
 ```
-
-### 4. Reclaim Empty Legacy ZFS Datasets (Post-Migration)
-Once `chia-vault-ctl status` shows `0` `.plot` and `0` `.tmp` files remaining in `/portable/plots` and `/tank/bulk/plots`:
-
-```bash
-sudo chia-vault-ctl reclaim-zfs
-```
-
-### 5. Hot-Swapping or Adding Drives Later
-- **Detach a dying/failed drive live without stopping Chia harvester**:
-  ```bash
-  sudo chia-vault-ctl hot-remove disk02
-  ```
-- **Attach a replacement or newly added drive live**:
-  Add the new disk to `VAULT_DISKS` in `/etc/chia-plot-vault/vault.conf` and run `sudo chia-vault-setup --skip-fail-test` (or `sudo chia-vault-ctl hot-add disk02`).

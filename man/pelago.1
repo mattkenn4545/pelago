@@ -1,0 +1,58 @@
+.TH PELAGO 1 "November 2026" "pelago 0.3.0" "User Commands"
+.SH NAME
+pelago \- multi-vault JBOD union manager and split-level free-space equalizer
+.SH SYNOPSIS
+.B pelago
+[\fB\-v\fR \fIvault\fR]
+\fIcommand\fR [\fIoptions\fR]
+.SH DESCRIPTION
+\fBpelago\fR provisions, mounts, migrates, and rebalances non-redundant multi-drive
+\fBmergerfs\fR JBOD vaults backed by independent \fBext4\fR filesystems.
+Losing any single drive loses only the data stored on that drive while keeping
+the remaining namespace mounted and accessible across reboots.
+.PP
+Each vault in \fI/etc/pelago/vaults.d/<vault>.conf\fR supports configurable folder
+co-location (\fBCOLOCATE_DEPTH\fR and \fBCOLOCATE_RULES\fR) so spanning categories
+such as \fIseries/\fR distribute across all drives while atomic subtrees such as
+\fIseries/<showname>\fR stay together on a single drive during both live writes
+(\fBcategory.create=mspmfs\fR) and background rebalancing.
+.SH COMMANDS
+.TP
+.B status \fR[\fIvault\fR | \fB\-\-all\fR]
+Display mount status, active mergerfs branches, split-level settings, per-drive
+free space and unit counts, migration sources, and automatic rebalancer state.
+.TP
+.B init \fIvault\fR \fR[\fB\-\-preset\fR \fImedia\fR|\fIlargefile\fR|\fIgeneral\fR] [\fB\-\-mount\fR \fIpath\fR] [\fB\-\-colocate\-depth\fR \fIN\fR]
+Create \fI/etc/pelago/vaults.d/<vault>.conf\fR from an installed preset.
+.TP
+.B setup \fR[\fIvault\fR] [\fB\-\-skip\-fail\-test\fR]
+Verify hardware IDs and SMART health, partition and format uninitialized drives,
+lock unmounted mountpoints (\fBchattr +i\fR), render systemd \fI.mount\fR units,
+mirror spanning directories across branches, and enable \fBpelago\-rebalance@\fIvault\fB.timer\fR.
+.TP
+.B rebalance \fR[\fIvault\fR] [\fB\-\-plan\fR | \fB\-\-status\fR | \fB\-\-once\fR | \fB\-\-sync\-dirs\fR]
+Synchronize spanning directories, consolidate split co-located directory units,
+and equalize free space across active RW branches without ping-pong oscillation.
+.TP
+.B migrate \fR[\fIvault\fR] [\fB\-\-start\-background\fR | \fB\-\-status\fR]
+Drain configured \fBMIGRATION_SOURCES\fR into the vault with atomic renames and
+invoke executable hooks in \fI/usr/share/pelago/hooks/post\-drain.d/\fR.
+.TP
+.B hot\-add \fR[\fIvault\fR] \fIdiskXX\fR
+Mount \fIdiskXX\fR, synchronize spanning directories, and attach the branch live to mergerfs.
+.TP
+.B hot\-remove \fR[\fIvault\fR] \fIdiskXX\fR
+Detach \fIdiskXX\fR live from mergerfs and unmount it cleanly.
+.SH FILES
+.TP
+.I /etc/pelago/vaults.d/*.conf
+Per-vault configuration files.
+.TP
+.I /usr/share/pelago/presets/*.conf
+Built-in and auxiliary workload presets.
+.TP
+.I /usr/lib/systemd/system/pelago\-rebalance@.timer
+Per-vault periodic idle-I/O free-space rebalance timer.
+.SH SEE ALSO
+.BR mergerfs (1),
+.BR systemd.mount (5)
