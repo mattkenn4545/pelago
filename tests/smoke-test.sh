@@ -7,6 +7,7 @@ echo "=== 1. Bash syntax check ==="
 bash -n \
   "${REPO_ROOT}/bin/chia-vault-ctl" \
   "${REPO_ROOT}/bin/chia-vault-migrate" \
+  "${REPO_ROOT}/bin/chia-vault-rebalance" \
   "${REPO_ROOT}/sbin/chia-vault-setup" \
   "${REPO_ROOT}/completions/chia-vault-ctl"
 
@@ -16,6 +17,7 @@ sh -n \
 echo "=== 2. CLI help & unprivileged status smoke check ==="
 "${REPO_ROOT}/sbin/chia-vault-setup" --help >/dev/null
 "${REPO_ROOT}/bin/chia-vault-migrate" --help >/dev/null
+"${REPO_ROOT}/bin/chia-vault-rebalance" --help >/dev/null
 "${REPO_ROOT}/bin/chia-vault-ctl" --help >/dev/null
 "${REPO_ROOT}/bin/chia-vault-ctl" status >/dev/null
 

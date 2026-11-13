@@ -1,3 +1,14 @@
+chia-plot-vault (0.2.0) trixie; urgency=medium
+
+  * Add chia-vault-rebalance CLI plus systemd service and timer
+    (chia-vault-rebalance.timer) to automatically equalize free space across
+    drives whenever free-space spread exceeds REBALANCE_THRESHOLD_GIB.
+  * Route rebalance copies via hidden .rebalance.*.tmp files in /mnt/plots so
+    mergerfs (mfs) automatically places them on the least-full drive with
+    idle I/O scheduling and zero harvester downtime.
+
+ -- Matthew Kennedy <mattkenn4545@gmail.com>  Fri, 13 Nov 2026 14:30:00 -0800
+
 chia-plot-vault (0.1.5) trixie; urgency=medium
 
   * Use mergerfs 2.40 user.mergerfs.branches (+> / -) runtime xattr instead of

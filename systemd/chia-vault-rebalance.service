@@ -1,0 +1,13 @@
+[Unit]
+Description=Chia Plot Vault Free-Space Rebalancer
+Documentation=man:chia-vault-rebalance(1)
+After=mnt-plots.mount
+ConditionPathIsMountPoint=/mnt/plots
+
+[Service]
+Type=oneshot
+User=vaultuser
+Group=vaultuser
+Nice=19
+IOSchedulingClass=idle
+ExecStart=/usr/bin/chia-vault-rebalance

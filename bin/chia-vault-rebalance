@@ -1,0 +1,442 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ==============================================================================
+# chia-vault-rebalance — Automatic free-space equalizer for /mnt/plots
+#
+# Equalizes absolute free space across all active RW mergerfs branches so that
+# incoming plots distribute evenly across every drive.
+#
+# Mechanism:
+#   1. Identifies the mounted RW branch with the least free space (with >=1 plot)
+#      and the RW branch with the most free space.
+#   2. Only acts when (max_free - min_free) exceeds REBALANCE_THRESHOLD_GIB
+#      AND exceeds (2 * plot_size + 10 GiB), guaranteeing zero ping-pong moves.
+#   3. Copies one plot from the fullest branch into ${VAULT_MOUNT}/.rebalance.<plot>.tmp
+#      so mergerfs (category.create=mfs) automatically places it onto the
+#      least-full drive, fsyncs, atomically renames to .plot on the destination
+#      branch, and unlinks the source plot with zero harvester downtime.
+# ==============================================================================
+
+export PATH="/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONF_FILE="${CHIA_VAULT_CONF:-/etc/chia-plot-vault/vault.conf}"
+if [[ ! -f "${CONF_FILE}" && -f "${SCRIPT_DIR}/../etc/chia-plot-vault/vault.conf" ]]; then
+  CONF_FILE="${SCRIPT_DIR}/../etc/chia-plot-vault/vault.conf"
+fi
+if [[ ! -f "${CONF_FILE}" ]]; then
+  echo "ERROR: Configuration file not found: ${CONF_FILE}" >&2
+  exit 1
+fi
+# shellcheck source=/dev/null
+source "${CONF_FILE}"
+
+REBALANCE_ENABLED="${REBALANCE_ENABLED:-1}"
+REBALANCE_THRESHOLD_GIB="${REBALANCE_THRESHOLD_GIB:-180}"
+MIN_FREE_GIB="${MIN_FREE_GIB:-80}"
+
+THRESHOLD_BYTES=$(( REBALANCE_THRESHOLD_GIB * 1024 * 1024 * 1024 ))
+MIN_AVAIL_BYTES=$(( MIN_FREE_GIB * 1024 * 1024 * 1024 ))
+HYSTERESIS_BYTES=$(( 10 * 1024 * 1024 * 1024 )) # 10 GiB anti-oscillation margin
+
+STATE_DIR="${XDG_STATE_HOME:-/home/${VAULT_USER}/.local/state}/chia-plot-vault"
+mkdir -p "${STATE_DIR}" 2>/dev/null || true
+LOG_FILE="${STATE_DIR}/rebalance.log"
+LOCK_FILE="/tmp/chia-vault-rebalance-${VAULT_USER}.lock"
+
+usage() {
+  cat <<EOF
+Usage: chia-vault-rebalance [--plan | --status | --once | --help]
+
+Automatically redistributes .plot files across ${VAULT_MOUNT} branches whenever
+free space across drives becomes imbalanced (> ${REBALANCE_THRESHOLD_GIB} GiB spread).
+
+Options:
+  (no args)   Run rebalance loop until all drives are within threshold (used by systemd timer)
+  --once      Redistribute at most 1 plot if imbalanced, then exit
+  --plan      Calculate and display current free-space spread and target equilibrium
+  --status    Show systemd timer/service status, in-flight transfer, and recent logs
+  --help, -h  Show this help text
+EOF
+}
+
+log() {
+  local msg="[$(date '+%Y-%m-%d %H:%M:%S')] $*"
+  echo "${msg}" | tee -a "${LOG_FILE}" 2>/dev/null || echo "${msg}"
+}
+
+# Populate global arrays:
+#   RW_BRANCHES=()
+#   BRANCH_AVAIL=()
+#   BRANCH_TOTAL=()
+#   BRANCH_PLOTS=()
+scan_branches() {
+  RW_BRANCHES=()
+  BRANCH_AVAIL=()
+  BRANCH_TOTAL=()
+  BRANCH_PLOTS=()
+
+  local raw=""
+  raw="$(getfattr --only-values -n user.mergerfs.branches "${VAULT_MOUNT}/.mergerfs" 2>/dev/null || true)"
+  if [[ -z "${raw}" ]]; then
+    return 1
+  fi
+
+  local IFS=':'
+  for item in ${raw}; do
+    local mode="RW"
+    local path="${item}"
+    if [[ "${item}" == *=* ]]; then
+      path="${item%=*}"
+      mode="${item##*=}"
+    fi
+    [[ "${mode}" == "RW" ]] || continue
+    [[ -d "${path}" ]] || continue
+
+    local disk_root
+    disk_root="$(dirname "${path}")"
+    if [[ "${CHIA_VAULT_ALLOW_UNMOUNTED_TEST:-0}" != "1" ]]; then
+      findmnt -rn "${disk_root}" >/dev/null 2>&1 || continue
+    fi
+
+    local df_line total_b avail_b pcnt
+    df_line="$(df -PB1 "${path}" 2>/dev/null | awk 'NR==2 {print $2, $4}')"
+    total_b="${df_line%% *}"
+    avail_b="${df_line##* }"
+    [[ "${avail_b}" =~ ^[0-9]+$ ]] || continue
+
+    pcnt="$(find "${path}" -maxdepth 1 -type f -name '*.plot' 2>/dev/null | wc -l)"
+
+    RW_BRANCHES+=("${path}")
+    BRANCH_TOTAL+=("${total_b}")
+    BRANCH_AVAIL+=("${avail_b}")
+    BRANCH_PLOTS+=("${pcnt}")
+  done
+
+  (( ${#RW_BRANCHES[@]} >= 2 ))
+}
+
+# Compute min (with >=1 plot) and max available branches into globals:
+#   MIN_IDX, MAX_IDX, SPREAD_BYTES
+compute_extremes() {
+  MIN_IDX=-1
+  MAX_IDX=-1
+  local i
+  for (( i = 0; i < ${#RW_BRANCHES[@]}; i++ )); do
+    if (( MAX_IDX == -1 || BRANCH_AVAIL[i] > BRANCH_AVAIL[MAX_IDX] )); then
+      MAX_IDX="${i}"
+    fi
+    if (( BRANCH_PLOTS[i] > 0 )); then
+      if (( MIN_IDX == -1 || BRANCH_AVAIL[i] < BRANCH_AVAIL[MIN_IDX] )); then
+        MIN_IDX="${i}"
+      fi
+    fi
+  done
+
+  if (( MIN_IDX == -1 || MAX_IDX == -1 )); then
+    SPREAD_BYTES=0
+  else
+    SPREAD_BYTES=$(( BRANCH_AVAIL[MAX_IDX] - BRANCH_AVAIL[MIN_IDX] ))
+  fi
+}
+
+print_plan() {
+  local fstype
+  fstype="$(findmnt -rn -o FSTYPE "${VAULT_MOUNT}" 2>/dev/null || true)"
+  if [[ "${fstype}" != "fuse.mergerfs" && "${CHIA_VAULT_ALLOW_UNMOUNTED_TEST:-0}" != "1" ]]; then
+    echo "ERROR: ${VAULT_MOUNT} is not mounted as fuse.mergerfs." >&2
+    exit 1
+  fi
+
+  if ! scan_branches; then
+    echo "Fewer than 2 active RW branches in ${VAULT_MOUNT}; nothing to balance."
+    exit 0
+  fi
+  compute_extremes
+
+  # Water-filling equilibrium calculation across heterogeneous drive sizes:
+  # Each drive i has current free F_i and max possible free T_i (when 0 plots remain on it).
+  # Target equal free space W satisfies sum_i min(T_i, W) = sum_i F_i.
+  local sum_free=0
+  local i
+  for (( i = 0; i < ${#RW_BRANCHES[@]}; i++ )); do
+    sum_free=$(( sum_free + BRANCH_AVAIL[i] ))
+  done
+
+  # Iterative water-filling (at most N passes)
+  local active_mask=()
+  local remaining_free="${sum_free}"
+  local active_count="${#RW_BRANCHES[@]}"
+  for (( i = 0; i < ${#RW_BRANCHES[@]}; i++ )); do
+    active_mask+=("1")
+  done
+
+  local target_free=0
+  while (( active_count > 0 )); do
+    target_free=$(( remaining_free / active_count ))
+    local capped_any=0
+    for (( i = 0; i < ${#RW_BRANCHES[@]}; i++ )); do
+      if (( active_mask[i] == 1 && BRANCH_TOTAL[i] < target_free )); then
+        active_mask[i]=0
+        remaining_free=$(( remaining_free - BRANCH_TOTAL[i] ))
+        active_count=$(( active_count - 1 ))
+        capped_any=1
+      fi
+    done
+    (( capped_any == 0 )) && break
+  done
+
+  local avg_plot_bytes=$(( 83816204114 )) # ~78.06 GiB k32-c07
+
+  echo "=== Chia Vault Free-Space Balance Plan (${VAULT_MOUNT}) ==="
+  printf "Configured threshold : %d GiB\n" "${REBALANCE_THRESHOLD_GIB}"
+  printf "Current spread       : %d GiB (max free - min non-empty free)\n" "$(( SPREAD_BYTES / 1024 / 1024 / 1024 ))"
+  printf "Target free / drive  : ~%.2f TiB (%d GiB)\n\n" \
+    "$(awk "BEGIN {printf \"%.2f\", ${target_free} / (1024^4)}")" \
+    "$(( target_free / 1024 / 1024 / 1024 ))"
+
+  local est_moves=0
+  for (( i = 0; i < ${#RW_BRANCHES[@]}; i++ )); do
+    local bname avail_gib total_gib tgt_b delta_b delta_plots action
+    bname="$(basename "$(dirname "${RW_BRANCHES[i]}")")"
+    avail_gib=$(( BRANCH_AVAIL[i] / 1024 / 1024 / 1024 ))
+    total_gib=$(( BRANCH_TOTAL[i] / 1024 / 1024 / 1024 ))
+    tgt_b="${target_free}"
+    (( BRANCH_TOTAL[i] < tgt_b )) && tgt_b="${BRANCH_TOTAL[i]}"
+    delta_b=$(( tgt_b - BRANCH_AVAIL[i] ))
+    if (( delta_b > avg_plot_bytes / 2 )); then
+      delta_plots=$(( (delta_b + avg_plot_bytes / 2) / avg_plot_bytes ))
+      est_moves=$(( est_moves + delta_plots ))
+      action="shed ~${delta_plots} plots"
+    elif (( -delta_b > avg_plot_bytes / 2 )); then
+      delta_plots=$(( (-delta_b + avg_plot_bytes / 2) / avg_plot_bytes ))
+      action="receive ~${delta_plots} plots"
+    else
+      action="at equilibrium"
+    fi
+    printf "  %-8s | %4d plots | %5d GiB free / %5d GiB total | %s\n" \
+      "${bname}" "${BRANCH_PLOTS[i]}" "${avail_gib}" "${total_gib}" "${action}"
+  done
+
+  echo ""
+  if (( SPREAD_BYTES > THRESHOLD_BYTES )); then
+    echo "State: IMBALANCED — ~${est_moves} plot moves needed to reach equal-free-space equilibrium."
+  else
+    echo "State: BALANCED — next plots written to ${VAULT_MOUNT} will distribute evenly across drives."
+  fi
+}
+
+print_status() {
+  print_plan
+  echo ""
+  echo "=== Systemd Automation Status ==="
+  local timer_active timer_enabled svc_active
+  timer_enabled="$(systemctl is-enabled chia-vault-rebalance.timer 2>/dev/null || echo "unknown")"
+  timer_active="$(systemctl is-active chia-vault-rebalance.timer 2>/dev/null || echo "inactive")"
+  svc_active="$(systemctl is-active chia-vault-rebalance.service 2>/dev/null || echo "inactive")"
+  echo "  chia-vault-rebalance.timer   : ${timer_active} (${timer_enabled})"
+  echo "  chia-vault-rebalance.service : ${svc_active}"
+
+  local inflight=""
+  inflight="$(find "${DISK_MOUNT_BASE}"/disk*/plots -maxdepth 1 -type f -name '.rebalance.*.tmp' -printf '%p (%k KiB)\n' 2>/dev/null || true)"
+  if [[ -n "${inflight}" ]]; then
+    echo "  In-flight rebalance copy     : ${inflight}"
+  fi
+
+  if [[ -f "${LOG_FILE}" ]]; then
+    echo ""
+    echo "=== Recent Rebalance Log (${LOG_FILE}) ==="
+    tail -n 12 "${LOG_FILE}"
+  fi
+}
+
+cleanup_crash_artifacts() {
+  # 1. Remove any interrupted .rebalance.*.tmp files across branches
+  local br
+  for br in "${RW_BRANCHES[@]}"; do
+    while IFS= read -r -d '' orphan; do
+      log "[RECOVERY] Removing interrupted rebalance temp file: ${orphan}"
+      rm -f "${orphan}"
+    done < <(find "${br}" -maxdepth 1 -type f -name '.rebalance.*.tmp' -print0 2>/dev/null)
+  done
+
+  # 2. Deduplicate any .plot file present on >1 branch (crash between atomic dst mv and src rm)
+  declare -A seen_branch=()
+  declare -A seen_avail=()
+  local i
+  for (( i = 0; i < ${#RW_BRANCHES[@]}; i++ )); do
+    br="${RW_BRANCHES[i]}"
+    while IFS= read -r -d '' pf; do
+      local bn
+      bn="$(basename "${pf}")"
+      if [[ -n "${seen_branch[${bn}]:-}" ]]; then
+        local prev_br="${seen_branch[${bn}]}"
+        local prev_av="${seen_avail[${bn}]}"
+        local s1 s2
+        s1="$(stat -c '%s' "${prev_br}/${bn}" 2>/dev/null || echo 0)"
+        s2="$(stat -c '%s' "${pf}" 2>/dev/null || echo 1)"
+        if (( s1 > 0 && s1 == s2 )); then
+          if (( BRANCH_AVAIL[i] >= prev_av )); then
+            log "[RECOVERY] Removing duplicate source plot ${prev_br}/${bn} (already on ${br})"
+            rm -f "${prev_br}/${bn}"
+            seen_branch["${bn}"]="${br}"
+            seen_avail["${bn}"]="${BRANCH_AVAIL[i]}"
+          else
+            log "[RECOVERY] Removing duplicate plot ${pf} (keeping copy on freer branch ${prev_br})"
+            rm -f "${pf}"
+          fi
+        fi
+      else
+        seen_branch["${bn}"]="${br}"
+        seen_avail["${bn}"]="${BRANCH_AVAIL[i]}"
+      fi
+    done < <(find "${br}" -maxdepth 1 -type f -name '*.plot' -print0 2>/dev/null)
+  done
+}
+
+MODE="loop"
+case "${1:-}" in
+  --help|-h)
+    usage
+    exit 0
+    ;;
+  --plan|--dry-run)
+    print_plan
+    exit 0
+    ;;
+  --status)
+    print_status
+    exit 0
+    ;;
+  --once)
+    MODE="once"
+    ;;
+  "")
+    MODE="loop"
+    ;;
+  *)
+    echo "Unknown option: $1" >&2
+    usage >&2
+    exit 1
+    ;;
+esac
+
+if [[ "${MODE}" == "loop" && "${REBALANCE_ENABLED}" != "1" ]]; then
+  exit 0
+fi
+
+fstype="$(findmnt -rn -o FSTYPE "${VAULT_MOUNT}" 2>/dev/null || true)"
+if [[ "${fstype}" != "fuse.mergerfs" && "${CHIA_VAULT_ALLOW_UNMOUNTED_TEST:-0}" != "1" ]]; then
+  exit 0
+fi
+
+exec 9>"${LOCK_FILE}"
+if ! flock -n 9; then
+  echo "chia-vault-rebalance is already running."
+  exit 0
+fi
+
+if ! scan_branches; then
+  exit 0
+fi
+
+cleanup_crash_artifacts
+
+moves_done=0
+while true; do
+  scan_branches || break
+  compute_extremes
+
+  if (( MIN_IDX == -1 || MAX_IDX == -1 || MIN_IDX == MAX_IDX )); then
+    break
+  fi
+
+  if (( SPREAD_BYTES <= THRESHOLD_BYTES )); then
+    break
+  fi
+
+  src_branch="${RW_BRANCHES[MIN_IDX]}"
+  max_avail="${BRANCH_AVAIL[MAX_IDX]}"
+  src_disk="$(basename "$(dirname "${src_branch}")")"
+
+  src_file="$(find "${src_branch}" -maxdepth 1 -type f -name '*.plot' -print -quit 2>/dev/null || true)"
+  [[ -n "${src_file}" && -f "${src_file}" ]] || break
+
+  fsize="$(stat -c '%s' "${src_file}" 2>/dev/null || echo 0)"
+  (( fsize > 0 )) || break
+
+  # Strict mathematical convergence & safety floor check
+  min_improvement_spread=$(( 2 * fsize + HYSTERESIS_BYTES ))
+  if (( SPREAD_BYTES <= min_improvement_spread )); then
+    break
+  fi
+  if (( max_avail < fsize + MIN_AVAIL_BYTES )); then
+    break
+  fi
+
+  base_name="$(basename "${src_file}")"
+  tmp_name=".rebalance.${base_name}.tmp"
+  pool_tmp_path="${VAULT_MOUNT}/${tmp_name}"
+
+  if (( moves_done == 0 )); then
+    log "=================================================================="
+    log "Imbalance detected: spread=$(( SPREAD_BYTES / 1024 / 1024 / 1024 )) GiB (> ${REBALANCE_THRESHOLD_GIB} GiB threshold). Starting rebalance."
+  fi
+
+  log "[MOVE $(( moves_done + 1 ))] Copying ${src_disk}:${base_name} ($(( fsize / 1024 / 1024 / 1024 )) GiB) -> ${VAULT_MOUNT}/${tmp_name}"
+  t0="$(date +%s)"
+  rsync -a --fsync "${src_file}" "${pool_tmp_path}"
+  t1="$(date +%s)"
+
+  # Discover which underlying branch mergerfs (mfs) placed the temp file on
+  actual_dst_branch=""
+  for br in "${RW_BRANCHES[@]}"; do
+    if [[ -f "${br}/${tmp_name}" ]]; then
+      actual_dst_branch="${br}"
+      break
+    fi
+  done
+
+  if [[ -z "${actual_dst_branch}" ]]; then
+    log "[ERROR] Could not locate ${tmp_name} on any underlying branch! Source plot untouched."
+    exit 1
+  fi
+
+  if [[ "${actual_dst_branch}" == "${src_branch}" ]]; then
+    log "[STOP] mergerfs placed ${tmp_name} back onto ${src_disk}; removing temp copy and stopping."
+    rm -f "${actual_dst_branch}/${tmp_name}"
+    break
+  fi
+
+  dst_size="$(stat -c '%s' "${actual_dst_branch}/${tmp_name}" 2>/dev/null || echo 0)"
+  if (( dst_size != fsize )); then
+    log "[ERROR] Size mismatch on ${actual_dst_branch}/${tmp_name} (${dst_size} != ${fsize}); removing temp copy."
+    rm -f "${actual_dst_branch}/${tmp_name}"
+    exit 1
+  fi
+
+  dst_disk="$(basename "$(dirname "${actual_dst_branch}")")"
+  mv -f "${actual_dst_branch}/${tmp_name}" "${actual_dst_branch}/${base_name}"
+  rm -f "${src_file}"
+
+  elapsed=$(( t1 - t0 ))
+  (( elapsed == 0 )) && elapsed=1
+  mbps=$(( (fsize / 1024 / 1024) / elapsed ))
+  moves_done=$(( moves_done + 1 ))
+
+  scan_branches || true
+  compute_extremes
+  log "[DONE ${moves_done}] ${src_disk} -> ${dst_disk} in ${elapsed}s (~${mbps} MiB/s) | remaining spread=$(( SPREAD_BYTES / 1024 / 1024 / 1024 )) GiB"
+
+  if [[ "${MODE}" == "once" ]]; then
+    break
+  fi
+done
+
+if (( moves_done > 0 )); then
+  scan_branches || true
+  compute_extremes
+  log "Rebalance pass finished (${moves_done} plot(s) redistributed; current spread=$(( SPREAD_BYTES / 1024 / 1024 / 1024 )) GiB)."
+  log "=================================================================="
+fi

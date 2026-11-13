@@ -13,7 +13,8 @@ Installing the `.deb` deploys:
 | `/etc/chia-plot-vault/vault.conf` | Conffile defining target drive IDs, mountpoints, `mergerfs` options, and legacy migration sources |
 | `/usr/sbin/chia-vault-setup` | Hardware-verified drive partitioning/formatting, `chattr +i` root-pool protection, systemd `.mount` unit generation, and single-drive failure verification |
 | `/usr/bin/chia-vault-migrate` | Unprivileged zero-downtime plot migration (`rsync` hidden temp files + atomic rename + `--remove-source-files`) with detached `screen` mode |
-| `/usr/bin/chia-vault-ctl` | Unified status inspector, live `hot-add` / `hot-remove` branch controller, and post-migration ZFS cleanup (`reclaim-zfs`) |
+| `/usr/bin/chia-vault-rebalance` | Automatic free-space equalizer (`chia-vault-rebalance.timer`) that copies plots via `.rebalance.*.tmp` onto the least-full drive whenever drives become imbalanced |
+| `/usr/bin/chia-vault-ctl` | Unified status inspector, `rebalance` summary, live `hot-add` / `hot-remove` branch controller, and post-migration ZFS cleanup (`reclaim-zfs`) |
 | `/usr/share/chia-plot-vault/systemd/` | Templates (`disk.mount.in`, `vault.mount.in`) rendered by `chia-vault-setup` |
 | `/usr/share/bash-completion/completions/chia-vault-ctl` | Bash tab-completion for `chia-vault-ctl` and `chia-vault-migrate` |
 

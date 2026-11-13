@@ -1,0 +1,28 @@
+.TH CHIA-VAULT-REBALANCE 1 "November 2026" "chia-plot-vault 0.2.0" "User Commands"
+.SH NAME
+chia-vault-rebalance \- automatically equalize free space across Chia plot vault drives
+.SH SYNOPSIS
+.B chia-vault-rebalance
+[\fB\-\-plan\fR | \fB\-\-status\fR | \fB\-\-once\fR | \fB\-\-help\fR]
+.SH DESCRIPTION
+\fBchia-vault-rebalance\fR checks free space across all active RW branches of
+\fI/mnt/plots\fR and, whenever the spread between the least-full drive and the
+fullest non-empty drive exceeds \fBREBALANCE_THRESHOLD_GIB\fR, copies plots via
+hidden \fI.rebalance.*.tmp\fR files in \fI/mnt/plots\fR so \fBmergerfs\fR
+automatically places each plot onto the drive with the most free space.
+.SH OPTIONS
+.TP
+.B \-\-plan
+Display current per-drive free space, spread, and estimated moves to reach
+equal-free-space equilibrium without modifying any files.
+.TP
+.B \-\-status
+Display balance plan alongside \fBsystemd\fR timer/service status and recent logs.
+.TP
+.B \-\-once
+Redistribute at most one plot (if imbalanced) and exit.
+.TP
+.B \-\-help
+Display usage information.
+.SH FILES
+.I /etc/chia-plot-vault/vault.conf

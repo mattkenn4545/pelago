@@ -26,6 +26,7 @@ usage() {
   cat <<EOF
 Usage:
   chia-vault-ctl status
+  chia-vault-ctl rebalance [--plan | --status | --once]
   sudo chia-vault-ctl hot-remove <disk01|disk02|disk03|...>
   sudo chia-vault-ctl hot-add    <disk01|disk02|disk03|...>
   sudo chia-vault-ctl reclaim-zfs
@@ -69,18 +70,34 @@ case "${cmd}" in
       done
     fi
 
+    if (( ${#MIGRATION_SOURCES[@]} > 0 )); then
+      echo ""
+      echo "=== Legacy Migration Sources ==="
+      for src_spec in "${MIGRATION_SOURCES[@]}"; do
+        src="${src_spec%:*}"
+        if [[ -d "${src}" ]]; then
+          pcnt="$(find "${src}" -maxdepth 1 -name '*.plot' 2>/dev/null | wc -l)"
+          tcnt="$(find "${src}" -maxdepth 1 -name '*.tmp' 2>/dev/null | wc -l)"
+          echo "  ${src}: ${pcnt} .plot files, ${tcnt} .tmp files"
+        else
+          echo "  ${src}: (removed)"
+        fi
+      done
+    fi
+
     echo ""
-    echo "=== Legacy Migration Sources ==="
-    for src_spec in "${MIGRATION_SOURCES[@]}"; do
-      src="${src_spec%:*}"
-      if [[ -d "${src}" ]]; then
-        pcnt="$(find "${src}" -maxdepth 1 -name '*.plot' 2>/dev/null | wc -l)"
-        tcnt="$(find "${src}" -maxdepth 1 -name '*.tmp' 2>/dev/null | wc -l)"
-        echo "  ${src}: ${pcnt} .plot files, ${tcnt} .tmp files"
-      else
-        echo "  ${src}: (removed)"
-      fi
-    done
+    echo "=== Automatic Rebalancer ==="
+    reb_timer="$(systemctl is-active chia-vault-rebalance.timer 2>/dev/null || echo "inactive")"
+    reb_svc="$(systemctl is-active chia-vault-rebalance.service 2>/dev/null || echo "inactive")"
+    echo "  Timer: ${reb_timer} | Service: ${reb_svc} (threshold: ${REBALANCE_THRESHOLD_GIB:-180} GiB)"
+    inflight_reb="$(find "${DISK_MOUNT_BASE}"/disk*/plots -maxdepth 1 -type f -name '.rebalance.*.tmp' -printf '%p (%k KiB)' 2>/dev/null || true)"
+    if [[ -n "${inflight_reb}" ]]; then
+      echo "  Active transfer: ${inflight_reb}"
+    fi
+    reb_log="/home/${VAULT_USER}/.local/state/chia-plot-vault/rebalance.log"
+    if [[ "${reb_svc}" == "activating" || "${reb_svc}" == "active" ]] && [[ -f "${reb_log}" ]]; then
+      tail -n 4 "${reb_log}" 2>/dev/null || true
+    fi
 
     if pgrep -f "chia-vault-migrate" >/dev/null 2>&1 && [[ "${cmd}" == "status" ]]; then
       if screen -list 2>/dev/null | grep -q "\.chia-migration[[:space:]]"; then
@@ -89,6 +106,15 @@ case "${cmd}" in
         echo "Screen session 'chia-migration' is RUNNING. Recent log entries:"
         tail -n 8 "${LOG_FILE}" 2>/dev/null || true
       fi
+    fi
+    ;;
+
+  rebalance)
+    shift || true
+    if [[ -x "${SCRIPT_DIR}/chia-vault-rebalance" ]]; then
+      exec "${SCRIPT_DIR}/chia-vault-rebalance" "${@:---status}"
+    else
+      exec chia-vault-rebalance "${@:---status}"
     fi
     ;;
 

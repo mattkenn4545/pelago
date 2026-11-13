@@ -5,7 +5,12 @@ _chia_vault_ctl() {
   prev="${COMP_WORDS[COMP_CWORD-1]}"
 
   if [[ "${COMP_CWORD}" -eq 1 ]]; then
-    mapfile -t COMPREPLY < <(compgen -W "status hot-remove hot-add reclaim-zfs help" -- "${cur}")
+    mapfile -t COMPREPLY < <(compgen -W "status rebalance hot-remove hot-add reclaim-zfs help" -- "${cur}")
+    return 0
+  fi
+
+  if [[ "${prev}" == "rebalance" ]]; then
+    mapfile -t COMPREPLY < <(compgen -W "--plan --status --once --help" -- "${cur}")
     return 0
   fi
 
@@ -24,5 +29,11 @@ _chia_vault_migrate() {
   mapfile -t COMPREPLY < <(compgen -W "--start-background --status --help" -- "${cur}")
 }
 
+_chia_vault_rebalance() {
+  local cur="${COMP_WORDS[COMP_CWORD]}"
+  mapfile -t COMPREPLY < <(compgen -W "--plan --status --once --help" -- "${cur}")
+}
+
 complete -F _chia_vault_ctl chia-vault-ctl
 complete -F _chia_vault_migrate chia-vault-migrate
+complete -F _chia_vault_rebalance chia-vault-rebalance
