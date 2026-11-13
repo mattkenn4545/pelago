@@ -1,3 +1,10 @@
+chia-plot-vault (0.2.1) trixie; urgency=medium
+
+  * Match rsync random-suffix temp files (.rebalance.*) in in-flight status
+    and crash-recovery cleanup, and clean up oneshot activating state output.
+
+ -- Matthew Kennedy <mattkenn4545@gmail.com>  Fri, 13 Nov 2026 14:31:00 -0800
+
 chia-plot-vault (0.2.0) trixie; urgency=medium
 
   * Add chia-vault-rebalance CLI plus systemd service and timer

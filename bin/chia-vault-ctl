@@ -87,10 +87,10 @@ case "${cmd}" in
 
     echo ""
     echo "=== Automatic Rebalancer ==="
-    reb_timer="$(systemctl is-active chia-vault-rebalance.timer 2>/dev/null || echo "inactive")"
-    reb_svc="$(systemctl is-active chia-vault-rebalance.service 2>/dev/null || echo "inactive")"
-    echo "  Timer: ${reb_timer} | Service: ${reb_svc} (threshold: ${REBALANCE_THRESHOLD_GIB:-180} GiB)"
-    inflight_reb="$(find "${DISK_MOUNT_BASE}"/disk*/plots -maxdepth 1 -type f -name '.rebalance.*.tmp' -printf '%p (%k KiB)' 2>/dev/null || true)"
+    reb_timer="$(systemctl is-active chia-vault-rebalance.timer 2>/dev/null || true)"
+    reb_svc="$(systemctl is-active chia-vault-rebalance.service 2>/dev/null || true)"
+    echo "  Timer: ${reb_timer:-inactive} | Service: ${reb_svc:-inactive} (threshold: ${REBALANCE_THRESHOLD_GIB:-180} GiB)"
+    inflight_reb="$(find "${DISK_MOUNT_BASE}"/disk*/plots -maxdepth 1 -type f -name '.rebalance.*' -printf '%p (%k KiB)' 2>/dev/null || true)"
     if [[ -n "${inflight_reb}" ]]; then
       echo "  Active transfer: ${inflight_reb}"
     fi

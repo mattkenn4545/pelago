@@ -232,14 +232,14 @@ print_status() {
   echo ""
   echo "=== Systemd Automation Status ==="
   local timer_active timer_enabled svc_active
-  timer_enabled="$(systemctl is-enabled chia-vault-rebalance.timer 2>/dev/null || echo "unknown")"
-  timer_active="$(systemctl is-active chia-vault-rebalance.timer 2>/dev/null || echo "inactive")"
-  svc_active="$(systemctl is-active chia-vault-rebalance.service 2>/dev/null || echo "inactive")"
-  echo "  chia-vault-rebalance.timer   : ${timer_active} (${timer_enabled})"
-  echo "  chia-vault-rebalance.service : ${svc_active}"
+  timer_enabled="$(systemctl is-enabled chia-vault-rebalance.timer 2>/dev/null || true)"
+  timer_active="$(systemctl is-active chia-vault-rebalance.timer 2>/dev/null || true)"
+  svc_active="$(systemctl is-active chia-vault-rebalance.service 2>/dev/null || true)"
+  echo "  chia-vault-rebalance.timer   : ${timer_active:-inactive} (${timer_enabled:-unknown})"
+  echo "  chia-vault-rebalance.service : ${svc_active:-inactive}"
 
   local inflight=""
-  inflight="$(find "${DISK_MOUNT_BASE}"/disk*/plots -maxdepth 1 -type f -name '.rebalance.*.tmp' -printf '%p (%k KiB)\n' 2>/dev/null || true)"
+  inflight="$(find "${DISK_MOUNT_BASE}"/disk*/plots -maxdepth 1 -type f -name '.rebalance.*' -printf '%p (%k KiB)\n' 2>/dev/null || true)"
   if [[ -n "${inflight}" ]]; then
     echo "  In-flight rebalance copy     : ${inflight}"
   fi
@@ -258,7 +258,7 @@ cleanup_crash_artifacts() {
     while IFS= read -r -d '' orphan; do
       log "[RECOVERY] Removing interrupted rebalance temp file: ${orphan}"
       rm -f "${orphan}"
-    done < <(find "${br}" -maxdepth 1 -type f -name '.rebalance.*.tmp' -print0 2>/dev/null)
+    done < <(find "${br}" -maxdepth 1 -type f -name '.rebalance.*' -print0 2>/dev/null)
   done
 
   # 2. Deduplicate any .plot file present on >1 branch (crash between atomic dst mv and src rm)
