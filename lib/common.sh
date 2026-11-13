@@ -60,18 +60,20 @@ pelago_resolve_vault() {
       echo "ERROR: Configuration file not found: ${PELAGO_CONF}" >&2
       return 1
     fi
-    PELAGO_RESOLVED_CONF="${PELAGO_CONF}"
-    PELAGO_RESOLVED_VAULT="${requested:-$(basename "${PELAGO_CONF}" .conf)}"
+    PELAGO_RESOLVED_CONF="$(cd "$(dirname "${PELAGO_CONF}")" && pwd)/$(basename "${PELAGO_CONF}")"
+    PELAGO_RESOLVED_VAULT="${requested:-$(basename "${PELAGO_RESOLVED_CONF}" .conf)}"
     return 0
   fi
 
   if [[ -n "${requested}" ]]; then
     if [[ "${requested}" == */* || "${requested}" == *.conf ]]; then
       if [[ -f "${requested}" ]]; then
-        PELAGO_RESOLVED_CONF="${requested}"
-        PELAGO_RESOLVED_VAULT="$(basename "${requested}" .conf)"
+        PELAGO_RESOLVED_CONF="$(cd "$(dirname "${requested}")" && pwd)/$(basename "${requested}")"
+        PELAGO_RESOLVED_VAULT="$(basename "${PELAGO_RESOLVED_CONF}" .conf)"
         return 0
       fi
+      echo "ERROR: Configuration file not found: ${requested}" >&2
+      return 1
     fi
     local candidate="${PELAGO_CONF_DIR}/${requested}.conf"
     if [[ ! -f "${candidate}" ]]; then
@@ -137,6 +139,7 @@ pelago_validate_colocate_config() {
 
   NORM_RULE_PREFIXES=()
   NORM_RULE_DEPTHS=()
+  declare -A seen_rule_prefix=()
 
   local rule raw_prefix rdepth norm_prefix pdepth
   for rule in "${COLOCATE_RULES[@]}"; do
@@ -152,6 +155,11 @@ pelago_validate_colocate_config() {
       echo "ERROR: Invalid COLOCATE_RULES prefix '${raw_prefix}' in ${CONF_FILE}." >&2
       return 1
     fi
+    if [[ -n "${seen_rule_prefix[${norm_prefix}]:-}" ]]; then
+      echo "ERROR: Duplicate COLOCATE_RULES prefix '${norm_prefix}' in ${CONF_FILE}." >&2
+      return 1
+    fi
+    seen_rule_prefix["${norm_prefix}"]=1
     if [[ ! "${rdepth}" =~ ^[0-9]+$ ]]; then
       echo "ERROR: Invalid COLOCATE_RULES depth '${rdepth}' for '${norm_prefix}' in ${CONF_FILE}." >&2
       return 1
@@ -196,7 +204,11 @@ pelago_load_vault() {
 
   VAULT_MOUNT="${VAULT_MOUNT:-/mnt/${VAULT_NAME}}"
   DISK_MOUNT_BASE="${DISK_MOUNT_BASE:-/mnt/${VAULT_NAME}-disks}"
-  BRANCH_SUBDIR="${BRANCH_SUBDIR:-data}"
+  BRANCH_SUBDIR="$(pelago_normalize_relpath "${BRANCH_SUBDIR:-data}")"
+  if [[ -z "${BRANCH_SUBDIR}" || "/${BRANCH_SUBDIR}/" == *"/../"* || "/${BRANCH_SUBDIR}/" == *"/./"* ]]; then
+    echo "ERROR: Invalid BRANCH_SUBDIR='${BRANCH_SUBDIR}' in ${CONF_FILE}." >&2
+    return 1
+  fi
   DISK_LABEL_PREFIX="${DISK_LABEL_PREFIX:-pelago-${VAULT_NAME}-}"
   EXT4_MKFS_ARGS="${EXT4_MKFS_ARGS:--m 0}"
 
@@ -285,38 +297,69 @@ pelago_is_ignored_entry_name() {
   return 1
 }
 
+pelago_name_matches_glob_list() {
+  local bn="$1"
+  local glob_list="$2"
+  local pat parts=()
+  IFS='|' read -r -a parts <<< "${glob_list}"
+  for pat in "${parts[@]}"; do
+    [[ -n "${pat}" ]] || continue
+    # shellcheck disable=SC2053
+    if [[ "${bn}" == ${pat} ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+pelago_find_matches_glob_list() {
+  local dir_path="$1"
+  local glob_list="$2"
+  local only_regular="${3:-0}"
+  local pat parts=() expr=()
+  IFS='|' read -r -a parts <<< "${glob_list}"
+  for pat in "${parts[@]}"; do
+    [[ -n "${pat}" ]] || continue
+    if (( ${#expr[@]} > 0 )); then
+      expr+=("-o")
+    fi
+    expr+=("-name" "${pat}")
+  done
+  (( ${#expr[@]} > 0 )) || return 1
+
+  local hit=""
+  if (( only_regular == 1 )); then
+    hit="$(find "${dir_path}" -type f \( "${expr[@]}" \) -print -quit 2>/dev/null || true)"
+  else
+    hit="$(find "${dir_path}" \( "${expr[@]}" \) -print -quit 2>/dev/null || true)"
+  fi
+  [[ -n "${hit}" ]]
+}
+
 pelago_file_matches_filters() {
   local bn="$1"
   if pelago_is_ignored_entry_name "${bn}"; then
     return 1
   fi
-  # Skip rsync hidden partial files (e.g. .plot-k32.plot.a1B2c3)
-  if [[ "${bn}" == .* && "${bn}" != "${INCLUDE_GLOB}" ]]; then
+  # Skip rsync hidden partial files (e.g. .plot-k32.plot.a1B2c3) unless explicitly included
+  if [[ "${bn}" == .* ]]; then
+    if [[ -z "${INCLUDE_GLOB}" || "${INCLUDE_GLOB}" == "*" ]] || ! pelago_name_matches_glob_list "${bn}" "${INCLUDE_GLOB}"; then
+      return 1
+    fi
+  fi
+  if [[ -n "${EXCLUDE_GLOB}" ]] && pelago_name_matches_glob_list "${bn}" "${EXCLUDE_GLOB}"; then
     return 1
   fi
-  if [[ -n "${EXCLUDE_GLOB}" ]]; then
-    # shellcheck disable=SC2053
-    if [[ "${bn}" == ${EXCLUDE_GLOB} ]]; then
-      return 1
-    fi
-  fi
-  if [[ -n "${INCLUDE_GLOB}" && "${INCLUDE_GLOB}" != "*" ]]; then
-    # shellcheck disable=SC2053
-    if [[ "${bn}" != ${INCLUDE_GLOB} ]]; then
-      return 1
-    fi
+  if [[ -n "${INCLUDE_GLOB}" && "${INCLUDE_GLOB}" != "*" ]] && ! pelago_name_matches_glob_list "${bn}" "${INCLUDE_GLOB}"; then
+    return 1
   fi
   return 0
 }
 
 pelago_dir_has_excluded_files() {
   local dir_path="$1"
-  if [[ -n "${EXCLUDE_GLOB}" ]]; then
-    local hit=""
-    hit="$(find "${dir_path}" -name "${EXCLUDE_GLOB}" -print -quit 2>/dev/null || true)"
-    if [[ -n "${hit}" ]]; then
-      return 0
-    fi
+  if [[ -n "${EXCLUDE_GLOB}" ]] && pelago_find_matches_glob_list "${dir_path}" "${EXCLUDE_GLOB}" 0; then
+    return 0
   fi
   return 1
 }
@@ -329,6 +372,71 @@ pelago_dir_file_stats() {
     { c += 1; s += $1 }
     END { printf "%d %0.f\n", c, s }
   '
+}
+
+# Deterministic content/structure digest of a directory subtree (regular file paths+sizes,
+# symlink paths+targets, and subdirectory paths, immune to ext4 directory block-size differences)
+pelago_dir_tree_digest() {
+  local dir_path="$1"
+  [[ -d "${dir_path}" ]] || { echo "missing"; return 0; }
+  find "${dir_path}" -mindepth 1 \( \
+    -type f -printf 'f\t%s\t%P\0' -o \
+    -type l -printf 'l\t%l\t%P\0' -o \
+    -type d -printf 'd\t%P\0' \
+  \) 2>/dev/null | LC_ALL=C sort -z | sha256sum | awk '{print $1}'
+}
+
+# Source-mutation digest including mtimes so concurrent writes during rsync are caught
+pelago_dir_source_state_digest() {
+  local dir_path="$1"
+  [[ -d "${dir_path}" ]] || { echo "missing"; return 0; }
+  find "${dir_path}" -mindepth 1 \( \
+    -type f -printf 'f\t%s\t%T@\t%P\0' -o \
+    -type l -printf 'l\t%l\t%T@\t%P\0' -o \
+    -type d -printf 'd\t%T@\t%P\0' \
+  \) 2>/dev/null | LC_ALL=C sort -z | sha256sum | awk '{print $1}'
+}
+
+# Safely remove from $1 only files/symlinks verified to exist identically in $2, then prune empty dirs.
+# Any file created or modified concurrently in $1 after copy is preserved untouched.
+pelago_safe_remove_copied_tree() {
+  local src_dir="$1"
+  local dst_dir="$2"
+  [[ -d "${src_dir}" && -d "${dst_dir}" ]] || return 0
+
+  local rel_p src_sz dst_sz src_lnk dst_lnk
+  while IFS= read -r -d '' rel_p; do
+    [[ -f "${dst_dir}/${rel_p}" && ! -L "${dst_dir}/${rel_p}" ]] || continue
+    src_sz="$(stat -c '%s' "${src_dir}/${rel_p}" 2>/dev/null || echo -1)"
+    dst_sz="$(stat -c '%s' "${dst_dir}/${rel_p}" 2>/dev/null || echo -2)"
+    if (( src_sz >= 0 && src_sz == dst_sz )); then
+      rm -f "${src_dir}/${rel_p}"
+    fi
+  done < <(find "${src_dir}" -mindepth 1 -type f -printf '%P\0' 2>/dev/null)
+
+  while IFS= read -r -d '' rel_p; do
+    [[ -L "${dst_dir}/${rel_p}" ]] || continue
+    src_lnk="$(readlink "${src_dir}/${rel_p}" 2>/dev/null || true)"
+    dst_lnk="$(readlink "${dst_dir}/${rel_p}" 2>/dev/null || true)"
+    if [[ "${src_lnk}" == "${dst_lnk}" ]]; then
+      rm -f "${src_dir}/${rel_p}"
+    fi
+  done < <(find "${src_dir}" -mindepth 1 -type l -printf '%P\0' 2>/dev/null)
+
+  find "${src_dir}" -depth -type d -empty -delete 2>/dev/null || true
+}
+
+pelago_branch_disk_root() {
+  local br_path="${1%/}"
+  if [[ -n "${BRANCH_SUBDIR:-}" && "${br_path}" == *"/${BRANCH_SUBDIR}" ]]; then
+    printf '%s' "${br_path%/"${BRANCH_SUBDIR}"}"
+  else
+    dirname "${br_path}"
+  fi
+}
+
+pelago_branch_disk_name() {
+  basename "$(pelago_branch_disk_root "$1")"
 }
 
 # Scan active RW branches into globals:
@@ -366,7 +474,7 @@ pelago_scan_rw_branches() {
     [[ "${mode}" == "RW" ]] || continue
     [[ -d "${path}" ]] || continue
 
-    disk_root="$(dirname "${path}")"
+    disk_root="$(pelago_branch_disk_root "${path}")"
     if [[ "${PELAGO_TEST_MODE:-0}" != "1" && "${PELAGO_ALLOW_UNMOUNTED_TEST:-0}" != "1" ]]; then
       findmnt -rn "${disk_root}" >/dev/null 2>&1 || continue
     fi
@@ -552,9 +660,7 @@ pelago_scan_units_in_root() {
             continue
           fi
           if [[ -n "${INCLUDE_GLOB}" && "${INCLUDE_GLOB}" != "*" ]]; then
-            local has_inc=""
-            has_inc="$(find "${entry}" -type f -name "${INCLUDE_GLOB}" -print -quit 2>/dev/null || true)"
-            [[ -n "${has_inc}" ]] || continue
+            pelago_find_matches_glob_list "${entry}" "${INCLUDE_GLOB}" 1 || continue
           fi
           local stats_line ucnt usize
           stats_line="$(pelago_dir_file_stats "${entry}")"

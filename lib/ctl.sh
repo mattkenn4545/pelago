@@ -90,7 +90,11 @@ pelago_status_single() {
   fi
 
   local session_name="pelago-migrate-${VAULT_NAME}"
-  if command -v screen >/dev/null 2>&1 && (screen -list 2>/dev/null || true) | grep -q "\\.${session_name}[[:space:]]"; then
+  local screen_out=""
+  if command -v screen >/dev/null 2>&1; then
+    screen_out="$(screen -list 2>/dev/null || true)"
+  fi
+  if grep -Eq "\\.${session_name}[[:space:]]" <<< "${screen_out}"; then
     echo ""
     echo "=== Active Migration ==="
     echo "Screen session '${session_name}' is RUNNING. Recent log entries:"
@@ -113,8 +117,12 @@ pelago_status_main() {
         show_all=1
         ;;
       -v|--vault)
+        if (( $# < 2 )) || [[ -z "${2:-}" ]]; then
+          echo "ERROR: Option '$1' requires a vault name." >&2
+          return 1
+        fi
         shift
-        vault_arg="${1:-}"
+        vault_arg="$1"
         ;;
       -*)
         echo "Unknown option for status: $1" >&2
@@ -189,25 +197,53 @@ pelago_init_main() {
         pelago_list_presets
         return 0
         ;;
-      --preset|-p)
+      -v|--vault)
+        if (( $# < 2 )) || [[ -z "${2:-}" ]]; then
+          echo "ERROR: Option '$1' requires a vault name." >&2
+          return 1
+        fi
         shift
-        preset="${1:-}"
+        vault_name="$1"
+        ;;
+      --preset|-p)
+        if (( $# < 2 )) || [[ -z "${2:-}" ]]; then
+          echo "ERROR: Option '$1' requires a preset name." >&2
+          return 1
+        fi
+        shift
+        preset="$1"
         ;;
       --mount|-m)
+        if (( $# < 2 )) || [[ -z "${2:-}" ]]; then
+          echo "ERROR: Option '$1' requires a mount path." >&2
+          return 1
+        fi
         shift
-        custom_mount="${1:-}"
+        custom_mount="$1"
         ;;
       --disks-base)
+        if (( $# < 2 )) || [[ -z "${2:-}" ]]; then
+          echo "ERROR: Option '$1' requires a directory path." >&2
+          return 1
+        fi
         shift
-        custom_disks_base="${1:-}"
+        custom_disks_base="$1"
         ;;
       --user|-u)
+        if (( $# < 2 )) || [[ -z "${2:-}" ]]; then
+          echo "ERROR: Option '$1' requires a username." >&2
+          return 1
+        fi
         shift
-        custom_user="${1:-}"
+        custom_user="$1"
         ;;
       --colocate-depth)
+        if (( $# < 2 )) || [[ -z "${2:-}" ]]; then
+          echo "ERROR: Option '$1' requires a depth integer." >&2
+          return 1
+        fi
         shift
-        custom_depth="${1:-}"
+        custom_depth="$1"
         ;;
       --force|-f)
         force=1
@@ -280,6 +316,11 @@ pelago_init_main() {
 
   if [[ -n "${custom_depth}" ]]; then
     content="$(printf '%s\n' "${content}" | sed -E "s/^COLOCATE_DEPTH=.*/COLOCATE_DEPTH=${custom_depth}/")"
+    if (( custom_depth > 0 )); then
+      content="${content//category.create=mfs/category.create=mspmfs}"
+    elif grep -Eq '^COLOCATE_RULES=\([[:space:]]*\)' <<< "${content}"; then
+      content="${content//category.create=mspmfs/category.create=mfs}"
+    fi
   fi
 
   printf '%s\n' "${content}" > "${target_conf}"
@@ -305,8 +346,12 @@ pelago_parse_hotplug_args() {
         return 2
         ;;
       -v|--vault)
+        if (( $# < 2 )) || [[ -z "${2:-}" ]]; then
+          echo "ERROR: Option '$1' requires a vault name." >&2
+          return 1
+        fi
         shift
-        HOT_VAULT="${1:-}"
+        HOT_VAULT="$1"
         ;;
       -*)
         echo "Unknown option: $1" >&2
@@ -326,6 +371,14 @@ pelago_parse_hotplug_args() {
     HOT_DISK="${pos[0]}"
   else
     echo "Usage: sudo pelago ${action_name} [<vault>] <disk01|disk02|...>" >&2
+    return 1
+  fi
+
+  if [[ "${HOT_DISK}" =~ ^[0-9]+$ ]]; then
+    HOT_DISK="disk${HOT_DISK}"
+  fi
+  if [[ ! "${HOT_DISK}" =~ ^disk[a-zA-Z0-9_-]+$ ]]; then
+    echo "ERROR: Invalid disk identifier '${HOT_DISK}' (expected e.g. disk01 or 01)." >&2
     return 1
   fi
   return 0
@@ -349,12 +402,20 @@ pelago_hot_remove_main() {
 
   pelago_load_vault "${HOT_VAULT}" || return 1
 
-  local branch="${DISK_MOUNT_BASE}/${HOT_DISK}/${BRANCH_SUBDIR}"
-  echo "Removing branch ${branch} live from ${VAULT_MOUNT}..."
-  setfattr -n user.mergerfs.branches -v "-${branch}" "${VAULT_MOUNT}/.mergerfs"
+  local mount_dir="${DISK_MOUNT_BASE}/${HOT_DISK}"
+  local branch="${mount_dir}/${BRANCH_SUBDIR}"
+  local current_branches=""
+  current_branches="$(getfattr --only-values -n user.mergerfs.srcmounts "${VAULT_MOUNT}/.mergerfs" 2>/dev/null || true)"
+  if [[ ":${current_branches}:" == *":${branch}:"* ]]; then
+    echo "Removing branch ${branch} live from ${VAULT_MOUNT}..."
+    setfattr -n user.mergerfs.branches -v "-${branch}" "${VAULT_MOUNT}/.mergerfs"
+  fi
   local escaped_unit
-  escaped_unit="$(systemd-escape -p --suffix=mount "${DISK_MOUNT_BASE}/${HOT_DISK}")"
-  systemctl stop "${escaped_unit}" || umount -l "${DISK_MOUNT_BASE}/${HOT_DISK}"
+  escaped_unit="$(systemd-escape -p --suffix=mount "${mount_dir}")"
+  systemctl stop "${escaped_unit}" || umount -l "${mount_dir}"
+  if ! findmnt -rn "${mount_dir}" >/dev/null 2>&1 && [[ -d "${mount_dir}" ]] && [[ -z "$(ls -A "${mount_dir}" 2>/dev/null || true)" ]]; then
+    chattr +i "${mount_dir}" 2>/dev/null || true
+  fi
   echo "Disk ${HOT_DISK} safely detached from '${VAULT_NAME}' and unmounted. Active branches:"
   getfattr --only-values -n user.mergerfs.branches "${VAULT_MOUNT}/.mergerfs"
   echo ""
@@ -383,12 +444,22 @@ pelago_hot_add_main() {
   local escaped_unit
   escaped_unit="$(systemd-escape -p --suffix=mount "${mount_dir}")"
   systemctl start "${escaped_unit}"
+  if ! findmnt -rn "${mount_dir}" >/dev/null 2>&1; then
+    echo "ERROR: ${mount_dir} failed to mount; refusing to attach unmounted directory to ${VAULT_MOUNT}." >&2
+    return 1
+  fi
   mkdir -p "${branch}"
   chown "${VAULT_USER}:${VAULT_GROUP}" "${mount_dir}" "${branch}"
   chmod 0775 "${branch}"
 
-  echo "Adding branch ${branch} live to ${VAULT_MOUNT}..."
-  setfattr -n user.mergerfs.branches -v "+>${branch}" "${VAULT_MOUNT}/.mergerfs"
+  local current_branches=""
+  current_branches="$(getfattr --only-values -n user.mergerfs.srcmounts "${VAULT_MOUNT}/.mergerfs" 2>/dev/null || true)"
+  if [[ ":${current_branches}:" != *":${branch}:"* ]]; then
+    echo "Adding branch ${branch} live to ${VAULT_MOUNT}..."
+    setfattr -n user.mergerfs.branches -v "+>${branch}" "${VAULT_MOUNT}/.mergerfs"
+  else
+    echo "Branch ${branch} is already attached to ${VAULT_MOUNT}."
+  fi
 
   if pelago_scan_rw_branches; then
     pelago_sync_spanning_dirs

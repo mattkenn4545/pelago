@@ -46,3 +46,7 @@ sudo pelago setup media
 pelago status
 pelago rebalance media --plan
 ```
+
+## Legacy `chia-plot-vault` Upgrade Note
+
+Installing `pelago` + `pelago-chia` replaces `chia-plot-vault` in-place, migrates `/etc/chia-plot-vault/vault.conf` to `/etc/pelago/vaults.d/plots.conf`, and hands off periodic balancing to `pelago-rebalance@plots.timer` without unmounting `/mnt/plots`. Note that `chia-plot-vault` (v0.2.1) remains in `dpkg` `rc` state after replacement; avoid running `apt purge chia-plot-vault` / `dpkg --purge chia-plot-vault` while `/mnt/plots` is actively mounted, as the legacy v0.2.1 `postrm` script stops and deletes `mnt-plots.mount` (if ever purged during a maintenance window, re-run `sudo pelago setup plots --skip-fail-test` to re-render the mount units).

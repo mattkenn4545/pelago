@@ -46,9 +46,12 @@ GLOBAL_VAULT=""
 while (( $# > 0 )); do
   case "$1" in
     -v|--vault)
-      shift
-      GLOBAL_VAULT="${1:-}"
-      shift
+      if (( $# < 2 )) || [[ -z "${2:-}" ]]; then
+        echo "ERROR: Option '$1' requires a vault name." >&2
+        exit 1
+      fi
+      GLOBAL_VAULT="$2"
+      shift 2
       ;;
     -V|--version|version)
       echo "pelago ${PELAGO_VERSION}"

@@ -42,8 +42,12 @@ pelago_setup_main() {
         skip_fail_test=1
         ;;
       -v|--vault)
+        if (( $# < 2 )) || [[ -z "${2:-}" ]]; then
+          echo "ERROR: Option '$1' requires a vault name." >&2
+          return 1
+        fi
         shift
-        vault_arg="${1:-}"
+        vault_arg="$1"
         ;;
       -*)
         echo "Unknown option for setup: $1" >&2
@@ -104,12 +108,14 @@ pelago_setup_main() {
     real_dev="$(readlink -f "${disk_path}")"
     echo "--- Checking disk${slot}: ${disk_path} (${real_dev}) ---"
 
-    if lsblk -no FSTYPE "${real_dev}" | grep -qx "zfs_member"; then
+    local lsblk_fs lsblk_types
+    lsblk_fs="$(lsblk -no FSTYPE "${real_dev}" 2>/dev/null || true)"
+    if grep -qx "zfs_member" <<< "${lsblk_fs}"; then
       echo "ERROR: ${real_dev} contains a zfs_member signature! Aborting for safety." >&2
       return 1
     fi
 
-    smartctl -H "${real_dev}" | grep -E "SMART overall-health|SMART Health Status" || true
+    { smartctl -H "${real_dev}" || true; } | grep -E "SMART overall-health|SMART Health Status" || true
 
     part_path="$(pelago_resolve_part1_path "${disk_path}")"
     existing_label="$(blkid -s LABEL -o value "${part_path}" 2>/dev/null || true)"
@@ -117,9 +123,14 @@ pelago_setup_main() {
     if [[ "${existing_label}" == "${label}" ]]; then
       echo "Partition ${part_path} already formatted with LABEL=${label}; skipping mkfs."
     else
-      existing_fs="$(lsblk -no FSTYPE "${real_dev}" | tr -d '[:space:]')"
+      existing_fs="$(tr -d '[:space:]' <<< "${lsblk_fs}")"
       if [[ -n "${existing_fs}" ]]; then
         echo "ERROR: ${real_dev} has unexpected existing filesystem '${existing_fs}' (expected empty or LABEL=${label}). Aborting." >&2
+        return 1
+      fi
+      lsblk_types="$(lsblk -rno TYPE "${real_dev}" 2>/dev/null | grep -vx 'disk' || true)"
+      if [[ -n "${lsblk_types}" ]]; then
+        echo "ERROR: ${real_dev} already contains partition/volume entries (${lsblk_types//$'\n'/, }) without LABEL=${label}. Aborting." >&2
         return 1
       fi
 

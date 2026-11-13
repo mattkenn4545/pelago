@@ -58,7 +58,7 @@ _pelago() {
       local disks=""
       if [[ -f "/etc/pelago/vaults.d/${prev}.conf" ]]; then
         local dbase
-        dbase="$(bash -c "source '/etc/pelago/vaults.d/${prev}.conf' 2>/dev/null; printf '%s' \"\${DISK_MOUNT_BASE:-}\"")"
+        dbase="$(bash -c 'source "$1" 2>/dev/null; printf "%s" "${DISK_MOUNT_BASE:-}"' _ "/etc/pelago/vaults.d/${prev}.conf")"
         if [[ -n "${dbase}" && -d "${dbase}" ]]; then
           disks="$(find "${dbase}" -mindepth 1 -maxdepth 1 -type d -printf '%f ' 2>/dev/null)"
         fi

@@ -45,13 +45,29 @@ while (( $# > 0 )); do
       usage
       exit 0
       ;;
-    --dataset)
+    -v|--vault)
+      if (( $# < 2 )) || [[ -z "${2:-}" ]]; then
+        echo "ERROR: Option '$1' requires a vault name." >&2
+        exit 1
+      fi
       shift
-      ZFS_DATASET="${1:-}"
+      VAULT_ARG="$1"
+      ;;
+    --dataset)
+      if (( $# < 2 )) || [[ -z "${2:-}" ]]; then
+        echo "ERROR: Option '$1' requires a dataset name." >&2
+        exit 1
+      fi
+      shift
+      ZFS_DATASET="$1"
       ;;
     --pool)
+      if (( $# < 2 )) || [[ -z "${2:-}" ]]; then
+        echo "ERROR: Option '$1' requires a pool name." >&2
+        exit 1
+      fi
       shift
-      ZFS_POOL="${1:-}"
+      ZFS_POOL="$1"
       ;;
     -*)
       echo "Unknown option: $1" >&2
@@ -88,10 +104,12 @@ done
 user_home="$(getent passwd "${VAULT_USER}" 2>/dev/null | cut -d: -f6 || echo "/home/${VAULT_USER}")"
 chia_cfg="${user_home}/.chia/mainnet/config/config.yaml"
 if [[ -f "${chia_cfg}" && -x "${CHIA_BIN}" ]]; then
+  bb_lines="$(pgrep -af bladebit 2>/dev/null || true)"
   for src_spec in "${MIGRATION_SOURCES[@]}"; do
     src="${src_spec%:*}"
+    src="${src%/}"
     if grep -Fq "${src}" "${chia_cfg}"; then
-      if pgrep -af bladebit | grep -Fq " ${src}"; then
+      if [[ -n "${bb_lines}" ]] && { grep -Fq " ${src} " <<< "${bb_lines} " || grep -Fq " ${src}/" <<< "${bb_lines}" || grep -Fq "=${src} " <<< "${bb_lines} " || grep -Fq "=${src}/" <<< "${bb_lines}"; }; then
         echo "Skipping 'chia plots remove -d ${src}' because BladeBit is still targeting ${src}."
       else
         echo "Removing ${src} from Chia harvester config..."

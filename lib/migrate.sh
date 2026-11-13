@@ -35,8 +35,12 @@ pelago_migrate_main() {
         action="background"
         ;;
       -v|--vault)
+        if (( $# < 2 )) || [[ -z "${2:-}" ]]; then
+          echo "ERROR: Option '$1' requires a vault name." >&2
+          return 1
+        fi
         shift
-        vault_arg="${1:-}"
+        vault_arg="$1"
         ;;
       -*)
         echo "Unknown option for migrate: $1" >&2
@@ -58,7 +62,44 @@ pelago_migrate_main() {
 
   pelago_load_vault "${vault_arg}" || return 1
 
+  # Drop privileges from root to VAULT_USER when all migration sources are accessible by VAULT_USER
+  # so state/locks, screen sessions, destination folders, and hooks belong to VAULT_USER.
+  if [[ "${EUID}" -eq 0 && "${VAULT_USER}" != "root" && "${PELAGO_PRIV_DROPPED:-0}" != "1" ]]; then
+    if id "${VAULT_USER}" >/dev/null 2>&1 && command -v runuser >/dev/null 2>&1; then
+      local can_drop=1 s_spec s_dir
+      for s_spec in "${MIGRATION_SOURCES[@]}"; do
+        s_dir="${s_spec%:*}"
+        if [[ -d "${s_dir}" ]] && ! runuser -u "${VAULT_USER}" -- test -r "${s_dir}" -a -w "${s_dir}" 2>/dev/null; then
+          can_drop=0
+          break
+        fi
+      done
+      if (( can_drop == 1 )); then
+        local cli_bin="${PELAGO_BIN:-/usr/bin/pelago}"
+        local fwd_args=("migrate" "${VAULT_NAME}")
+        if [[ "${action}" == "status" ]]; then
+          fwd_args+=("--status")
+        elif [[ "${action}" == "background" ]]; then
+          fwd_args+=("--start-background")
+        fi
+        exec env PELAGO_PRIV_DROPPED=1 \
+          PELAGO_CONF="${CONF_FILE}" \
+          PELAGO_CONF_DIR="${PELAGO_CONF_DIR}" \
+          PELAGO_LIB_DIR="${PELAGO_LIB_DIR}" \
+          PELAGO_SHARE_DIR="${PELAGO_SHARE_DIR}" \
+          PELAGO_STATE_DIR="${PELAGO_STATE_DIR:-}" \
+          PELAGO_TEST_MODE="${PELAGO_TEST_MODE:-0}" \
+          PELAGO_TEST_BRANCHES="${PELAGO_TEST_BRANCHES:-}" \
+          PELAGO_ALLOW_UNMOUNTED_TEST="${PELAGO_ALLOW_UNMOUNTED_TEST:-0}" \
+          runuser -u "${VAULT_USER}" -g "${VAULT_GROUP}" -- "${cli_bin}" "${fwd_args[@]}"
+      fi
+    fi
+  fi
+
   mkdir -p "${STATE_DIR}" "${STATE_DIR}/locks" 2>/dev/null || true
+  if [[ "${EUID}" -eq 0 && "${VAULT_USER}" != "root" ]]; then
+    chown -R "${VAULT_USER}:${VAULT_GROUP}" "${STATE_DIR}" 2>/dev/null || true
+  fi
   local log_file="${STATE_DIR}/migration.log"
   local lock_file="${STATE_DIR}/migrate.lock"
   local session_name="pelago-migrate-${VAULT_NAME}"
@@ -71,7 +112,11 @@ pelago_migrate_main() {
   fi
 
   if [[ "${action}" == "status" ]]; then
-    if command -v screen >/dev/null 2>&1 && (screen -list 2>/dev/null || true) | grep -q "\\.${session_name}[[:space:]]"; then
+    local screen_out=""
+    if command -v screen >/dev/null 2>&1; then
+      screen_out="$(screen -list 2>/dev/null || true)"
+    fi
+    if grep -Eq "\\.${session_name}[[:space:]]" <<< "${screen_out}"; then
       echo "Migration screen session '${session_name}' is RUNNING."
     else
       echo "No '${session_name}' screen session is currently running."
@@ -85,7 +130,11 @@ pelago_migrate_main() {
   fi
 
   if [[ "${action}" == "background" ]]; then
-    if (screen -list 2>/dev/null || true) | grep -q "\\.${session_name}[[:space:]]"; then
+    local screen_out=""
+    if command -v screen >/dev/null 2>&1; then
+      screen_out="$(screen -list 2>/dev/null || true)"
+    fi
+    if grep -Eq "\\.${session_name}[[:space:]]" <<< "${screen_out}"; then
       echo "Migration screen session '${session_name}' is already running."
       echo "Attach with: screen -r ${session_name}   |   Tail log: tail -f ${log_file}"
       return 0
@@ -184,63 +233,106 @@ pelago_migrate_main() {
       local rel_parent
       rel_parent="$(dirname "${urel}")"
 
-      if [[ "${utype}" == "file" ]]; then
-        if [[ "${PELAGO_TEST_MODE:-0}" == "1" ]] && pelago_scan_rw_branches; then
-          # Pick branch with max avail in unmounted test mode
-          local max_i=0 i
-          for (( i = 1; i < ${#RW_BRANCHES[@]}; i++ )); do
-            if (( BRANCH_AVAIL[i] > BRANCH_AVAIL[max_i] )); then
-              max_i="${i}"
-            fi
-          done
-          local dst_br="${RW_BRANCHES[max_i]}"
-          if [[ "${rel_parent}" != "." ]]; then
-            mkdir -p "${dst_br}/${rel_parent}"
+      # Allocate root-level staging directory so mspmfs/mfs selects the branch with most free space
+      local dst_br="" dst_idx=-1
+      local token="mig-$(date +%s)-${BASHPID}-${RANDOM}"
+      local stage_name=".pelago-mig.${token}"
+      if [[ "${PELAGO_TEST_MODE:-0}" != "1" && "${fstype}" == "fuse.mergerfs" ]] && pelago_scan_rw_branches; then
+        mkdir "${VAULT_MOUNT}/${stage_name}"
+        local i
+        for (( i = 0; i < ${#RW_BRANCHES[@]}; i++ )); do
+          if [[ -d "${RW_BRANCHES[i]}/${stage_name}" ]]; then
+            dst_br="${RW_BRANCHES[i]}"
+            dst_idx="${i}"
+            break
           fi
-          rsync -a --remove-source-files "${src_path}" "${dst_br}/${urel}"
-        else
-          if [[ "${rel_parent}" != "." ]]; then
-            mkdir -p "${VAULT_MOUNT}/${rel_parent}"
+        done
+      elif pelago_scan_rw_branches; then
+        local max_i=0 i
+        for (( i = 1; i < ${#RW_BRANCHES[@]}; i++ )); do
+          if (( BRANCH_AVAIL[i] > BRANCH_AVAIL[max_i] )); then
+            max_i="${i}"
           fi
-          rsync -a --remove-source-files "${src_path}" "${VAULT_MOUNT}/${urel}"
-        fi
-      else
-        # Atomic directory unit migration onto single freer branch
-        local dst_br=""
-        local token="mig-$(date +%s)-$$-${RANDOM}"
-        local stage_name=".pelago-mig.${token}"
-        if [[ "${PELAGO_TEST_MODE:-0}" != "1" && "${fstype}" == "fuse.mergerfs" ]] && pelago_scan_rw_branches; then
-          mkdir "${VAULT_MOUNT}/${stage_name}"
-          local br
-          for br in "${RW_BRANCHES[@]}"; do
-            if [[ -d "${br}/${stage_name}" ]]; then
-              dst_br="${br}"
-              break
-            fi
-          done
-        elif pelago_scan_rw_branches; then
-          local max_i=0 i
-          for (( i = 1; i < ${#RW_BRANCHES[@]}; i++ )); do
-            if (( BRANCH_AVAIL[i] > BRANCH_AVAIL[max_i] )); then
-              max_i="${i}"
-            fi
-          done
-          dst_br="${RW_BRANCHES[max_i]}"
-          mkdir -p "${dst_br}/${stage_name}"
-        fi
+        done
+        dst_br="${RW_BRANCHES[max_i]}"
+        dst_idx="${max_i}"
+        mkdir -p "${dst_br}/${stage_name}"
+      fi
 
-        if [[ -z "${dst_br}" ]]; then
-          _mig_log "[${worker_tag}] ERROR: Could not allocate staging dir for ${urel}."
+      if [[ -z "${dst_br}" ]]; then
+        _mig_log "[${worker_tag}] ERROR: Could not allocate staging dir for ${urel}."
+        rm -f "${unit_lock}" 2>/dev/null || true
+        exit 1
+      fi
+
+      if (( dst_idx >= 0 && BRANCH_AVAIL[dst_idx] < usize + min_avail_bytes )); then
+        rmdir "${dst_br}/${stage_name}" 2>/dev/null || rm -rf "${dst_br}/${stage_name}"
+        _mig_log "[${worker_tag}] STOP: Selected branch lacks space + safety floor (${MIN_FREE_GIB} GiB min free). Skipping ${urel}."
+        rm -f "${unit_lock}" 2>/dev/null || true
+        exit 42
+      fi
+
+      if [[ "${utype}" == "file" ]]; then
+        local src_meta_before src_meta_after rsync_rc=0 dst_sz
+        src_meta_before="$(stat -c '%s:%Y' "${src_path}" 2>/dev/null || echo "missing")"
+        rsync -a --inplace --fsync "${src_path}" "${dst_br}/${stage_name}/payload" || rsync_rc=$?
+        if (( rsync_rc != 0 )); then
+          rm -rf "${dst_br}/${stage_name}"
+          rm -f "${unit_lock}" 2>/dev/null || true
+          if (( rsync_rc == 23 || rsync_rc == 24 )); then
+            exit 11
+          fi
+          exit 1
+        fi
+        src_meta_after="$(stat -c '%s:%Y' "${src_path}" 2>/dev/null || echo "missing")"
+        if [[ "${src_meta_before}" == "missing" || "${src_meta_before}" != "${src_meta_after}" ]]; then
+          rm -rf "${dst_br}/${stage_name}"
+          rm -f "${unit_lock}" 2>/dev/null || true
+          exit 11
+        fi
+        dst_sz="$(stat -c '%s' "${dst_br}/${stage_name}/payload" 2>/dev/null || echo 0)"
+        if (( dst_sz != usize )); then
+          _mig_log "[${worker_tag}] ERROR: File size mismatch migrating ${urel} (${dst_sz} != ${usize})."
+          rm -rf "${dst_br}/${stage_name}"
           rm -f "${unit_lock}" 2>/dev/null || true
           exit 1
         fi
-
-        local src_stats dst_stats
-        src_stats="$(pelago_dir_file_stats "${src_path}")"
-        rsync -a --inplace --fsync "${src_path}/" "${dst_br}/${stage_name}/"
-        dst_stats="$(pelago_dir_file_stats "${dst_br}/${stage_name}")"
-        if [[ "${src_stats}" != "${dst_stats}" ]]; then
-          _mig_log "[${worker_tag}] ERROR: Integrity mismatch migrating ${urel} (${src_stats} != ${dst_stats})."
+        if [[ "${rel_parent}" != "." ]]; then
+          mkdir -p "${dst_br}/${rel_parent}"
+          if [[ "${EUID}" -eq 0 && "${VAULT_USER}" != "root" ]]; then
+            chown "${VAULT_USER}:${VAULT_GROUP}" "${dst_br}/${rel_parent}" 2>/dev/null || true
+          fi
+        fi
+        if [[ "${EUID}" -eq 0 && "${VAULT_USER}" != "root" ]]; then
+          chown "${VAULT_USER}:${VAULT_GROUP}" "${dst_br}/${stage_name}/payload" 2>/dev/null || true
+        fi
+        mv -f "${dst_br}/${stage_name}/payload" "${dst_br}/${urel}"
+        rmdir "${dst_br}/${stage_name}" 2>/dev/null || rm -rf "${dst_br}/${stage_name}"
+        if [[ "$(stat -c '%s:%Y' "${src_path}" 2>/dev/null || echo "changed")" == "${src_meta_before}" ]]; then
+          rm -f "${src_path}"
+        fi
+      else
+        local src_state_before src_state_after src_tree dst_tree rsync_rc=0
+        src_state_before="$(pelago_dir_source_state_digest "${src_path}")"
+        rsync -a --inplace --fsync "${src_path}/" "${dst_br}/${stage_name}/" || rsync_rc=$?
+        if (( rsync_rc != 0 )); then
+          rm -rf "${dst_br}/${stage_name}"
+          rm -f "${unit_lock}" 2>/dev/null || true
+          if (( rsync_rc == 23 || rsync_rc == 24 )); then
+            exit 11
+          fi
+          exit 1
+        fi
+        src_state_after="$(pelago_dir_source_state_digest "${src_path}")"
+        if [[ "${src_state_before}" != "${src_state_after}" ]] || pelago_dir_has_excluded_files "${src_path}"; then
+          rm -rf "${dst_br}/${stage_name}"
+          rm -f "${unit_lock}" 2>/dev/null || true
+          exit 11
+        fi
+        src_tree="$(pelago_dir_tree_digest "${src_path}")"
+        dst_tree="$(pelago_dir_tree_digest "${dst_br}/${stage_name}")"
+        if [[ "${src_tree}" == "missing" || "${src_tree}" != "${dst_tree}" ]]; then
+          _mig_log "[${worker_tag}] ERROR: Integrity mismatch migrating ${urel} (${src_tree} != ${dst_tree})."
           rm -rf "${dst_br}/${stage_name}"
           rm -f "${unit_lock}" 2>/dev/null || true
           exit 1
@@ -248,14 +340,23 @@ pelago_migrate_main() {
 
         if [[ "${rel_parent}" != "." ]]; then
           mkdir -p "${dst_br}/${rel_parent}"
+          if [[ "${EUID}" -eq 0 && "${VAULT_USER}" != "root" ]]; then
+            chown "${VAULT_USER}:${VAULT_GROUP}" "${dst_br}/${rel_parent}" 2>/dev/null || true
+          fi
         fi
-        if [[ -d "${dst_br}/${urel}" ]] && [[ -n "$(ls -A "${dst_br}/${urel}" 2>/dev/null || true)" ]]; then
-          rsync -a --fsync "${dst_br}/${stage_name}/" "${dst_br}/${urel}/"
+        if [[ "${EUID}" -eq 0 && "${VAULT_USER}" != "root" ]]; then
+          chown -R "${VAULT_USER}:${VAULT_GROUP}" "${dst_br}/${stage_name}" 2>/dev/null || true
+        fi
+        if [[ -d "${dst_br}/${urel}" ]]; then
+          find "${dst_br}/${urel}" -depth -type d -empty -delete 2>/dev/null || true
+        fi
+        if [[ -d "${dst_br}/${urel}" ]]; then
+          rsync -a -u --fsync "${dst_br}/${stage_name}/" "${dst_br}/${urel}/"
           rm -rf "${dst_br}/${stage_name}"
         else
           mv -T "${dst_br}/${stage_name}" "${dst_br}/${urel}"
         fi
-        rm -rf "${src_path}"
+        pelago_safe_remove_copied_tree "${src_path}" "${dst_br}/${urel}"
       fi
 
       t1="$(date +%s)"
@@ -280,6 +381,7 @@ pelago_migrate_main() {
     fi
 
     _mig_log "[${worker_tag}] Worker started for ${src_dir}"
+    local stalled_passes=0
     while true; do
       local units=()
       local rec
@@ -292,7 +394,7 @@ pelago_migrate_main() {
         break
       fi
 
-      local progressed=0 utype usize urel
+      local progressed=0 saw_busy=0 had_err=0 utype usize urel
       for rec in "${units[@]}"; do
         IFS=$'\t' read -r utype usize urel <<< "${rec}"
         local rc=0
@@ -300,17 +402,34 @@ pelago_migrate_main() {
         if (( rc == 0 )); then
           progressed=1
         elif (( rc == 11 )); then
+          saw_busy=1
           continue
         elif (( rc == 42 )); then
           _mig_log "[${worker_tag}] Exiting worker cleanly due to vault capacity floor."
           return 0
         else
-          _mig_log "[${worker_tag}] ERROR (rc=${rc}) migrating ${urel}; will retry."
+          had_err=1
+          _mig_log "[${worker_tag}] ERROR (rc=${rc}) migrating ${urel}."
         fi
       done
 
-      if (( progressed == 0 )); then
-        sleep 3
+      if (( progressed == 1 )); then
+        stalled_passes=0
+      else
+        if (( had_err == 1 && saw_busy == 0 )); then
+          stalled_passes=$(( stalled_passes + 1 ))
+          if (( stalled_passes >= 3 )); then
+            _mig_log "[${worker_tag}] Stopping worker after ${stalled_passes} consecutive failed attempts with no progress."
+            return 1
+          fi
+        elif (( saw_busy == 1 )); then
+          stalled_passes=$(( stalled_passes + 1 ))
+          if (( stalled_passes >= 10 && ${#MIGRATION_SOURCES[@]} == 1 )) && [[ "${MIGRATION_SOURCES[0]}" != *:* || "${MIGRATION_SOURCES[0]##*:}" == "1" ]]; then
+            _mig_log "[${worker_tag}] Deferring busy in-flight source unit(s) after ${stalled_passes} checks."
+            return 0
+          fi
+        fi
+        sleep 2
       fi
     done
   }
@@ -353,7 +472,7 @@ pelago_migrate_main() {
       while IFS= read -r -d '' orphan; do
         _mig_log "[RECOVERY] Removing interrupted migration staging path: ${orphan}"
         rm -rf "${orphan}"
-      done < <(find "${br}" -maxdepth 1 \( -name '.pelago-mig.*' -o -name '.plot-*' \) -print0 2>/dev/null)
+      done < <(find "${br}" -maxdepth 1 -name '.pelago-mig.*' -print0 2>/dev/null)
     done
     pelago_sync_spanning_dirs
   fi

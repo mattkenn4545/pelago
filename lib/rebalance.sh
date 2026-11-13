@@ -53,8 +53,12 @@ pelago_rebalance_main() {
         mode="sync-dirs"
         ;;
       -v|--vault)
+        if (( $# < 2 )) || [[ -z "${2:-}" ]]; then
+          echo "ERROR: Option '$1' requires a vault name." >&2
+          return 1
+        fi
         shift
-        vault_arg="${1:-}"
+        vault_arg="$1"
         ;;
       -*)
         echo "Unknown option for rebalance: $1" >&2
@@ -277,7 +281,7 @@ pelago_rebalance_main() {
     local est_moves=0
     for (( i = 0; i < ${#RW_BRANCHES[@]}; i++ )); do
       local bname tgt_b delta_b delta_units action
-      bname="$(basename "$(dirname "${RW_BRANCHES[i]}")")"
+      bname="$(pelago_branch_disk_name "${RW_BRANCHES[i]}")"
       tgt_b="${target_free}"
       if (( BRANCH_TOTAL[i] < tgt_b )); then
         tgt_b="${BRANCH_TOTAL[i]}"
@@ -427,8 +431,37 @@ pelago_rebalance_main() {
 
   (( ${#RW_BRANCHES[@]} >= 2 )) || return 0
 
+  # Prune empty shadow unit directories on sibling branches so category.create=mspmfs
+  # keeps future writes inside existing atomic units co-located on a single drive.
+  _reb_prune_empty_unit_shadows() {
+    if (( COLOCATE_DEPTH == 0 && ${#NORM_RULE_PREFIXES[@]} == 0 )); then
+      return 0
+    fi
+    declare -A populated_units=()
+    local i utype usize urel
+    for (( i = 0; i < ${#RW_BRANCHES[@]}; i++ )); do
+      while IFS=$'\t' read -r -d '' utype usize urel; do
+        [[ "${utype}" == "dir" ]] || continue
+        populated_units["${urel}"]=1
+      done < <(pelago_scan_units_in_root "${RW_BRANCHES[i]}")
+    done
+
+    local shadow_dir has_entries
+    for urel in "${!populated_units[@]}"; do
+      for (( i = 0; i < ${#RW_BRANCHES[@]}; i++ )); do
+        shadow_dir="${RW_BRANCHES[i]}/${urel}"
+        [[ -d "${shadow_dir}" ]] || continue
+        has_entries="$(find "${shadow_dir}" \( -type f -o -type l \) -print -quit 2>/dev/null || true)"
+        if [[ -z "${has_entries}" ]]; then
+          find "${shadow_dir}" -depth -type d -empty -delete 2>/dev/null || true
+        fi
+      done
+    done
+  }
+
   # 3. Self-healing consolidation for any atomic directory unit split across >=2 branches
   _reb_consolidate_split_units() {
+    _reb_prune_empty_unit_shadows
     _reb_find_split_units
     (( ${#SPLIT_UNITS[@]} > 0 )) || return 0
 
@@ -438,6 +471,7 @@ pelago_rebalance_main() {
 
       local frag_indices=()
       local frag_sizes=()
+      local frag_pre_states=()
       local total_frag_bytes=0
       local skip_su=0
       local idx
@@ -455,6 +489,7 @@ pelago_rebalance_main() {
           if (( fcnt > 0 )); then
             frag_indices+=("${idx}")
             frag_sizes+=("${fsz}")
+            frag_pre_states+=("$(pelago_dir_source_state_digest "${fdir}")")
             total_frag_bytes=$(( total_frag_bytes + fsz ))
           fi
         fi
@@ -489,73 +524,136 @@ pelago_rebalance_main() {
 
       local dst_br="${RW_BRANCHES[best_dst]}"
       local dst_disk
-      dst_disk="$(basename "$(dirname "${dst_br}")")"
+      dst_disk="$(pelago_branch_disk_name "${dst_br}")"
       _reb_log "[CONSOLIDATE] Unifying split unit '${su}' (${#frag_indices[@]} fragments) onto ${dst_disk}"
 
-      if [[ ! -d "${dst_br}/${su}" ]]; then
-        local token stage_dir
-        token="consolidate-$(date +%s)-$$-${RANDOM}"
-        stage_dir="${dst_br}/.rebalance.${token}"
-        mkdir -p "${stage_dir}"
-        local k fbr
-        for (( k = 0; k < ${#frag_indices[@]}; k++ )); do
-          fbr="${RW_BRANCHES[frag_indices[k]]}"
-          rsync -a --inplace --fsync "${fbr}/${su}/" "${stage_dir}/"
-        done
-        local rel_parent
-        rel_parent="$(dirname "${su}")"
-        if [[ "${rel_parent}" != "." ]]; then
-          mkdir -p "${dst_br}/${rel_parent}"
-        fi
-        mv -T "${stage_dir}" "${dst_br}/${su}"
-      else
-        local k fbr
-        for (( k = 0; k < ${#frag_indices[@]}; k++ )); do
-          if (( frag_indices[k] == best_dst )); then
-            continue
-          fi
-          fbr="${RW_BRANCHES[frag_indices[k]]}"
-          rsync -a --fsync "${fbr}/${su}/" "${dst_br}/${su}/"
-        done
+      local token stage_dir
+      token="consolidate-$(date +%s)-${BASHPID}-${RANDOM}"
+      stage_dir="${dst_br}/.rebalance.${token}"
+      mkdir -p "${stage_dir}"
+
+      if [[ -d "${dst_br}/${su}" ]]; then
+        cp -al "${dst_br}/${su}/." "${stage_dir}/" 2>/dev/null || rsync -a "${dst_br}/${su}/" "${stage_dir}/"
       fi
 
-      # Verify every source file exists in dst_br/su with matching byte size before unlinking fragments
-      local verify_ok=1 k fbr rel_f src_sz dst_sz
+      local k fbr rsync_rc=0 abort_su=0
       for (( k = 0; k < ${#frag_indices[@]}; k++ )); do
         if (( frag_indices[k] == best_dst )); then
           continue
         fi
         fbr="${RW_BRANCHES[frag_indices[k]]}"
+        rsync_rc=0
+        # Omit --inplace so hardlinks from dst_br/su are replaced cleanly; -u preserves newer duplicate metadata
+        rsync -a -u --fsync "${fbr}/${su}/" "${stage_dir}/" || rsync_rc=$?
+        if (( rsync_rc != 0 )); then
+          rm -rf "${stage_dir}"
+          if (( rsync_rc == 23 || rsync_rc == 24 )); then
+            _reb_log "[CONSOLIDATE] Source '${su}' changed during transfer (rsync rc=${rsync_rc}); deferring to next pass."
+            abort_su=1
+            break
+          fi
+          _reb_log "[ERROR] rsync failed (rc=${rsync_rc}) while consolidating '${su}' onto ${dst_disk}."
+          return 1
+        fi
+      done
+      (( abort_su == 0 )) || continue
+
+      # Ensure no fragment was modified concurrently during merge
+      local changed_mid_copy=0
+      for (( k = 0; k < ${#frag_indices[@]}; k++ )); do
+        fbr="${RW_BRANCHES[frag_indices[k]]}"
+        if [[ "$(pelago_dir_source_state_digest "${fbr}/${su}")" != "${frag_pre_states[k]}" ]]; then
+          changed_mid_copy=1
+          break
+        fi
+      done
+      if (( changed_mid_copy == 1 )); then
+        rm -rf "${stage_dir}"
+        _reb_log "[CONSOLIDATE] Source '${su}' modified during consolidation; deferring to next pass."
+        continue
+      fi
+
+      # Verify every source file & symlink exists in stage_dir before swapping into place
+      local verify_ok=1 rel_f dst_sz matched_frag m fcand cand_sz
+      for (( k = 0; k < ${#frag_indices[@]}; k++ )); do
+        fbr="${RW_BRANCHES[frag_indices[k]]}"
         while IFS= read -r -d '' rel_f; do
-          src_sz="$(stat -c '%s' "${fbr}/${su}/${rel_f}" 2>/dev/null || echo -1)"
-          dst_sz="$(stat -c '%s' "${dst_br}/${su}/${rel_f}" 2>/dev/null || echo -2)"
-          if (( src_sz < 0 || src_sz != dst_sz )); then
+          dst_sz="$(stat -c '%s' "${stage_dir}/${rel_f}" 2>/dev/null || echo -1)"
+          if (( dst_sz < 0 )); then
             verify_ok=0
             break 2
           fi
-        done < <(find "${fbr}/${su}" -type f -printf '%P\0' 2>/dev/null)
+          matched_frag=0
+          for (( m = 0; m < ${#frag_indices[@]}; m++ )); do
+            fcand="${RW_BRANCHES[frag_indices[m]]}/${su}/${rel_f}"
+            if [[ -f "${fcand}" && ! -L "${fcand}" ]]; then
+              cand_sz="$(stat -c '%s' "${fcand}" 2>/dev/null || echo -2)"
+              if (( dst_sz == cand_sz )); then
+                matched_frag=1
+                break
+              fi
+            fi
+          done
+          if (( matched_frag == 0 )); then
+            verify_ok=0
+            break 2
+          fi
+        done < <(find "${fbr}/${su}" -mindepth 1 -type f -printf '%P\0' 2>/dev/null)
+
+        while IFS= read -r -d '' rel_f; do
+          if [[ ! -L "${stage_dir}/${rel_f}" ]]; then
+            verify_ok=0
+            break 2
+          fi
+        done < <(find "${fbr}/${su}" -mindepth 1 -type l -printf '%P\0' 2>/dev/null)
       done
 
       if (( verify_ok != 1 )); then
+        rm -rf "${stage_dir}"
         _reb_log "[ERROR] Verification failed while consolidating '${su}' onto ${dst_disk}; leaving source fragments intact."
         return 1
       fi
 
+      local rel_parent
+      rel_parent="$(dirname "${su}")"
+      if [[ "${rel_parent}" != "." ]]; then
+        mkdir -p "${dst_br}/${rel_parent}"
+      fi
+
+      if [[ -d "${dst_br}/${su}" ]]; then
+        find "${dst_br}/${su}" -depth -type d -empty -delete 2>/dev/null || true
+      fi
+      if [[ ! -d "${dst_br}/${su}" ]]; then
+        mv -T "${stage_dir}" "${dst_br}/${su}"
+      else
+        local old_dir="${dst_br}/.rebalance.old-${token}"
+        mv -T "${dst_br}/${su}" "${old_dir}"
+        mv -T "${stage_dir}" "${dst_br}/${su}"
+        rm -rf "${old_dir}"
+      fi
+
+      # Safely unlink non-destination fragments (re-checking state so concurrent writes are never lost)
       for (( k = 0; k < ${#frag_indices[@]}; k++ )); do
         if (( frag_indices[k] == best_dst )); then
           continue
         fi
         fbr="${RW_BRANCHES[frag_indices[k]]}"
-        rm -rf "${fbr}/${su}"
+        if [[ "$(pelago_dir_source_state_digest "${fbr}/${su}")" == "${frag_pre_states[k]}" ]]; then
+          rm -rf "${fbr}/${su}"
+        else
+          pelago_safe_remove_copied_tree "${fbr}/${su}" "${dst_br}/${su}"
+        fi
       done
       _reb_log "[CONSOLIDATE] Unified '${su}' onto ${dst_disk}."
     done
+    _reb_prune_empty_unit_shadows
   }
 
   _reb_consolidate_split_units || return 1
 
   # 4. Free-space equalizer loop
   local moves_done=0
+  declare -A skipped_units=()
   while true; do
     pelago_scan_rw_branches || break
     (( ${#RW_BRANCHES[@]} >= 2 )) || break
@@ -599,6 +697,9 @@ pelago_rebalance_main() {
       fi
 
       while IFS=$'\t' read -r -d '' utype usize urel; do
+        if [[ -n "${skipped_units[${cand_idx}:${urel}]:-}" ]]; then
+          continue
+        fi
         if (( usize <= 0 )); then
           continue
         fi
@@ -627,9 +728,9 @@ pelago_rebalance_main() {
 
     local src_branch="${RW_BRANCHES[chosen_src_idx]}"
     local src_disk
-    src_disk="$(basename "$(dirname "${src_branch}")")"
+    src_disk="$(pelago_branch_disk_name "${src_branch}")"
     local token
-    token="$(date +%s)-$$-${RANDOM}"
+    token="$(date +%s)-${BASHPID}-${RANDOM}"
     local stage_name=".rebalance.${token}"
     local actual_dst_branch=""
 
@@ -672,7 +773,7 @@ pelago_rebalance_main() {
     fi
 
     local dst_disk
-    dst_disk="$(basename "$(dirname "${actual_dst_branch}")")"
+    dst_disk="$(pelago_branch_disk_name "${actual_dst_branch}")"
 
     if (( moves_done == 0 )); then
       _reb_log "=================================================================="
@@ -687,14 +788,34 @@ pelago_rebalance_main() {
     rel_parent="$(dirname "${chosen_rel}")"
 
     if [[ "${chosen_type}" == "dir" ]]; then
-      local src_stats dst_stats
-      src_stats="$(pelago_dir_file_stats "${src_branch}/${chosen_rel}")"
-      rsync -a --inplace --fsync "${src_branch}/${chosen_rel}/" "${actual_dst_branch}/${stage_name}/"
+      local src_state_before src_state_after src_tree dst_tree rsync_rc=0
+      src_state_before="$(pelago_dir_source_state_digest "${src_branch}/${chosen_rel}")"
+      rsync -a --inplace --fsync "${src_branch}/${chosen_rel}/" "${actual_dst_branch}/${stage_name}/" || rsync_rc=$?
       t1="$(date +%s)"
 
-      dst_stats="$(pelago_dir_file_stats "${actual_dst_branch}/${stage_name}")"
-      if [[ "${src_stats}" != "${dst_stats}" ]]; then
-        _reb_log "[ERROR] Directory integrity mismatch for '${chosen_rel}' (src='${src_stats}' vs dst='${dst_stats}'); cleaning staging dir."
+      if (( rsync_rc != 0 )); then
+        rm -rf "${actual_dst_branch}/${stage_name}"
+        if (( rsync_rc == 23 || rsync_rc == 24 )); then
+          _reb_log "[SKIP] Source unit '${chosen_rel}' changed during copy (rsync rc=${rsync_rc}); skipping for this pass."
+          skipped_units["${chosen_src_idx}:${chosen_rel}"]=1
+          continue
+        fi
+        _reb_log "[ERROR] rsync failed (rc=${rsync_rc}) copying '${chosen_rel}'; cleaning staging dir."
+        return 1
+      fi
+
+      src_state_after="$(pelago_dir_source_state_digest "${src_branch}/${chosen_rel}")"
+      if [[ "${src_state_before}" != "${src_state_after}" ]] || pelago_dir_has_excluded_files "${src_branch}/${chosen_rel}"; then
+        _reb_log "[SKIP] Source unit '${chosen_rel}' was modified during transfer; cleaning staging dir and deferring."
+        rm -rf "${actual_dst_branch}/${stage_name}"
+        skipped_units["${chosen_src_idx}:${chosen_rel}"]=1
+        continue
+      fi
+
+      src_tree="$(pelago_dir_tree_digest "${src_branch}/${chosen_rel}")"
+      dst_tree="$(pelago_dir_tree_digest "${actual_dst_branch}/${stage_name}")"
+      if [[ "${src_tree}" == "missing" || "${src_tree}" != "${dst_tree}" ]]; then
+        _reb_log "[ERROR] Directory integrity mismatch for '${chosen_rel}' (src=${src_tree} vs dst=${dst_tree}); cleaning staging dir."
         rm -rf "${actual_dst_branch}/${stage_name}"
         return 1
       fi
@@ -702,16 +823,40 @@ pelago_rebalance_main() {
       if [[ "${rel_parent}" != "." ]]; then
         mkdir -p "${actual_dst_branch}/${rel_parent}"
       fi
-      if [[ -d "${actual_dst_branch}/${chosen_rel}" ]] && [[ -n "$(ls -A "${actual_dst_branch}/${chosen_rel}" 2>/dev/null || true)" ]]; then
-        rsync -a --fsync "${actual_dst_branch}/${stage_name}/" "${actual_dst_branch}/${chosen_rel}/"
+      if [[ -d "${actual_dst_branch}/${chosen_rel}" ]]; then
+        find "${actual_dst_branch}/${chosen_rel}" -depth -type d -empty -delete 2>/dev/null || true
+      fi
+      if [[ -d "${actual_dst_branch}/${chosen_rel}" ]]; then
+        rsync -a -u --fsync "${actual_dst_branch}/${stage_name}/" "${actual_dst_branch}/${chosen_rel}/"
         rm -rf "${actual_dst_branch}/${stage_name}"
       else
         mv -T "${actual_dst_branch}/${stage_name}" "${actual_dst_branch}/${chosen_rel}"
       fi
-      rm -rf "${src_branch}/${chosen_rel}"
+      pelago_safe_remove_copied_tree "${src_branch}/${chosen_rel}" "${actual_dst_branch}/${chosen_rel}"
     else
-      rsync -a --inplace --fsync "${src_branch}/${chosen_rel}" "${actual_dst_branch}/${stage_name}/payload"
+      local src_meta_before src_meta_after rsync_rc=0
+      src_meta_before="$(stat -c '%s:%Y' "${src_branch}/${chosen_rel}" 2>/dev/null || echo "missing")"
+      rsync -a --inplace --fsync "${src_branch}/${chosen_rel}" "${actual_dst_branch}/${stage_name}/payload" || rsync_rc=$?
       t1="$(date +%s)"
+
+      if (( rsync_rc != 0 )); then
+        rm -rf "${actual_dst_branch}/${stage_name}"
+        if (( rsync_rc == 23 || rsync_rc == 24 )); then
+          _reb_log "[SKIP] File '${chosen_rel}' changed during copy (rsync rc=${rsync_rc}); skipping for this pass."
+          skipped_units["${chosen_src_idx}:${chosen_rel}"]=1
+          continue
+        fi
+        _reb_log "[ERROR] rsync failed (rc=${rsync_rc}) copying '${chosen_rel}'; cleaning staging dir."
+        return 1
+      fi
+
+      src_meta_after="$(stat -c '%s:%Y' "${src_branch}/${chosen_rel}" 2>/dev/null || echo "missing")"
+      if [[ "${src_meta_before}" == "missing" || "${src_meta_before}" != "${src_meta_after}" ]]; then
+        _reb_log "[SKIP] File '${chosen_rel}' was modified during transfer; cleaning staging dir and deferring."
+        rm -rf "${actual_dst_branch}/${stage_name}"
+        skipped_units["${chosen_src_idx}:${chosen_rel}"]=1
+        continue
+      fi
 
       local dst_sz
       dst_sz="$(stat -c '%s' "${actual_dst_branch}/${stage_name}/payload" 2>/dev/null || echo 0)"
@@ -726,7 +871,9 @@ pelago_rebalance_main() {
       fi
       mv -f "${actual_dst_branch}/${stage_name}/payload" "${actual_dst_branch}/${chosen_rel}"
       rmdir "${actual_dst_branch}/${stage_name}" 2>/dev/null || rm -rf "${actual_dst_branch}/${stage_name}"
-      rm -f "${src_branch}/${chosen_rel}"
+      if [[ "$(stat -c '%s:%Y' "${src_branch}/${chosen_rel}" 2>/dev/null || echo "changed")" == "${src_meta_before}" ]]; then
+        rm -f "${src_branch}/${chosen_rel}"
+      fi
     fi
 
     pelago_scan_rw_branches || true

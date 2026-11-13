@@ -7,6 +7,7 @@ set -euo pipefail
 # ==============================================================================
 
 src_dir="${1:-${PELAGO_SOURCE_DIR:-}}"
+src_dir="${src_dir%/}"
 conf_file="${PELAGO_CONF_FILE:-}"
 log_file="${PELAGO_LOG_FILE:-}"
 
@@ -23,6 +24,7 @@ if [[ "${INCLUDE_GLOB:-}" != "*.plot" && -z "${CHIA_BIN:-}" ]]; then
 fi
 
 CHIA_BIN="${CHIA_BIN:-/opt/chia/resources/app.asar.unpacked/daemon/chia}"
+VAULT_USER="${VAULT_USER:-${USER:-root}}"
 
 hook_log() {
   local msg="[$(date '+%Y-%m-%d %H:%M:%S')] $*"
@@ -33,24 +35,51 @@ hook_log() {
   fi
 }
 
+bladebit_targets_dir() {
+  local target="$1"
+  local bb_lines=""
+  bb_lines="$(pgrep -af bladebit 2>/dev/null || true)"
+  [[ -n "${bb_lines}" ]] || return 1
+  if grep -Fq " ${target} " <<< "${bb_lines} " || \
+     grep -Fq " ${target}/" <<< "${bb_lines}" || \
+     grep -Fq "=${target} " <<< "${bb_lines} " || \
+     grep -Fq "=${target}/" <<< "${bb_lines}"; then
+    return 0
+  fi
+  return 1
+}
+
+run_chia_remove() {
+  if [[ "${EUID}" -eq 0 && "${VAULT_USER}" != "root" ]] && id "${VAULT_USER}" >/dev/null 2>&1 && command -v runuser >/dev/null 2>&1; then
+    runuser -u "${VAULT_USER}" -- "${CHIA_BIN}" plots remove -d "${src_dir}"
+  else
+    "${CHIA_BIN}" plots remove -d "${src_dir}"
+  fi
+}
+
 shopt -s nullglob
 rem_plots=( "${src_dir}"/*.plot )
 rem_tmps=( "${src_dir}"/*.tmp )
 shopt -u nullglob
 
 if (( ${#rem_plots[@]} == 0 && ${#rem_tmps[@]} == 0 )); then
-  if pgrep -af bladebit 2>/dev/null | grep -Fq " ${src_dir}"; then
+  if bladebit_targets_dir "${src_dir}"; then
     hook_log "[CHIA-HOOK] Skipping 'chia plots remove -d ${src_dir}' because BladeBit is still targeting ${src_dir}."
     exit 0
   fi
   if [[ -x "${CHIA_BIN}" ]]; then
     hook_log "[CHIA-HOOK] ${src_dir} is empty; removing from Chia harvester plot_directories..."
+    chia_rc=0
     if [[ -n "${log_file}" ]]; then
-      "${CHIA_BIN}" plots remove -d "${src_dir}" >>"${log_file}" 2>&1 || true
+      run_chia_remove >>"${log_file}" 2>&1 || chia_rc=$?
     else
-      "${CHIA_BIN}" plots remove -d "${src_dir}" >/dev/null 2>&1 || true
+      run_chia_remove >/dev/null 2>&1 || chia_rc=$?
     fi
-    hook_log "[CHIA-HOOK] Removed ${src_dir} from Chia config.yaml."
+    if (( chia_rc == 0 )); then
+      hook_log "[CHIA-HOOK] Removed ${src_dir} from Chia config.yaml."
+    else
+      hook_log "[CHIA-HOOK] Warning: '${CHIA_BIN} plots remove -d ${src_dir}' exited with code ${chia_rc}."
+    fi
   fi
 else
   hook_log "[CHIA-HOOK] Keeping ${src_dir} in Chia config (${#rem_plots[@]} .plot, ${#rem_tmps[@]} .tmp remain)."

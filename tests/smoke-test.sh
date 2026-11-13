@@ -89,7 +89,28 @@ printf '\nCOLOCATE_RULES=("a/b:1")\n' >> "${PELAGO_CONF_DIR}/bad.conf"
 if "${PELAGO}" status bad >/dev/null 2>&1; then
   fail "Expected invalid COLOCATE_RULES ('a/b:1') to fail validation"
 fi
+cp "${PELAGO_CONF_DIR}/media.conf" "${PELAGO_CONF_DIR}/bad.conf"
+printf '\nCOLOCATE_RULES=("series:2" "series:3")\n' >> "${PELAGO_CONF_DIR}/bad.conf"
+if "${PELAGO}" status bad >/dev/null 2>&1; then
+  fail "Expected duplicate COLOCATE_RULES prefix ('series') to fail validation"
+fi
 rm -f "${PELAGO_CONF_DIR}/bad.conf"
+
+# CLI missing-arg guards, global -v on init, and --colocate-depth policy sync
+for bad_cmd in "-v" "rebalance -v" "status -v" "setup -v" "migrate -v" "init foo --preset"; do
+  # shellcheck disable=SC2086
+  err_out="$("${PELAGO}" ${bad_cmd} 2>&1 || true)"
+  grep -Fq "requires" <<< "${err_out}" || fail "Expected missing-arg error for 'pelago ${bad_cmd}', got: ${err_out}"
+done
+err_reclaim="$("${REPO_ROOT}/bin/pelago-chia-reclaim-zfs" --dataset 2>&1 || true)"
+grep -Fq "requires" <<< "${err_reclaim}" || fail "Expected missing-arg error for reclaim-zfs --dataset"
+err_missing_path="$("${PELAGO}" status "${tmpdir}/no-such.conf" 2>&1 || true)"
+grep -Fq "Configuration file not found" <<< "${err_missing_path}" || fail "Expected path-not-found error"
+
+"${PELAGO}" -v customdepth init --preset largefile --colocate-depth 2 --mount "${tmpdir}/mnt/cd" >/dev/null
+grep -Fq "COLOCATE_DEPTH=2" "${PELAGO_CONF_DIR}/customdepth.conf"
+grep -Fq "category.create=mspmfs" "${PELAGO_CONF_DIR}/customdepth.conf"
+rm -f "${PELAGO_CONF_DIR}/customdepth.conf"
 
 echo "=== 3. File-level rebalance, crash cleanup & EXCLUDE_GLOB test (plots, COLOCATE_DEPTH=0) ==="
 export PELAGO_TEST_MODE=1
@@ -212,10 +233,19 @@ assert_exists "${m_d2}/downloads/isos/debian.iso"
 assert_exists "${m_d1}/series/InProgressShow/Season 01/downloading.tmp"
 assert_not_exists "${m_d2}/series/InProgressShow"
 
-echo "=== 5. Self-healing split-unit consolidation test ==="
+echo "=== 5. Self-healing split-unit consolidation & adversarial edge cases ==="
 mkdir -p "${m_d1}/movies/Dune Part Two (2024)" "${m_d2}/movies/Dune Part Two (2024)/Extras"
 dd if=/dev/urandom of="${m_d1}/movies/Dune Part Two (2024)/movie.mkv" bs=1M count=3 status=none
 dd if=/dev/urandom of="${m_d2}/movies/Dune Part Two (2024)/Extras/making-of.mkv" bs=1M count=2 status=none
+
+# Conflicting duplicate metadata file (tvshow.nfo) across split fragments + empty shadow unit dir
+mkdir -p "${m_d1}/series/What's [2024] /Season 01" "${m_d2}/series/What's [2024] /Season 02" "${m_d1}/series/Andor/EmptyShadow"
+dd if=/dev/urandom of="${m_d1}/series/What's [2024] /Season 01/S01E01.mkv" bs=1M count=1 status=none
+dd if=/dev/urandom of="${m_d2}/series/What's [2024] /Season 02/S02E01.mkv" bs=1M count=1 status=none
+head -c 100 /dev/zero > "${m_d1}/series/What's [2024] /tvshow.nfo"
+touch -d "2025-01-01 00:00:00" "${m_d1}/series/What's [2024] /tvshow.nfo"
+head -c 250 /dev/zero > "${m_d2}/series/What's [2024] /tvshow.nfo"
+touch -d "2026-06-01 00:00:00" "${m_d2}/series/What's [2024] /tvshow.nfo"
 
 split_plan="$("${PELAGO}" rebalance media --plan)"
 grep -Fq "Dune Part Two (2024)" <<< "${split_plan}"
@@ -225,6 +255,39 @@ grep -Fq "Dune Part Two (2024)" <<< "${split_plan}"
 assert_not_exists "${m_d1}/movies/Dune Part Two (2024)"
 assert_exists "${m_d2}/movies/Dune Part Two (2024)/movie.mkv"
 assert_exists "${m_d2}/movies/Dune Part Two (2024)/Extras/making-of.mkv"
+assert_not_exists "${m_d1}/series/What's [2024] "
+assert_exists "${m_d2}/series/What's [2024] /Season 01/S01E01.mkv"
+assert_exists "${m_d2}/series/What's [2024] /Season 02/S02E01.mkv"
+nfo_sz="$(stat -c '%s' "${m_d2}/series/What's [2024] /tvshow.nfo")"
+(( nfo_sz == 250 )) || fail "Expected newer 250-byte tvshow.nfo to win consolidation, got ${nfo_sz}"
+assert_not_exists "${m_d1}/series/Andor"
+
+# Test unit with apostrophe, brackets, symlink, empty leaf subdir & multi-pattern EXCLUDE_GLOB
+printf '\nEXCLUDE_GLOB="*.tmp|*.part|*.partial~"\n' >> "${PELAGO_CONF_DIR}/media.conf"
+mkdir -p "${m_d1}/movies/REC [2007]/EmptyBonus" "${m_d1}/movies/ImportingMovie"
+dd if=/dev/urandom of="${m_d1}/movies/REC [2007]/feature.mkv" bs=1M count=2 status=none
+ln -s "feature.mkv" "${m_d1}/movies/REC [2007]/main-link.mkv"
+dd if=/dev/urandom of="${m_d1}/movies/ImportingMovie/movie.mkv.partial~" bs=1M count=2 status=none
+"${PELAGO}" rebalance media >/dev/null
+assert_not_exists "${m_d1}/movies/REC [2007]"
+assert_exists "${m_d2}/movies/REC [2007]/feature.mkv"
+assert_exists "${m_d2}/movies/REC [2007]/EmptyBonus"
+[[ -L "${m_d2}/movies/REC [2007]/main-link.mkv" ]] || fail "Expected symlink to be preserved on destination"
+assert_exists "${m_d1}/movies/ImportingMovie/movie.mkv.partial~"
+assert_not_exists "${m_d2}/movies/ImportingMovie"
+
+# Test pelago_safe_remove_copied_tree preserves concurrent post-rsync writes
+(
+  # shellcheck source=../lib/common.sh
+  source "${REPO_ROOT}/lib/common.sh"
+  mkdir -p "${tmpdir}/safe-src/S01" "${tmpdir}/safe-dst/S01"
+  printf 'copied-bytes' > "${tmpdir}/safe-src/S01/ep1.mkv"
+  printf 'copied-bytes' > "${tmpdir}/safe-dst/S01/ep1.mkv"
+  printf 'concurrent-new-episode' > "${tmpdir}/safe-src/S01/ep2-live.mkv"
+  pelago_safe_remove_copied_tree "${tmpdir}/safe-src" "${tmpdir}/safe-dst"
+  [[ ! -e "${tmpdir}/safe-src/S01/ep1.mkv" ]] || exit 1
+  [[ -f "${tmpdir}/safe-src/S01/ep2-live.mkv" ]] || exit 1
+) || fail "pelago_safe_remove_copied_tree failed to preserve concurrent write"
 
 echo "=== 6. Zero-downtime migration & post-drain hook test ==="
 mig_media_src="${tmpdir}/legacy-media"
@@ -289,5 +352,21 @@ printf '%s\n' "${vault_tpl}" > "${sys_tmp}/mnt-media.mount"
 grep -Fq 'mnt-media\x2ddisks-disk01.mount' "${sys_tmp}/mnt-media.mount"
 grep -Fq '/mnt/media-disks/disk*/data' "${sys_tmp}/mnt-media.mount"
 systemd-analyze verify "${sys_tmp}/${disk_unit}" "${sys_tmp}/mnt-media.mount" 2>/dev/null || true
+
+echo "=== 8. Bash completion & manual page formatting verification ==="
+comp_out="$(bash -c '
+  source "$1"
+  COMP_WORDS=(pelago "")
+  COMP_CWORD=1
+  _pelago
+  printf "%s\n" "${COMPREPLY[@]}"
+' _ "${REPO_ROOT}/completions/pelago")"
+grep -qx "rebalance" <<< "${comp_out}" || fail "Bash completion missing 'rebalance'"
+grep -qx "init" <<< "${comp_out}" || fail "Bash completion missing 'init'"
+
+if command -v man >/dev/null 2>&1; then
+  man --warnings -E UTF-8 -l "${REPO_ROOT}/man/pelago.1" >/dev/null
+  man --warnings -E UTF-8 -l "${REPO_ROOT}/man/pelago-chia-reclaim-zfs.1" >/dev/null
+fi
 
 echo "All Pelago & Pelago-Chia smoke and integration tests passed."
