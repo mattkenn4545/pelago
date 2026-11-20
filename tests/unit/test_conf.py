@@ -1,0 +1,845 @@
+"""Unit tests for pelago.conf."""
+
+from __future__ import annotations
+
+import io
+import os
+import stat
+import tempfile
+import tomllib
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
+
+from pelago.conf import (
+    ConfigError,
+    atomic_write_text,
+    build_mergerfs_options,
+    derive_create_policy,
+    format_size_compact,
+    infer_strategy_from_mergerfs_options,
+    list_pools,
+    list_presets,
+    list_vaults,
+    load_pool_config,
+    load_vault_config,
+    merge_stage_spec,
+    normalize_abs_path,
+    normalize_relpath,
+    path_depth,
+    render_vault_toml,
+    resolve_vault_config,
+    save_pool_config,
+    save_vault_config,
+    update_pool_config,
+    update_vault_config,
+    validate_pool_config,
+    validate_vault_config,
+    vaults_in_pool,
+)
+from pelago.models import (
+    GIB,
+    MIB,
+    TIB,
+    BalanceStrategy,
+    CacheMode,
+    ColocateConfig,
+    DiskSpec,
+    DiskState,
+    MirrorMode,
+    MirrorsConfig,
+    MirrorSpec,
+    PoolConfig,
+    RebalanceConfig,
+    RebalanceScope,
+    SeedSpec,
+    StageSpec,
+    StagingConfig,
+    StorageConfig,
+    TriState,
+    VaultConfig,
+)
+
+
+def _make_sample_pool(tmp: Path, name: str = "mainpool") -> PoolConfig:
+    return PoolConfig(
+        name=name,
+        disk_mount_base=str(tmp / "disks"),
+        disk_label_prefix="pelago-main-",
+        ext4_mkfs_args=("-m", "0", "-T", "largefile4"),
+        disks=(
+            DiskSpec(slot="d01", device="/dev/disk/by-id/ata-DISK1", state=DiskState.NORMAL),
+            DiskSpec(slot="d02", device="/dev/disk/by-id/ata-DISK2", state=DiskState.CORDONED),
+        ),
+        staging=(
+            StageSpec(
+                path=str(tmp / "nvme-stage"),
+                ttl_seconds=12 * 3600,
+                ttl_raw="12h",
+                min_free_bytes=20 * GIB,
+                min_free_raw="20G",
+                high_water_pct=82,
+                low_water_pct=70,
+                backfill_age_seconds=3600,
+                backfill_age_raw="1h",
+                backfill_max_pct=35,
+                scope="pool",
+            ),
+        ),
+        mirrors=(
+            MirrorSpec(
+                path=str(tmp / "pool-mirror"),
+                mode=MirrorMode.ADDITIVE,
+                transient=True,
+                mirror_id="nas1",
+                min_free_bytes=10 * GIB,
+                min_free_raw="10G",
+                max_delete_pct=15,
+                stale_after_seconds=7 * 86400,
+                stale_after_raw="7d",
+                require_mount=True,
+                include=("movies", "tv"),
+                scope="pool",
+            ),
+        ),
+    )
+
+
+def _make_standalone_vault(tmp: Path, name: str = "media") -> VaultConfig:
+    return VaultConfig(
+        name=name,
+        mount=str(tmp / "mnt" / name),
+        branch_subdir="data",
+        user="alice",
+        group="users",
+        disk_mount_base=str(tmp / f"{name}-disks"),
+        disk_label_prefix=f"pelago-{name}-",
+        ext4_mkfs_args=("-m", "0"),
+        disks=(
+            DiskSpec(slot="d01", device="/dev/disk/by-id/ata-A", state=DiskState.NORMAL),
+            DiskSpec(slot="d02", device="/dev/disk/by-id/ata-B", state=DiskState.DRAINED),
+        ),
+        storage=StorageConfig(
+            balance_strategy=BalanceStrategy.EQUAL_FREE,
+            cache_mode=CacheMode.AUTO_FULL,
+            drop_cache_on_close=True,
+            min_free_gib=100,
+            replication=1,
+        ),
+        colocate=ColocateConfig(
+            depth=2,
+            rules=(("tv", 2), ("movies", 1), ("scratch", 0)),
+            include_glob=("*",),
+            exclude_glob=("*.tmp", "*.part"),
+        ),
+        rebalance=RebalanceConfig(
+            enabled=True,
+            threshold_gib=15,
+            priority=50,
+            scope=RebalanceScope.VAULT,
+            allow_mixed_strategies=False,
+            parallel=4,
+            log_quiet_after_seconds=300,
+            log_quiet_after_raw="5m",
+            verify_checksum=True,
+        ),
+        staging=StagingConfig(
+            use_pool_staging=TriState.AUTO,
+            warm_retention=TriState.AUTO,
+            ttl_seconds=6 * 3600,
+            ttl_raw="6h",
+            scratch_ttl_seconds=86400,
+            scratch_ttl_raw="1d",
+            sync_delay_seconds=300,
+            sync_delay_raw="5m",
+            min_free_bytes=50 * GIB,
+            min_free_raw="50G",
+            high_water_pct=80,
+            low_water_pct=60,
+            high_water_explicit=True,
+            low_water_explicit=True,
+            backfill_max_pct=45,
+            backfill_max_pct_explicit=True,
+            backfill_max_file_size_bytes=8 * GIB,
+            backfill_max_file_size_raw="8G",
+            backfill_per_pass_bytes=64 * GIB,
+            backfill_per_pass_raw="64G",
+            paths=(
+                StageSpec(
+                    path=str(tmp / "vault-stage"),
+                    ttl_seconds=1800,
+                    ttl_raw="30m",
+                    scope="vault",
+                ),
+            ),
+        ),
+        mirrors=MirrorsConfig(
+            use_pool_mirror=TriState.AUTO,
+            seeds=(SeedSpec(path=str(tmp / "seed-ro")),),
+            paths=(
+                MirrorSpec(
+                    path=str(tmp / "vault-mirror"),
+                    mode=MirrorMode.MIRROR,
+                    stale_after_seconds=3600,
+                    stale_after_raw="1h",
+                    max_delete_pct=20,
+                    scope="vault",
+                ),
+            ),
+        ),
+    )
+
+
+class TestPathAndUtilityHelpers(unittest.TestCase):
+    def test_normalize_relpath_and_depth(self) -> None:
+        self.assertEqual(normalize_relpath("./movies//2024/film/"), "movies/2024/film")
+        self.assertEqual(normalize_relpath("/movies//2024/film/"), "movies/2024/film")
+        self.assertEqual(normalize_relpath("."), "")
+        self.assertEqual(path_depth(""), 0)
+        self.assertEqual(path_depth("/tv/show/s01/"), 3)
+        # Interior '..' is preserved by normalize_relpath and rejected by _validate_colocate_relpath
+        self.assertIn("..", normalize_relpath("tv/../etc"))
+
+    def test_normalize_abs_path(self) -> None:
+        self.assertEqual(normalize_abs_path("/mnt//pool/disks/"), "/mnt/pool/disks")
+        with self.assertRaises(ConfigError):
+            normalize_abs_path("/mnt//pool/../disks/", label="mount")
+        with self.assertRaises(ConfigError):
+            normalize_abs_path("relative/path", label="mount")
+        with self.assertRaises(ConfigError):
+            normalize_abs_path("", label="mount")
+        with self.assertRaises(ConfigError):
+            normalize_abs_path("/mnt/bad:colon", label="mount")
+
+    def test_format_size_compact_and_infer_strategy(self) -> None:
+        self.assertEqual(format_size_compact(100 * GIB), "100G")
+        self.assertEqual(format_size_compact(2 * TIB), "2T")
+        self.assertEqual(format_size_compact(512 * MIB), "512M")
+        self.assertEqual(
+            infer_strategy_from_mergerfs_options("category.create=mfs,minfreespace=100G"),
+            BalanceStrategy.EQUAL_FREE,
+        )
+        self.assertEqual(
+            infer_strategy_from_mergerfs_options("defaults,category.create=pfrd"),
+            BalanceStrategy.EQUAL_USED_PCT,
+        )
+        self.assertEqual(
+            infer_strategy_from_mergerfs_options("category.create=lus"),
+            BalanceStrategy.EQUAL_USED,
+        )
+        self.assertEqual(
+            infer_strategy_from_mergerfs_options("category.create=eplfs"),
+            BalanceStrategy.PACK,
+        )
+
+
+class TestPoolAndVaultRoundTrip(unittest.TestCase):
+    def test_pool_save_load_list_and_partial_update(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            pool_dir = tmp / "pools.d"
+            pool = _make_sample_pool(tmp, name="mainpool")
+
+            saved = save_pool_config(pool, pool_dir=pool_dir)
+            self.assertEqual(saved, pool_dir / "mainpool.toml")
+            mode = stat.S_IMODE(saved.stat().st_mode)
+            self.assertEqual(mode, 0o644)
+            text = saved.read_text(encoding="utf-8")
+            self.assertFalse(text.startswith("#!"))
+
+            with patch.dict(os.environ, {"PELAGO_POOL_DIR": str(pool_dir)}):
+                self.assertEqual(list_pools(), ["mainpool"])
+                loaded_by_name = load_pool_config("mainpool")
+            loaded_by_path = load_pool_config(saved)
+
+            for loaded in (loaded_by_name, loaded_by_path):
+                self.assertEqual(loaded.name, "mainpool")
+                self.assertEqual(loaded.disk_mount_base, str(tmp / "disks"))
+                self.assertEqual(loaded.disk_label_prefix, "pelago-main-")
+                self.assertEqual(loaded.ext4_mkfs_args, ("-m", "0", "-T", "largefile4"))
+                self.assertEqual(len(loaded.disks), 2)
+                self.assertEqual(loaded.disks[1].state, DiskState.CORDONED)
+                self.assertEqual(len(loaded.staging), 1)
+                self.assertEqual(loaded.staging[0].ttl_seconds, 12 * 3600)
+                self.assertEqual(len(loaded.mirrors), 1)
+                self.assertEqual(loaded.mirrors[0].include, ("movies", "tv"))
+                self.assertEqual(loaded.mirrors[0].mirror_id, "nas1")
+
+            updated = update_pool_config(
+                "mainpool",
+                {"disk_label_prefix": "pelago-updated-"},
+                pool_dir=pool_dir,
+            )
+            self.assertEqual(updated.disk_label_prefix, "pelago-updated-")
+            self.assertEqual(len(updated.disks), 2)
+            self.assertEqual(load_pool_config(saved).disk_label_prefix, "pelago-updated-")
+
+    def test_standalone_vault_roundtrip_and_extensions_preserved(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            conf_dir = tmp / "vaults.d"
+            vault = _make_standalone_vault(tmp, name="media")
+            raw_toml = render_vault_toml(
+                vault,
+                extra_extensions={"custom": {"owner": "ops", "tags": ["a", "b"]}},
+            )
+            target = conf_dir / "media.toml"
+            atomic_write_text(target, raw_toml, mode=0o644)
+
+            loaded = load_vault_config(target)
+            self.assertEqual(loaded.name, "media")
+            self.assertEqual(loaded.pool, "")
+            self.assertEqual(len(loaded.disks), 2)
+            self.assertEqual(loaded.effective_min_free_bytes, 100 * GIB)
+            self.assertEqual(loaded.colocate.rules, (("tv", 2), ("movies", 1), ("scratch", 0)))
+            self.assertEqual(loaded.rebalance.parallel, 4)
+            self.assertEqual(loaded.rebalance.log_quiet_after_seconds, 300)
+            self.assertEqual(loaded.resolved_staging[0].ttl_seconds, 1800)
+            self.assertEqual(loaded.resolved_staging[0].min_free_bytes, 50 * GIB)
+            self.assertEqual(loaded.resolved_staging[0].high_water_pct, 80)
+            self.assertEqual(loaded.resolved_staging[0].low_water_pct, 60)
+            self.assertEqual(loaded.resolved_mirrors[0].mode, MirrorMode.MIRROR)
+
+            updated = update_vault_config(
+                "media",
+                {"storage": {"min_free_gib": 250}, "rebalance": {"enabled": False}},
+                conf_dir=conf_dir,
+            )
+            self.assertEqual(updated.storage.min_free_gib, 250)
+            self.assertFalse(updated.rebalance.enabled)
+            self.assertEqual(updated.effective_min_free_bytes, 250 * GIB)
+            reparsed = tomllib.loads((conf_dir / "media.toml").read_text(encoding="utf-8"))
+            self.assertEqual(reparsed["extensions"]["custom"]["owner"], "ops")
+            self.assertEqual(reparsed["extensions"]["custom"]["tags"], ["a", "b"])
+
+    def test_pooled_vault_inherits_pool_omits_disks_and_lists_siblings(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            pool_dir = tmp / "pools.d"
+            conf_dir = tmp / "vaults.d"
+            pool = _make_sample_pool(tmp, name="mainpool")
+            save_pool_config(pool, pool_dir=pool_dir)
+
+            v1 = VaultConfig(
+                name="movies",
+                pool="mainpool",
+                mount=str(tmp / "mnt" / "movies"),
+                branch_subdir="movies",
+                user="alice",
+                group="users",
+                rebalance=RebalanceConfig(priority=30),
+            )
+            v2 = VaultConfig(
+                name="music",
+                pool="mainpool",
+                mount=str(tmp / "mnt" / "music"),
+                branch_subdir="music",
+                user="alice",
+                group="users",
+                rebalance=RebalanceConfig(priority=70),
+            )
+            p1 = save_vault_config(v1, conf_dir=conf_dir)
+            save_vault_config(v2, conf_dir=conf_dir)
+
+            toml_doc = tomllib.loads(p1.read_text(encoding="utf-8"))
+            self.assertNotIn("disks", toml_doc)
+            self.assertNotIn("disk_mount_base", toml_doc)
+
+            loaded = load_vault_config("movies", conf_dir=conf_dir, pool_dir=pool_dir)
+            self.assertIsNotNone(loaded.pool_config)
+            self.assertEqual(loaded.disk_mount_base, str(tmp / "disks"))
+            self.assertEqual(len(loaded.disks), 2)
+            self.assertEqual(loaded.disks[1].state, DiskState.CORDONED)
+            self.assertEqual(vaults_in_pool("mainpool", conf_dir=conf_dir), ["movies", "music"])
+            self.assertEqual(list_vaults(conf_dir=conf_dir), ["movies", "music"])
+
+            with patch.dict(os.environ, {"PELAGO_CONF": str(p1), "PELAGO_POOL_DIR": str(pool_dir)}):
+                from_env = load_vault_config()
+                self.assertEqual(from_env.name, "movies")
+
+    def test_list_presets_and_merge_stage_spec(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            share_dir = tmp / "share"
+            (share_dir / "presets").mkdir(parents=True)
+            (share_dir / "presets" / "chia.conf").write_text("# preset\n", encoding="utf-8")
+            (share_dir / "presets" / "media.toml").write_text("# preset\n", encoding="utf-8")
+            self.assertEqual(list_presets(share_dir=share_dir), ["chia", "media"])
+
+            base = merge_stage_spec(
+                str(tmp / "fast"),
+                ttl="6h",
+                min_free="40G",
+                high_water_pct=85,
+                low_water_pct=70,
+                scope="pool",
+            )
+            merged = merge_stage_spec(str(tmp / "fast"), existing=base, ttl="2h", scope="vault")
+            self.assertEqual(merged.ttl_seconds, 7200)
+            self.assertEqual(merged.min_free_bytes, 40 * GIB)
+            self.assertEqual(merged.high_water_pct, 85)
+            self.assertEqual(merged.low_water_pct, 70)
+            self.assertEqual(merged.scope, "vault")
+
+
+class TestThreeTierPrecedenceAndMirrors(unittest.TestCase):
+    def test_three_tier_staging_precedence_and_low_water_clamp(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            pool = PoolConfig(
+                name="p1",
+                disk_mount_base=str(tmp / "disks"),
+                disk_label_prefix="pelago-p1-",
+                disks=(DiskSpec(slot="d01", device="/dev/sda1"),),
+                staging=(
+                    StageSpec(
+                        path=str(tmp / "poolstage"),
+                        ttl_seconds=12 * 3600,
+                        ttl_raw="12h",
+                        min_free_bytes=30 * GIB,
+                        min_free_raw="30G",
+                        high_water_pct=82,
+                        low_water_pct=72,
+                        backfill_age_seconds=7200,
+                        backfill_age_raw="2h",
+                        backfill_max_pct=35,
+                        scope="pool",
+                    ),
+                ),
+            )
+            vault = VaultConfig(
+                name="v1",
+                pool="p1",
+                mount=str(tmp / "mnt" / "v1"),
+                branch_subdir="v1",
+                staging=StagingConfig(
+                    high_water_pct=75,
+                    high_water_explicit=False,
+                    low_water_pct=60,
+                    low_water_explicit=True,
+                    backfill_max_pct=55,
+                    backfill_max_pct_explicit=True,
+                ),
+            )
+            res = resolve_vault_config(vault, pool, check_siblings=False)
+            self.assertEqual(len(res.resolved_staging), 1)
+            st = res.resolved_staging[0]
+            self.assertEqual(st.scope, "pool")
+            self.assertEqual(st.root_path, str(tmp / "poolstage"))
+            self.assertEqual(st.path, str(tmp / "poolstage" / "v1"))
+            self.assertEqual(st.ttl_seconds, 12 * 3600)
+            self.assertEqual(st.min_free_bytes, 30 * GIB)
+            self.assertEqual(st.high_water_pct, 82)
+            self.assertEqual(st.low_water_pct, 60)
+            self.assertEqual(st.backfill_age_seconds, 7200)
+            self.assertEqual(st.backfill_max_pct, 55)
+
+            # Implicit low_water_pct clamps down to high_water_pct when high < default 65
+            vault_clamp = VaultConfig(
+                name="v2",
+                pool="p1",
+                mount=str(tmp / "mnt" / "v2"),
+                branch_subdir="v2",
+                staging=StagingConfig(
+                    high_water_pct=50,
+                    high_water_explicit=True,
+                    low_water_pct=65,
+                    low_water_explicit=False,
+                ),
+            )
+            res_clamp = resolve_vault_config(vault_clamp, pool, check_siblings=False)
+            self.assertEqual(res_clamp.resolved_staging[0].high_water_pct, 50)
+            self.assertEqual(res_clamp.resolved_staging[0].low_water_pct, 50)
+
+            pool_hi_40 = replace(
+                pool,
+                staging=(
+                    StageSpec(
+                        path=str(tmp / "poolstage"),
+                        ttl_seconds=3600,
+                        high_water_pct=40,
+                        low_water_pct=40,
+                        scope="pool",
+                    ),
+                ),
+            )
+            vault_imp = VaultConfig(
+                name="v3",
+                pool="p1",
+                mount=str(tmp / "mnt" / "v3"),
+                branch_subdir="v3",
+                staging=StagingConfig(high_water_pct=75, low_water_pct=65),
+            )
+            res_imp = resolve_vault_config(vault_imp, pool_hi_40, check_siblings=False)
+            self.assertEqual(res_imp.resolved_staging[0].high_water_pct, 40)
+            self.assertEqual(res_imp.resolved_staging[0].low_water_pct, 40)
+
+    def test_replication_staging_auto_gating_and_mirror_override(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            pool = _make_sample_pool(tmp, name="p1")
+            v_rep2_auto = VaultConfig(
+                name="v_rep",
+                pool="p1",
+                mount=str(tmp / "mnt" / "v_rep"),
+                branch_subdir="v_rep",
+                storage=StorageConfig(replication=2),
+                staging=StagingConfig(use_pool_staging=TriState.AUTO),
+                mirrors=MirrorsConfig(use_pool_mirror=TriState.AUTO),
+            )
+            res_auto = resolve_vault_config(v_rep2_auto, pool, check_siblings=False)
+            self.assertEqual(res_auto.resolved_staging, ())
+            self.assertEqual(len(res_auto.resolved_mirrors), 1)
+            self.assertEqual(res_auto.resolved_mirrors[0].path, str(tmp / "pool-mirror" / "v_rep"))
+            self.assertEqual(res_auto.resolved_mirrors[0].scope, "pool")
+
+            # Vault explicit mirror at same target path overrides pool mirror
+            v_override = VaultConfig(
+                name="v_ovr",
+                pool="p1",
+                mount=str(tmp / "mnt" / "v_ovr"),
+                branch_subdir="v_ovr",
+                mirrors=MirrorsConfig(
+                    use_pool_mirror=TriState.TRUE,
+                    paths=(
+                        MirrorSpec(
+                            path=str(tmp / "pool-mirror" / "v_ovr"),
+                            mode=MirrorMode.MIRROR,
+                            stale_after_seconds=600,
+                            scope="vault",
+                        ),
+                    ),
+                ),
+            )
+            res_ovr = resolve_vault_config(v_override, pool, check_siblings=False)
+            self.assertEqual(len(res_ovr.resolved_mirrors), 1)
+            self.assertEqual(res_ovr.resolved_mirrors[0].scope, "vault")
+            self.assertEqual(res_ovr.resolved_mirrors[0].stale_after_seconds, 600)
+
+            v_nomir = VaultConfig(
+                name="v_nm",
+                pool="p1",
+                mount=str(tmp / "mnt" / "v_nm"),
+                branch_subdir="v_nm",
+                mirrors=MirrorsConfig(use_pool_mirror=TriState.FALSE),
+            )
+            res_nm = resolve_vault_config(v_nomir, pool, check_siblings=False)
+            self.assertEqual(res_nm.resolved_mirrors, ())
+
+
+class TestConfigValidation(unittest.TestCase):
+    def test_name_and_branch_subdir_and_sibling_uniqueness(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            with self.assertRaises(ConfigError):
+                validate_pool_config(
+                    PoolConfig(
+                        name="Bad Name",
+                        disk_mount_base=str(tmp / "d"),
+                        disk_label_prefix="pelago-",
+                    )
+                )
+            with self.assertRaises(ConfigError):
+                validate_pool_config(
+                    PoolConfig(
+                        name="../etc",
+                        disk_mount_base=str(tmp / "d"),
+                        disk_label_prefix="pelago-",
+                    )
+                )
+
+            pool_dir = tmp / "pools.d"
+            conf_dir = tmp / "vaults.d"
+            save_pool_config(_make_sample_pool(tmp, "p1"), pool_dir=pool_dir)
+            save_vault_config(
+                VaultConfig(
+                    name="v1",
+                    pool="p1",
+                    mount=str(tmp / "mnt" / "v1"),
+                    branch_subdir="shared",
+                ),
+                conf_dir=conf_dir,
+            )
+            with self.assertRaises(ConfigError):
+                save_vault_config(
+                    VaultConfig(
+                        name="v2",
+                        pool="p1",
+                        mount=str(tmp / "mnt" / "v2"),
+                        branch_subdir="shared",
+                    ),
+                    conf_dir=conf_dir,
+                )
+            with self.assertRaises(ConfigError):
+                resolve_vault_config(
+                    VaultConfig(
+                        name="v2",
+                        pool="p1",
+                        mount=str(tmp / "mnt" / "v2"),
+                        branch_subdir="shared",
+                    ),
+                    load_pool_config("p1", pool_dir=pool_dir),
+                    conf_dir=conf_dir,
+                    check_siblings=True,
+                )
+
+    def test_pooled_vs_standalone_disk_rules_and_replication(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            # Standalone duplicate disk slots fail validation; 0-disk draft allowed
+            validate_vault_config(
+                VaultConfig(name="v0", mount=str(tmp / "mnt" / "v0")),
+                check_siblings=False,
+                require_pool_config=False,
+            )
+            with self.assertRaises(ConfigError):
+                validate_vault_config(
+                    VaultConfig(
+                        name="vdup",
+                        mount=str(tmp / "mnt" / "vdup"),
+                        disks=(
+                            DiskSpec(slot="d01", device="/dev/sda1"),
+                            DiskSpec(slot="d01", device="/dev/sdb1"),
+                        ),
+                    ),
+                    check_siblings=False,
+                    require_pool_config=False,
+                )
+
+            # Pooled vault defining disks or disk_mount_base rejected
+            pool = _make_sample_pool(tmp, "p1")
+            with self.assertRaises(ConfigError):
+                resolve_vault_config(
+                    VaultConfig(
+                        name="v1",
+                        pool="p1",
+                        mount=str(tmp / "mnt" / "v1"),
+                        disks=(DiskSpec(slot="d01", device="/dev/sda1"),),
+                    ),
+                    pool,
+                    check_siblings=False,
+                )
+            with self.assertRaises(ConfigError):
+                resolve_vault_config(
+                    VaultConfig(
+                        name="v1",
+                        pool="p1",
+                        mount=str(tmp / "mnt" / "v1"),
+                        disk_mount_base=str(tmp / "custom"),
+                    ),
+                    pool,
+                    check_siblings=False,
+                )
+            # Replication bounds: -1, 0, >=1 valid; -2 invalid
+            for valid_rep in (-1, 0, 1, 3):
+                resolve_vault_config(
+                    VaultConfig(
+                        name="v1",
+                        pool="p1",
+                        mount=str(tmp / "mnt" / "v1"),
+                        storage=StorageConfig(replication=valid_rep),
+                    ),
+                    pool,
+                    check_siblings=False,
+                )
+            with self.assertRaises(ConfigError):
+                resolve_vault_config(
+                    VaultConfig(
+                        name="v1",
+                        pool="p1",
+                        mount=str(tmp / "mnt" / "v1"),
+                        storage=StorageConfig(replication=-2),
+                    ),
+                    pool,
+                    check_siblings=False,
+                )
+
+    def test_colocate_rules_parallel_watermarks_and_path_collisions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            pool = _make_sample_pool(tmp, "p1")
+            with self.assertRaises(ConfigError):
+                resolve_vault_config(
+                    VaultConfig(
+                        name="v1",
+                        pool="p1",
+                        mount=str(tmp / "mnt" / "v1"),
+                        colocate=ColocateConfig(rules=(("tv/shows", 1),)),
+                    ),
+                    pool,
+                    check_siblings=False,
+                )
+            res0 = resolve_vault_config(
+                VaultConfig(
+                    name="v1",
+                    pool="p1",
+                    mount=str(tmp / "mnt" / "v1"),
+                    colocate=ColocateConfig(rules=(("tv/shows", 0),)),
+                ),
+                pool,
+                check_siblings=False,
+            )
+            self.assertEqual(res0.colocate.rules, (("tv/shows", 0),))
+
+            with self.assertRaises(ConfigError):
+                resolve_vault_config(
+                    VaultConfig(
+                        name="v1",
+                        pool="p1",
+                        mount=str(tmp / "mnt" / "v1"),
+                        colocate=ColocateConfig(rules=(("tv", 1), ("tv/", 2))),
+                    ),
+                    pool,
+                    check_siblings=False,
+                )
+
+            with self.assertRaises(ConfigError):
+                resolve_vault_config(
+                    VaultConfig(
+                        name="v1",
+                        pool="p1",
+                        mount=str(tmp / "mnt" / "v1"),
+                        rebalance=RebalanceConfig(parallel=33),
+                    ),
+                    pool,
+                    check_siblings=False,
+                )
+
+            with self.assertRaises(ConfigError):
+                resolve_vault_config(
+                    VaultConfig(
+                        name="v1",
+                        pool="p1",
+                        mount=str(tmp / "mnt" / "v1"),
+                        staging=StagingConfig(
+                            high_water_pct=60,
+                            high_water_explicit=True,
+                            low_water_pct=70,
+                            low_water_explicit=True,
+                        ),
+                    ),
+                    pool,
+                    check_siblings=False,
+                )
+
+            with self.assertRaises(ConfigError):
+                resolve_vault_config(
+                    VaultConfig(
+                        name="v1",
+                        pool="p1",
+                        mount=str(tmp / "disks" / "sub"),
+                    ),
+                    pool,
+                    check_siblings=False,
+                )
+
+            with self.assertRaises(ConfigError):
+                resolve_vault_config(
+                    VaultConfig(
+                        name="v1",
+                        pool="p1",
+                        mount=str(tmp / "mnt" / "v1"),
+                        branch_subdir="v1",
+                        mirrors=MirrorsConfig(seeds=(SeedSpec(path=str(tmp / "nvme-stage" / "v1")),)),
+                    ),
+                    pool,
+                    check_siblings=False,
+                )
+
+            with self.assertRaises(ConfigError):
+                validate_pool_config(
+                    PoolConfig(
+                        name="badpool",
+                        disk_mount_base=str(tmp / "disks"),
+                        disk_label_prefix="pelago-bad-",
+                        staging=(StageSpec(path=str(tmp / "shared"), ttl_seconds=3600),),
+                        mirrors=(MirrorSpec(path=str(tmp / "shared" / "mir")),),
+                    )
+                )
+
+
+class TestMergerfsOptionsAndCreatePolicy(unittest.TestCase):
+    def test_create_policy_across_strategies_colocate_and_staging(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            base_kw = {
+                "name": "v1",
+                "mount": str(tmp / "mnt" / "v1"),
+                "disks": (DiskSpec(slot="d01", device="/dev/sda1"),),
+            }
+            cases = [
+                (BalanceStrategy.EQUAL_FREE, 0, "mfs"),
+                (BalanceStrategy.EQUAL_FREE, 2, "mspmfs"),
+                (BalanceStrategy.EQUAL_USED_PCT, 0, "pfrd"),
+                (BalanceStrategy.EQUAL_USED_PCT, 1, "msppfrd"),
+                (BalanceStrategy.EQUAL_USED, 0, "lus"),
+                (BalanceStrategy.EQUAL_USED, 2, "msplus"),
+                (BalanceStrategy.PACK, 0, "lfs"),
+                (BalanceStrategy.PACK, 1, "msplfs"),
+            ]
+            for strat, depth, expected in cases:
+                v = VaultConfig(
+                    **base_kw,  # type: ignore[arg-type]
+                    storage=StorageConfig(balance_strategy=strat, min_free_gib=100),
+                    colocate=ColocateConfig(depth=depth),
+                )
+                self.assertEqual(derive_create_policy(v, staging_active=False), expected)
+                self.assertEqual(derive_create_policy(v, staging_active=True), "ff")
+
+            v_std = VaultConfig(**base_kw, colocate=ColocateConfig(depth=0))  # type: ignore[arg-type]
+            self.assertEqual(
+                derive_create_policy(v_std, staging_active=True, staging_write_gate_mode="NC"),
+                "mfs",
+            )
+
+    def test_build_mergerfs_options(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            vault = resolve_vault_config(
+                VaultConfig(
+                    name="media",
+                    mount=str(tmp / "mnt" / "media"),
+                    disks=(DiskSpec(slot="d01", device="/dev/sda1"),),
+                    colocate=ColocateConfig(depth=0),
+                    storage=StorageConfig(
+                        balance_strategy=BalanceStrategy.EQUAL_FREE,
+                        cache_mode=CacheMode.PARTIAL,
+                        drop_cache_on_close=True,
+                        min_free_gib=120,
+                        extra_mount_options="allow_other,fsname=custom-@VAULT_NAME@",
+                    ),
+                ),
+                check_siblings=False,
+                require_pool_config=False,
+            )
+            opts = build_mergerfs_options(vault, staging_active=False)
+            self.assertIn("cache.files=partial", opts)
+            self.assertIn("dropcacheonclose=true", opts)
+            self.assertIn("category.create=mfs", opts)
+            self.assertIn("ignorepponrename=true", opts)
+            self.assertIn("minfreespace=120G", opts)
+            self.assertIn("moveonenospc=true", opts)
+            self.assertIn("parallel-direct-writes=true", opts)
+            self.assertIn("fsname=pelago-media", opts)
+            self.assertIn("allow_other,fsname=custom-media", opts)
+
+            v2 = replace(
+                vault,
+                storage=replace(vault.storage, drop_cache_on_close=False, extra_mount_options=""),
+            )
+            opts2 = build_mergerfs_options(v2, staging_active=True)
+            self.assertIn("dropcacheonclose=false", opts2)
+            self.assertIn("category.create=ff", opts2)
+
+            v_leg = replace(
+                vault,
+                storage=replace(
+                    vault.storage, legacy_mergerfs_options="defaults,category.create=ff,fsname=@VAULT_NAME@"
+                ),
+            )
+            self.assertEqual(build_mergerfs_options(v_leg), "defaults,category.create=ff,fsname=media")
+
+
+if __name__ == "__main__":
+    unittest.main()
