@@ -1,0 +1,570 @@
+"""Unit tests for pelago.planner and pelago.scheduler."""
+
+from __future__ import annotations
+
+import os
+import signal
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+from pelago.models import (
+    BalanceStrategy,
+    BranchInfo,
+    ColocateConfig,
+    FsStats,
+    PoolSnapshot,
+    RebalanceConfig,
+    RebalanceScope,
+    StageSpec,
+    StorageConfig,
+    TransferJob,
+    TransferKind,
+    TransferResult,
+    UnitInfo,
+    VaultConfig,
+)
+from pelago.planner import (
+    analyze_replicas,
+    build_plan_dict,
+    check_preemption,
+    compute_balance_plan,
+    compute_reapable_headroom,
+    effective_priority,
+    find_split_units,
+    pick_destination_branch_for_size,
+    plan_equalizer_moves,
+    plan_reap_candidates,
+    resolve_pool_roles,
+    resolve_vault_role,
+)
+from pelago.scheduler import SpindleScheduler
+from pelago.sys_ops import PrivilegeManager
+
+
+def _make_vault(
+    name: str = "media",
+    *,
+    pool: str = "main",
+    strategy: BalanceStrategy = BalanceStrategy.EQUAL_FREE,
+    priority: int = 50,
+    scope: RebalanceScope = RebalanceScope.AUTO,
+    allow_mixed: bool = False,
+    enabled: bool = True,
+    replication: int = 1,
+    min_free_bytes: int = 100,
+    threshold_bytes: int = 50,
+    hysteresis_bytes: int = 10,
+    parallel: int | None = 4,
+    resolved_staging: tuple[StageSpec, ...] = (),
+) -> VaultConfig:
+    return VaultConfig(
+        name=name,
+        pool=pool,
+        mount=f"/mnt/{name}",
+        branch_subdir=name,
+        storage=StorageConfig(
+            balance_strategy=strategy,
+            min_free_bytes=min_free_bytes,
+            replication=replication,
+        ),
+        colocate=ColocateConfig(depth=1),
+        rebalance=RebalanceConfig(
+            enabled=enabled,
+            threshold_bytes=threshold_bytes,
+            hysteresis_bytes=hysteresis_bytes,
+            priority=priority,
+            scope=scope,
+            allow_mixed_strategies=allow_mixed,
+            parallel=parallel,
+        ),
+        resolved_staging=resolved_staging,
+    )
+
+
+class TestPlannerRolesAndWaterFilling(unittest.TestCase):
+    """Test role election and water-filling math across all 4 BalanceStrategy modes."""
+
+    def test_resolve_pool_roles_and_conflicts(self) -> None:
+        v_hi = _make_vault("media", priority=80, strategy=BalanceStrategy.EQUAL_USED_PCT)
+        v_same = _make_vault("photos", priority=50, strategy=BalanceStrategy.EQUAL_USED_PCT)
+        v_eu = _make_vault("backups", priority=40, strategy=BalanceStrategy.EQUAL_USED)
+        v_ef_demote = _make_vault(
+            "scratch",
+            priority=30,
+            strategy=BalanceStrategy.EQUAL_FREE,
+            scope=RebalanceScope.POOL,
+        )
+        v_pack = _make_vault("archive", priority=99, strategy=BalanceStrategy.PACK)
+        v_off = _make_vault("disabled", priority=99, enabled=False)
+        v_yield = _make_vault(
+            "temp",
+            priority=70,
+            strategy=BalanceStrategy.EQUAL_USED_PCT,
+            scope=RebalanceScope.YIELD,
+        )
+        v_vault = _make_vault(
+            "docs",
+            priority=70,
+            strategy=BalanceStrategy.EQUAL_USED_PCT,
+            scope=RebalanceScope.VAULT,
+        )
+        v_mixed = _make_vault(
+            "mixed",
+            priority=20,
+            strategy=BalanceStrategy.EQUAL_FREE,
+            scope=RebalanceScope.POOL,
+            allow_mixed=True,
+        )
+
+        roles = resolve_pool_roles(
+            [v_hi, v_same, v_eu, v_ef_demote, v_pack, v_off, v_yield, v_vault, v_mixed]
+        )
+        self.assertEqual(roles["media"].effective_scope, "pool")
+        self.assertEqual(roles["media"].primary_vault, "media")
+        self.assertEqual(roles["photos"].effective_scope, "pool")
+        self.assertEqual(roles["backups"].effective_scope, "vault")
+        self.assertEqual(roles["scratch"].effective_scope, "yield")
+        self.assertTrue(roles["scratch"].demoted_from_pool)
+        self.assertEqual(roles["archive"].effective_scope, "pack")
+        self.assertEqual(roles["disabled"].effective_scope, "disabled")
+        self.assertEqual(roles["temp"].effective_scope, "yield")
+        self.assertEqual(roles["docs"].effective_scope, "vault")
+        self.assertEqual(roles["mixed"].effective_scope, "pool")
+
+        # Tie-break on equal priority picks lexicographically smaller name.
+        va = _make_vault("alpha", priority=60, strategy=BalanceStrategy.EQUAL_FREE)
+        vb = _make_vault("beta", priority=60, strategy=BalanceStrategy.EQUAL_USED_PCT)
+        ra = resolve_vault_role(vb, [va, vb])
+        self.assertEqual(ra.primary_vault, "alpha")
+        self.assertEqual(ra.primary_strategy, BalanceStrategy.EQUAL_FREE)
+
+    def test_water_filling_all_four_strategies_and_branch_filters(self) -> None:
+        # Branch 1 (1000 cap, 200 avail), Branch 2 (500 cap, 450 avail), Branch 3 (1000 cap, 850 avail)
+        # Plus cordoned, drained, removing, staging branches that MUST be ignored.
+        branches = [
+            BranchInfo("/d1/media", "/d1", "disk01", "RW", "01", 1000, 200, 200, 500, 1),
+            BranchInfo("/d2/media", "/d2", "disk02", "RW", "02", 500, 450, 450, 50, 1),
+            BranchInfo("/d3/media", "/d3", "disk03", "RW", "03", 1000, 850, 850, 100, 1),
+            BranchInfo("/d4/media", "/d4", "disk04", "NC", "04", 1000, 999, 999, 1, 1, is_cordoned=True),
+            BranchInfo("/d5/media", "/d5", "disk05", "RO", "05", 1000, 100, 100, 800, 1, is_drained=True),
+            BranchInfo("/d6/media", "/d6", "disk06", "RW", "06", 1000, 900, 900, 0, 0, is_removing=True),
+            BranchInfo("/stage/media", "/stage", "stage", "RW", "", 500, 10, 10, 0, 0, is_staging=True),
+        ]
+        disk_stats = {
+            "/d1": FsStats(1000, 200, 200, "ext4"),
+            "/d2": FsStats(500, 450, 450, "ext4"),
+            "/d3": FsStats(1000, 850, 850, "ext4"),
+            "/d4": FsStats(1000, 999, 999, "ext4"),
+            "/d5": FsStats(1000, 100, 100, "ext4"),
+            "/d6": FsStats(1000, 900, 900, "ext4"),
+            "/stage": FsStats(500, 10, 10, "ext4"),
+        }
+        snap = PoolSnapshot(
+            pool_name="main",
+            disk_stats=disk_stats,
+            vault_branches={"media": branches},
+            branch_units={
+                ("media", "/d1/media"): {"u1": UnitInfo("file", "u1", 100, 1, 10, False, "/d1/media", "disk01")},
+                ("media", "/d2/media"): {"u2": UnitInfo("file", "u2", 50, 1, 10, False, "/d2/media", "disk02")},
+                ("media", "/d3/media"): {"u3": UnitInfo("file", "u3", 100, 1, 10, False, "/d3/media", "disk03")},
+            },
+        )
+
+        # 1. equal-free: sum_free = 1500. Naive 500 = cap of d2 (500), un-capped = 500 each!
+        # Test smaller total on d2=400 (avail=350): sum_free = 200+350+850 = 1400 -> naive=466, d2 caps at 400!
+        # Remaining free = 1000 across d1,d3 -> target_free = 500 each!
+        snap_ef = snap.clone()
+        snap_ef.disk_stats["/d2"] = FsStats(400, 350, 350, "ext4")
+        v_ef = _make_vault(strategy=BalanceStrategy.EQUAL_FREE, min_free_bytes=100)
+        p_ef = compute_balance_plan(v_ef, snap_ef)
+        self.assertEqual(len(p_ef.targets), 3)
+        self.assertEqual([t.target_avail_bytes for t in p_ef.targets], [500, 400, 500])
+        # d1 surplus = 200 - 500 = -300 (donor), d3 surplus = 850 - 500 = +350 (receiver)
+        self.assertEqual([t.free_surplus_bytes for t in p_ef.targets], [-300, -50, 350])
+        self.assertEqual(p_ef.spread_bytes, 650)
+
+        # 2. equal-used: used = [800, 50, 150], sum_used = 1000, min_free = 300 -> d2 max_usable = 200!
+        # Water-fill 1000 / 3 = 333 -> d2 caps at 200 (target_avail = 300)!
+        # Remaining used = 800 / 2 = 400 -> d1 & d3 target_used = 400 (target_avail = 600 each)!
+        v_eu = _make_vault(strategy=BalanceStrategy.EQUAL_USED, min_free_bytes=300)
+        p_eu = compute_balance_plan(v_eu, snap)
+        self.assertEqual([t.target_avail_bytes for t in p_eu.targets], [600, 300, 600])
+        self.assertEqual([t.free_surplus_bytes for t in p_eu.targets], [-400, 150, 250])
+        self.assertEqual(p_eu.spread_bytes, 650)
+
+        # 3. equal-used-pct: sum_free = 1500, sum_total = 2500 (60% free each)
+        # Targets: d1=600, d2=300, d3=600.
+        v_pct = _make_vault(strategy=BalanceStrategy.EQUAL_USED_PCT, min_free_bytes=100)
+        p_pct = compute_balance_plan(v_pct, snap)
+        self.assertEqual([t.target_avail_bytes for t in p_pct.targets], [600, 300, 600])
+        self.assertEqual(p_pct.spread_bytes, 650)
+
+        # 4. pack: zero equalization moves, spread_bytes=0
+        v_pack = _make_vault(strategy=BalanceStrategy.PACK)
+        p_pack = compute_balance_plan(v_pack, snap)
+        self.assertEqual(p_pack.spread_bytes, 0)
+        self.assertTrue(all(t.action == "pack" for t in p_pack.targets))
+
+        # 5. vault scope: equalizes vault_file_bytes (500 + 50 + 100 = 650 -> 216 each)
+        v_scope = _make_vault(scope=RebalanceScope.VAULT)
+        p_vs = compute_balance_plan(v_scope, snap)
+        self.assertEqual(p_vs.effective_scope, "vault")
+        # d1 own=500 -> surplus = 216 - 500 = -284; d2 own=50 -> surplus = +166
+        self.assertEqual(p_vs.targets[0].free_surplus_bytes, -284)
+        self.assertEqual(p_vs.targets[1].free_surplus_bytes, 166)
+
+
+class TestPlannerWavePreemptionAndHelpers(unittest.TestCase):
+    """Test disjoint spindle waves, preemption, replica/split/reap helpers, and --plan."""
+
+    def test_disjoint_spindle_wave_selection_and_non_posix(self) -> None:
+        # 4 drives: d1 & d3 over-full donors; d2 & d4 under-full receivers; d4 is exfat (non_posix).
+        branches = [
+            BranchInfo("/d1/media", "/d1", "disk01", "RW", "01", 1000, 100, 100, 900, 2),
+            BranchInfo("/d2/media", "/d2", "disk02", "RW", "02", 1000, 900, 900, 100, 0),
+            BranchInfo("/d3/media", "/d3", "disk03", "RW", "03", 1000, 150, 150, 850, 2),
+            BranchInfo("/d4/media", "/d4", "disk04", "RW", "04", 1000, 850, 850, 150, 0),
+        ]
+        snap = PoolSnapshot(
+            pool_name="main",
+            disk_stats={
+                "/d1": FsStats(1000, 100, 100, "ext4"),
+                "/d2": FsStats(1000, 900, 900, "ext4"),
+                "/d3": FsStats(1000, 150, 150, "ext4"),
+                "/d4": FsStats(1000, 850, 850, "exfat"),
+            },
+            vault_branches={"media": branches},
+            branch_units={
+                ("media", "/d1/media"): {
+                    "oversized": UnitInfo("file", "oversized", 795, 1, 10, False, "/d1/media", "disk01"),
+                    "good1": UnitInfo("dir", "good1", 300, 3, 10, False, "/d1/media", "disk01"),
+                    "excluded": UnitInfo("dir", "excluded", 200, 1, 10, True, "/d1/media", "disk01"),
+                },
+                ("media", "/d3/media"): {
+                    "good3": UnitInfo("file", "good3", 250, 1, 10, False, "/d3/media", "disk03"),
+                },
+            },
+        )
+        vault = _make_vault(
+            min_free_bytes=100,
+            threshold_bytes=50,
+            hysteresis_bytes=20,
+            parallel=4,
+        )
+        moves = plan_equalizer_moves(vault, snap)
+        self.assertEqual(len(moves), 2)
+
+        # Pair 1: d1 -> d2 (good1 = 300; oversized=795 fails 2*795+20 >= 2*800 overshoot!)
+        self.assertEqual(moves[0].src_disk, "/d1")
+        self.assertEqual(moves[0].dst_disk, "/d2")
+        self.assertEqual(moves[0].rel_path, "good1")
+        self.assertFalse(moves[0].non_posix)
+
+        # Pair 2: d3 -> d4 (disjoint spindles from d1, d2, and non_posix=True because d4 is exfat!)
+        self.assertEqual(moves[1].src_disk, "/d3")
+        self.assertEqual(moves[1].dst_disk, "/d4")
+        self.assertEqual(moves[1].rel_path, "good3")
+        self.assertTrue(moves[1].non_posix)
+
+        # REPLICATION > 1 refuses to move a unit onto a destination that already holds it:
+        # good1 on d1 is skipped (already on d2), falling back to d3 -> d2 (good3),
+        # and if good3 is also on d2 then no move is planned.
+        v_rep = _make_vault(replication=2, min_free_bytes=100, threshold_bytes=50, hysteresis_bytes=20)
+        snap_rep = snap.clone()
+        snap_rep.branch_units[("media", "/d2/media")] = {
+            "good1": UnitInfo("dir", "good1", 300, 3, 10, False, "/d2/media", "disk02")
+        }
+        moves_rep = plan_equalizer_moves(v_rep, snap_rep, max_moves=1)
+        self.assertEqual(len(moves_rep), 1)
+        self.assertEqual(moves_rep[0].src_disk, "/d3")
+        self.assertEqual(moves_rep[0].rel_path, "good3")
+
+        snap_rep.branch_units[("media", "/d2/media")]["good3"] = UnitInfo(
+            "file", "good3", 250, 1, 10, False, "/d2/media", "disk02"
+        )
+        self.assertEqual(plan_equalizer_moves(v_rep, snap_rep, max_moves=1), [])
+
+    def test_preemption_and_planning_helpers(self) -> None:
+        v_low = _make_vault("plots", replication=-1, priority=50)
+        v_mid = _make_vault("media", replication=1, priority=50, min_free_bytes=200)
+        v_high = _make_vault(
+            "critical",
+            replication=2,
+            priority=80,
+            resolved_staging=(
+                StageSpec(path="/stage/critical", high_water_pct=75, min_free_bytes=100, ttl_seconds=60),
+            ),
+        )
+        self.assertGreater(effective_priority(v_high), effective_priority(v_mid))
+        self.assertGreater(effective_priority(v_mid), effective_priority(v_low))
+
+        snap = PoolSnapshot(
+            pool_name="main",
+            captured_at=1000.0,
+            disk_stats={
+                "/d1": FsStats(1000, 500, 500, "ext4"),
+                "/d2": FsStats(1000, 500, 500, "ext4"),
+                "/stage/critical": FsStats(1000, 500, 500, "ext4"),
+            },
+            vault_branches={
+                "critical": [
+                    BranchInfo("/d1/critical", "/d1", "disk01", "RW", "01", 1000, 500, 500, 100, 1),
+                    BranchInfo("/d2/critical", "/d2", "disk02", "RW", "02", 1000, 500, 500, 0, 0),
+                ],
+                "media": [
+                    BranchInfo("/d1/media", "/d1", "disk01", "RW", "01", 1000, 500, 500, 200, 1),
+                    BranchInfo("/d2/media", "/d2", "disk02", "RW", "02", 1000, 500, 500, 200, 1),
+                ],
+                "plots": [
+                    BranchInfo("/d1/plots", "/d1", "disk01", "RW", "01", 1000, 500, 500, 300, 2),
+                ],
+            },
+            branch_units={
+                ("critical", "/d1/critical"): {
+                    "doc.pdf": UnitInfo("file", "doc.pdf", 100, 1, 100, False, "/d1/critical", "disk01")
+                },
+                ("plots", "/d1/plots"): {
+                    "p_old.plot": UnitInfo("file", "p_old.plot", 150, 1, 10, False, "/d1/plots", "disk01"),
+                    "p_new.plot": UnitInfo("file", "p_new.plot", 150, 1, 200, False, "/d1/plots", "disk01"),
+                },
+            },
+            reapable_by_disk={"/d1": 300},
+        )
+
+        # Higher-priority v_high needs replica-sync (doc.pdf only on 1 of 2 branches).
+        dec1 = check_preemption(v_mid, [v_low, v_mid, v_high], snap)
+        self.assertTrue(dec1.preempt)
+        self.assertEqual(dec1.target_vault, "critical")
+        self.assertEqual(dec1.reason, "replica-sync")
+
+        # Sync replica -> check min-free preemption on v_mid from v_low.
+        snap_synced = snap.clone()
+        snap_synced.branch_units[("critical", "/d2/critical")] = {
+            "doc.pdf": UnitInfo("file", "doc.pdf", 100, 1, 100, False, "/d2/critical", "disk02")
+        }
+        snap_synced.disk_stats["/d1"] = FsStats(1000, 100, 100, "ext4")  # below v_mid min_free=200
+        dec2 = check_preemption(v_low, [v_low, v_mid, v_high], snap_synced)
+        self.assertTrue(dec2.preempt)
+        self.assertEqual(dec2.target_vault, "media")
+        self.assertEqual(dec2.reason, "min-free")
+
+        # Clear min-free -> check branch-drain (on v_mid, repl=1) and stage-flush (on v_high).
+        snap_drain = snap_synced.clone()
+        snap_drain.vault_branches["media"].append(
+            BranchInfo("/d3/media", "/d3", "disk03", "RO", "03", 1000, 500, 500, 50, 1, is_drained=True)
+        )
+        snap_drain.branch_units[("media", "/d3/media")] = {
+            "evac.mkv": UnitInfo("file", "evac.mkv", 50, 1, 100, False, "/d3/media", "disk03")
+        }
+        dec_drain = check_preemption(v_low, [v_low, v_mid, v_high], snap_drain)
+        self.assertTrue(dec_drain.preempt)
+        self.assertEqual(dec_drain.target_vault, "media")
+        self.assertEqual(dec_drain.reason, "branch-drain")
+
+        snap_stage = snap_synced.clone()
+        snap_stage.vault_branches["critical"].append(
+            BranchInfo("/stage/critical", "/stage/critical", "stage", "RW", "", 1000, 100, 100, 900, 1, is_staging=True)
+        )
+        dec_stage = check_preemption(v_low, [v_low, v_mid, v_high], snap_stage)
+        self.assertTrue(dec_stage.preempt)
+        self.assertEqual(dec_stage.reason, "stage-flush")
+
+        # Reapable headroom and oldest-first candidate selection.
+        headroom = compute_reapable_headroom([v_low, v_mid, v_high], snap)
+        self.assertEqual(headroom.total_bytes, 300)
+        reap_cands = plan_reap_candidates("/d1", 100, [v_low, v_mid, v_high], snap)
+        self.assertEqual(len(reap_cands), 1)
+        self.assertEqual(reap_cands[0][2].rel_path, "p_old.plot")
+
+        # Split unit detection, replica summary, destination picker, and --plan JSON dict.
+        snap_split = snap.clone()
+        snap_split.branch_units[("media", "/d1/media")] = {
+            "series/ShowA": UnitInfo("dir", "series/ShowA", 100, 1, 10, False, "/d1/media", "disk01")
+        }
+        snap_split.branch_units[("media", "/d2/media")] = {
+            "series/ShowA": UnitInfo("dir", "series/ShowA", 100, 1, 10, False, "/d2/media", "disk02")
+        }
+        self.assertEqual(find_split_units(v_mid, snap_split), ["series/ShowA"])
+        self.assertTrue(analyze_replicas(v_high, snap).needs_sync)
+        picked = pick_destination_branch_for_size(v_mid, snap, 100)
+        self.assertIsNotNone(picked)
+        plan_json = build_plan_dict(v_mid, snap_split, pool_vaults=[v_low, v_mid, v_high])
+        self.assertEqual(plan_json["vault"], "media")
+        self.assertEqual(plan_json["state"], "CONSOLIDATION_NEEDED")
+
+
+class TestSpindleScheduler(unittest.TestCase):
+    """Test parallel disjoint-spindle scheduling, PrivilegeManager guards, and cancellation."""
+
+    def test_parallel_disjoint_spindles_rolling_refill_and_priv_guard(self) -> None:
+        pm = PrivilegeManager(test_mode=False)
+        sched = SpindleScheduler(max_workers=2, priv_mgr=pm, install_signal_handlers=False)
+
+        # Jobs 1 (d1->d2) and 2 (d3->d4) are disjoint and should overlap via Barrier!
+        # Job 3 (d1->d4) shares d1 & d4 and must wait until BOTH d1 and d4 finish.
+        jobs = [
+            TransferJob("j1", TransferKind.EQUALIZE, "media", "/s1", "/d2", "u1", "file", 100, "/d1", "/d2"),
+            TransferJob("j2", TransferKind.EQUALIZE, "media", "/s3", "/d4", "u2", "file", 100, "/d3", "/d4"),
+            TransferJob("j3", TransferKind.EQUALIZE, "media", "/s1b", "/d4b", "u3", "file", 100, "/d1", "/d4"),
+        ]
+
+        disjoint_barrier = threading.Barrier(2, timeout=2.0)
+        timeline: list[tuple[str, str]] = []
+        tl_lock = threading.Lock()
+        priv_assertion_triggered = False
+
+        def _worker(job: TransferJob, _cancel_ev: threading.Event) -> TransferResult:
+            nonlocal priv_assertion_triggered
+            # While inside worker thread, PrivilegeManager.active_worker_threads >= 1 -> as_root() forbids!
+            try:
+                with pm.as_root():
+                    pass
+            except AssertionError:
+                priv_assertion_triggered = True
+
+            with tl_lock:
+                timeline.append((job.job_id, "start"))
+            if job.job_id in ("j1", "j2"):
+                disjoint_barrier.wait()
+            with tl_lock:
+                timeline.append((job.job_id, "end"))
+            return TransferResult(job=job, success=True, bytes_copied=job.size_bytes, files_copied=1)
+
+        results = sched.run(jobs, worker_fn=_worker)
+        self.assertEqual(len(results), 3)
+        self.assertTrue(all(r.success for r in results))
+        self.assertTrue(priv_assertion_triggered)
+        # After scheduler.run() completes, active_worker_threads MUST be 0 and as_root() succeeds.
+        self.assertEqual(pm.active_worker_threads, 0)
+        with pm.as_root():
+            pass
+
+        # j3 must not start until both j1 and j2 have finished.
+        j3_start_idx = timeline.index(("j3", "start"))
+        self.assertGreater(j3_start_idx, timeline.index(("j1", "end")))
+        self.assertGreater(j3_start_idx, timeline.index(("j2", "end")))
+
+        # Same (vault, rel_path) unit_key serializes even across completely disjoint disks!
+        sched_unit = SpindleScheduler(max_workers=2, install_signal_handlers=False)
+        dup_jobs = [
+            TransferJob("u-a", TransferKind.REPLICATE, "media", "/s1", "/d2", "same/unit", "file", 10, "/d1", "/d2"),
+            TransferJob("u-b", TransferKind.REPLICATE, "media", "/s3", "/d4", "same/unit", "file", 10, "/d3", "/d4"),
+        ]
+        active_cnt = 0
+        max_active = 0
+        cnt_lock = threading.Lock()
+
+        def _unit_worker(job: TransferJob, _ev: threading.Event) -> TransferResult:
+            nonlocal active_cnt, max_active
+            with cnt_lock:
+                active_cnt += 1
+                max_active = max(max_active, active_cnt)
+            time.sleep(0.02)
+            with cnt_lock:
+                active_cnt -= 1
+            return TransferResult(job=job, success=True, bytes_copied=10, files_copied=1)
+
+        dup_res = sched_unit.run(dup_jobs, worker_fn=_unit_worker)
+        self.assertEqual(len(dup_res), 2)
+        self.assertEqual(max_active, 1)
+
+    def test_cancel_event_real_copier_and_sigterm_abort(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src1 = root / "d1" / "f1.bin"
+            dst1 = root / "d2" / "f1.bin"
+            src1.parent.mkdir()
+            src1.write_bytes(b"M" * (4 * 1024 * 1024))
+
+            sched = SpindleScheduler(max_workers=2)
+            job1 = TransferJob(
+                "j-abort",
+                TransferKind.EQUALIZE,
+                "media",
+                str(src1),
+                str(dst1),
+                "f1.bin",
+                "file",
+                4 * 1024 * 1024,
+                "/d1",
+                "/d2",
+            )
+            job2 = TransferJob(
+                "j-queued",
+                TransferKind.EQUALIZE,
+                "media",
+                str(src1),
+                str(root / "d3" / "f1.bin"),
+                "f1.bin",
+                "file",
+                4 * 1024 * 1024,
+                "/d1",
+                "/d3",
+            )
+
+            # Trigger preemption callback to abort cleanly.
+            t0 = time.monotonic()
+            calls = 0
+
+            def _preempt() -> bool:
+                nonlocal calls
+                calls += 1
+                return calls >= 1
+
+            # Trigger SIGTERM from helper thread right after run enters.
+            def _send_sigterm() -> None:
+                time.sleep(0.02)
+                os.kill(os.getpid(), signal.SIGTERM)
+
+            sig_thread = threading.Thread(target=_send_sigterm, daemon=True)
+            sig_thread.start()
+            res_sig = sched.run(
+                [job1, job2],
+                worker_fn=lambda j, ev: (
+                    ev.wait(2.0),
+                    TransferResult(job=j, success=not ev.is_set(), cancelled=ev.is_set()),
+                )[1],
+                install_signal_handlers=True,
+            )
+            elapsed = time.monotonic() - t0
+            sig_thread.join(timeout=1.0)
+            self.assertLess(elapsed, 1.0)
+            self.assertTrue(all(r.cancelled for r in res_sig))
+
+            # Reset and verify preempt_cb + real copier abort cleans partial temp files.
+            sched.reset_cancel()
+            from pelago.copier import copy_file_verified
+
+            started = threading.Event()
+
+            def _slow_copier_worker(job: TransferJob, cancel_ev: threading.Event) -> TransferResult:
+                started.set()
+                copy_file_verified(
+                    job.src_path,
+                    job.dst_path,
+                    chunk_size=65536,
+                    progress_interval=0.0,
+                    progress_cb=lambda _d, _t: cancel_ev.wait(0.01),
+                    cancel_event=cancel_ev,
+                )
+                return TransferResult(job=job, success=True)
+
+            res_preempt = sched.run(
+                [job1],
+                worker_fn=_slow_copier_worker,
+                preempt_cb=lambda: started.is_set(),
+                poll_interval=0.005,
+                install_signal_handlers=False,
+            )
+            self.assertEqual(len(res_preempt), 1)
+            self.assertTrue(res_preempt[0].cancelled)
+            self.assertFalse(dst1.exists())
+            if dst1.parent.exists():
+                self.assertEqual(list(dst1.parent.iterdir()), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
