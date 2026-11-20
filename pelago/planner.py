@@ -735,13 +735,14 @@ def compute_reapable_headroom(
 ) -> ReapableHeadroomSummary:
     """Compute per-disk and pool-total reapable space across REPLICATION < 0 vaults."""
     by_disk: dict[str, int] = dict(snapshot.reapable_by_disk)
+    use_snapshot_fallback = not by_disk
     reap_vaults: list[str] = []
 
     for v in pool_vaults:
         if v.storage.replication >= 0:
             continue
         reap_vaults.append(v.name)
-        if not by_disk:
+        if use_snapshot_fallback:
             for br in active_rw_branches(v, snapshot):
                 units = snapshot.branch_units.get((v.name, br.path), {})
                 bytes_on_disk = sum(
@@ -803,43 +804,43 @@ def _sibling_staging_urgent(
         )
         if stage_spec is None:
             continue
+        units = snapshot.branch_units.get((sib.name, br.path), {})
+        has_files = bool(units) or br.vault_file_count > 0
+        if not has_files:
+            continue
+
         tot = br.total_bytes
         av = br.avail_bytes
-        if tot <= 0:
-            continue
-        used_pct = ((tot - av) * 100) // tot
-        hw = (
-            stage_spec.high_water_pct
-            if stage_spec.high_water_pct is not None
-            else sib.staging.high_water_pct
-        )
-        mf = (
-            stage_spec.min_free_bytes
-            if stage_spec.min_free_bytes is not None
-            else (
-                sib.staging.min_free_bytes
-                if sib.staging.min_free_bytes is not None
-                else sib.effective_min_free_bytes
+        if tot > 0:
+            used_pct = ((tot - av) * 100) // tot
+            hw = (
+                stage_spec.high_water_pct
+                if stage_spec.high_water_pct is not None
+                else sib.staging.high_water_pct
             )
-        )
-        if used_pct >= hw or av < mf:
-            return True
+            mf = (
+                stage_spec.min_free_bytes
+                if stage_spec.min_free_bytes is not None
+                else (
+                    sib.staging.min_free_bytes
+                    if sib.staging.min_free_bytes is not None
+                    else sib.effective_min_free_bytes
+                )
+            )
+            if used_pct >= hw or av < mf:
+                return True
 
-    # Also check snapshot staging units if scanned without explicit file timestamps
-    for br in snapshot.vault_branches.get(sib.name, ()):
-        if not br.is_staging:
+        eff_ttl = stage_spec.ttl_seconds
+        if stage_spec.scope == "pool" and sib.staging.ttl_seconds is not None:
+            eff_ttl = sib.staging.ttl_seconds
+        if eff_ttl < 0:
             continue
-        stage_spec = next(
-            (s for s in sib.resolved_staging if s.path.rstrip("/") == br.path.rstrip("/")),
-            None,
-        )
-        if stage_spec is None or stage_spec.ttl_seconds <= 0:
-            continue
-        units = snapshot.branch_units.get((sib.name, br.path), {})
+        if eff_ttl == 0:
+            return True
         for u in units.values():
             if u.max_mtime_ns > 0:
                 age = max(0.0, now_epoch - (u.max_mtime_ns / 1_000_000_000))
-                if age >= stage_spec.ttl_seconds:
+                if age >= eff_ttl:
                     return True
     return False
 

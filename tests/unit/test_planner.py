@@ -365,16 +365,62 @@ class TestPlannerWavePreemptionAndHelpers(unittest.TestCase):
         self.assertEqual(dec_drain.reason, "branch-drain")
 
         snap_stage = snap_synced.clone()
+        snap_stage.disk_stats["/d1"] = FsStats(1000, 500, 500, "ext4")
+        # High-water/min-free with 0 files on staging must NOT trigger preemption.
         snap_stage.vault_branches["critical"].append(
-            BranchInfo("/stage/critical", "/stage/critical", "stage", "RW", "", 1000, 100, 100, 900, 1, is_staging=True)
+            BranchInfo("/stage/critical", "/stage/critical", "stage", "RW", "", 1000, 100, 100, 0, 0, is_staging=True)
+        )
+        self.assertFalse(check_preemption(v_low, [v_low, v_mid, v_high], snap_stage, check_rebalance=False).preempt)
+
+        # With >= 1 file on staging and high-water violation -> stage-flush preemption.
+        snap_stage.vault_branches["critical"][-1] = BranchInfo(
+            "/stage/critical", "/stage/critical", "stage", "RW", "", 1000, 100, 100, 900, 1, is_staging=True
         )
         dec_stage = check_preemption(v_low, [v_low, v_mid, v_high], snap_stage)
         self.assertTrue(dec_stage.preempt)
         self.assertEqual(dec_stage.reason, "stage-flush")
 
-        # Reapable headroom and oldest-first candidate selection.
-        headroom = compute_reapable_headroom([v_low, v_mid, v_high], snap)
-        self.assertEqual(headroom.total_bytes, 300)
+        # Immediate-offload tier (ttl_seconds=0) with file on staging -> stage-flush preemption even below hw.
+        v_ttl0 = _make_vault(
+            "chia",
+            replication=2,
+            priority=80,
+            resolved_staging=(
+                StageSpec(path="/stage/chia", high_water_pct=75, min_free_bytes=100, ttl_seconds=0),
+            ),
+        )
+        snap_ttl0 = snap_synced.clone()
+        snap_ttl0.disk_stats["/d1"] = FsStats(1000, 500, 500, "ext4")
+        snap_ttl0.vault_branches["chia"] = [
+            BranchInfo("/stage/chia", "/stage/chia", "stage", "RW", "", 1000, 800, 800, 100, 1, is_staging=True)
+        ]
+        dec_ttl0 = check_preemption(v_low, [v_low, v_mid, v_ttl0], snap_ttl0)
+        self.assertTrue(dec_ttl0.preempt)
+        self.assertEqual(dec_ttl0.target_vault, "chia")
+        self.assertEqual(dec_ttl0.reason, "stage-flush")
+
+        # Reapable headroom aggregates ALL REPLICATION < 0 vaults when snapshot.reapable_by_disk is empty.
+        v_low2 = _make_vault("plots2", replication=-1, priority=40)
+        snap_multi_reap = PoolSnapshot(
+            pool_name="main",
+            disk_stats={"/d1": FsStats(1000, 500, 500, "ext4")},
+            vault_branches={
+                "plots": [BranchInfo("/d1/plots", "/d1", "disk01", "RW", "01", 1000, 500, 500, 300, 2)],
+                "plots2": [BranchInfo("/d1/plots2", "/d1", "disk01", "RW", "01", 1000, 500, 500, 150, 1)],
+            },
+            branch_units={
+                ("plots", "/d1/plots"): {
+                    "p1": UnitInfo("file", "p1", 300, 1, 10, False, "/d1/plots", "disk01")
+                },
+                ("plots2", "/d1/plots2"): {
+                    "p2": UnitInfo("file", "p2", 150, 1, 10, False, "/d1/plots2", "disk01")
+                },
+            },
+            reapable_by_disk={},
+        )
+        headroom = compute_reapable_headroom([v_low, v_low2, v_mid, v_high], snap_multi_reap)
+        self.assertEqual(headroom.total_bytes, 450)
+        self.assertEqual(headroom.by_disk["/d1"], 450)
         reap_cands = plan_reap_candidates("/d1", 100, [v_low, v_mid, v_high], snap)
         self.assertEqual(len(reap_cands), 1)
         self.assertEqual(reap_cands[0][2].rel_path, "p_old.plot")

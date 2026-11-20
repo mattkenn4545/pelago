@@ -144,6 +144,13 @@ class TestAdversarialScanningAndDigests(unittest.TestCase):
             self.assertNotEqual(d2, "missing")
             self.assertNotEqual(sd1, "missing")
 
+            # Modifying dir inode mtime alone must NOT alter unit max_mtime_ns (uses file mtimes only).
+            units_before = scan_branch_units(root, cfg, disk_name="disk01")
+            unit_dir_st = os.lstat(unit_dir)
+            os.utime(unit_dir, ns=(unit_dir_st.st_atime_ns, unit_dir_st.st_mtime_ns + 50_000_000_000))
+            units_after = scan_branch_units(root, cfg, disk_name="disk01")
+            self.assertEqual(units_before[0].max_mtime_ns, units_after[0].max_mtime_ns)
+
             # Modifying mtime changes mtime-sensitive digests but not content-only digest.
             target_f = os.path.join(os.fspath(unit_dir), adv_names[-1])
             st = os.lstat(target_f)
@@ -330,12 +337,38 @@ class TestPoolSnapshotScanner(unittest.TestCase):
                     src_root=d1_root,
                     dst_root=d2_root,
                 )
+                sim.simulate_copy(
+                    base / "disk01" / "media" / "movies" / "s1.mkv",
+                    base / "disk02" / "media" / "series_dir" / "ep1.mkv",
+                    1234,
+                )
+                sim.simulate_copy(
+                    base / "disk01" / "media" / "movies" / "s2.mkv",
+                    base / "disk02" / "media" / "series_dir" / "ep2.mkv",
+                    2345,
+                )
                 sim_snap = scan_pool_snapshot(pool_cfg, sim, vaults=[v_media, v_plots])
                 self.assertEqual(sim_snap.disk_stats[d1_root].avail_bytes, 900000)
-                self.assertIn(
-                    "movies/m1.mkv",
-                    sim_snap.branch_units[("media", str(base / "disk02" / "media"))],
-                )
+                d2_units = sim_snap.branch_units[("media", str(base / "disk02" / "media"))]
+                self.assertIn("movies", d2_units)
+                self.assertEqual(d2_units["movies"].unit_type, "dir")
+                self.assertEqual(d2_units["series_dir"].unit_type, "dir")
+                self.assertEqual(d2_units["series_dir"].size_bytes, 3579)
+                self.assertEqual(d2_units["series_dir"].file_count, 2)
+
+            # PELAGO_TEST_BRANCHES must win over PELAGO_TEST_AUTO_BRANCHES=1 when non-empty.
+            override_br = str(base / "disk01" / "media")
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "PELAGO_TEST_MODE": "1",
+                    "PELAGO_TEST_AUTO_BRANCHES": "1",
+                    "PELAGO_TEST_BRANCHES": f"{override_br}=RO",
+                },
+            ):
+                snap_ovr = scan_pool_snapshot(pool_cfg, TestBackend(), vaults=[v_media])
+                self.assertEqual(len(snap_ovr.vault_branches["media"]), 1)
+                self.assertEqual(snap_ovr.vault_branches["media"][0].mode, "RO")
 
 
 if __name__ == "__main__":

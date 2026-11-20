@@ -529,6 +529,34 @@ class TestSyncBackfillAndSafeRemove(unittest.TestCase):
             # Source file also remains untouched on disk during simulation.
             self.assertTrue(src_file.exists())
 
+            # Simulated remove with existing real dst_dir where virtual_files holds a different size
+            # and a preserved subdirectory must NOT mark preserved files as deleted!
+            src2 = root / "src2"
+            dst2 = root / "dst2"
+            (src2 / "sub_keep").mkdir(parents=True)
+            (src2 / "sub_mod").mkdir(parents=True)
+            (src2 / "sub_del").mkdir(parents=True)
+            (dst2 / "sub_mod").mkdir(parents=True)
+            (dst2 / "sub_del").mkdir(parents=True)
+            f_keep = src2 / "sub_keep" / "keep.mkv"
+            f_mod = src2 / "sub_mod" / "mod.mkv"
+            f_del = src2 / "sub_del" / "del.mkv"
+            f_keep.write_bytes(b"live-keep")
+            f_mod.write_bytes(b"src-mod")
+            f_del.write_bytes(b"match-me")
+            (dst2 / "sub_mod" / "mod.mkv").write_bytes(b"different-size-on-dst")
+            (dst2 / "sub_del" / "del.mkv").write_bytes(b"different-on-disk")
+
+            sim2 = SimulateOverlayBackend(TestBackend())
+            # Simulated copy updated dst2/sub_del/del.mkv in virtual_files to matching size!
+            sim2.simulate_copy(f_del, dst2 / "sub_del" / "del.mkv", len(b"match-me"))
+            rres2 = safe_remove_copied_tree(src2, dst2, backend=sim2)
+            self.assertEqual(rres2.files_removed, 1)
+            self.assertEqual(rres2.files_preserved, 1)
+            self.assertFalse(sim2.path_exists(f_del))
+            self.assertTrue(sim2.path_exists(f_mod))
+            self.assertTrue(sim2.path_exists(f_keep))
+
 
 if __name__ == "__main__":
     unittest.main()

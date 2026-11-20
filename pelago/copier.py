@@ -1765,11 +1765,12 @@ def _safe_remove_dirfd_recursive(
     *,
     non_posix: bool,
     sim_backend: SimulateOverlayBackend | None,
-) -> tuple[int, int, int, int]:
+) -> tuple[int, int, int, int, bool]:
     files_removed = 0
     files_preserved = 0
     dirs_removed = 0
     bytes_removed = 0
+    kept_any = False
 
     with os.scandir(src_dfd) as it:
         entries = list(it)
@@ -1783,6 +1784,8 @@ def _safe_remove_dirfd_recursive(
         if stat.S_ISDIR(src_st.st_mode):
             sub_src_fd: int | None = None
             sub_dst_fd: int | None = None
+            subdir_entered = False
+            sub_kept = False
             try:
                 sub_src_fd = os.open(
                     entry.name,
@@ -1802,10 +1805,12 @@ def _safe_remove_dirfd_recursive(
                 sim_dst_dir_ok = (
                     sim_backend is not None
                     and dst_entry_full is not None
+                    and not sim_backend._is_under_deleted(sim_backend._norm(dst_entry_full))
                     and sim_backend.is_dir(dst_entry_full)
                 )
                 if sub_dst_fd is not None or manifest_map is not None or sim_dst_dir_ok:
-                    fr, fp, dr, br = _safe_remove_dirfd_recursive(
+                    subdir_entered = True
+                    fr, fp, dr, br, sub_kept = _safe_remove_dirfd_recursive(
                         sub_src_fd,
                         sub_dst_fd,
                         rel,
@@ -1825,19 +1830,27 @@ def _safe_remove_dirfd_recursive(
                 if sub_dst_fd is not None:
                     os.close(sub_dst_fd)
 
-            if sim_backend is not None:
-                sim_backend.simulate_delete(entry_full, 0)
-                dirs_removed += 1
-            else:
-                try:
-                    os.rmdir(entry.name, dir_fd=src_dfd)
+            if subdir_entered and not sub_kept:
+                if sim_backend is not None:
+                    sim_backend.simulate_delete(entry_full, 0)
                     dirs_removed += 1
-                except OSError:
-                    pass
+                else:
+                    try:
+                        os.rmdir(entry.name, dir_fd=src_dfd)
+                        dirs_removed += 1
+                    except OSError:
+                        kept_any = True
+            else:
+                kept_any = True
             continue
 
         verified = False
         file_size = src_st.st_size if stat.S_ISREG(src_st.st_mode) else 0
+        sim_deleted_on_dst = (
+            sim_backend is not None
+            and dst_entry_full is not None
+            and sim_backend._is_under_deleted(sim_backend._norm(dst_entry_full))
+        )
 
         if stat.S_ISLNK(src_st.st_mode):
             src_lnk = os.readlink(entry.name, dir_fd=src_dfd)
@@ -1845,7 +1858,7 @@ def _safe_remove_dirfd_recursive(
                 m_info = manifest_map.get(rel)
                 if m_info is not None and m_info.is_symlink and m_info.symlink_target == src_lnk:
                     verified = True
-            elif dst_dfd is not None:
+            elif dst_dfd is not None and not sim_deleted_on_dst:
                 try:
                     dst_st = os.stat(entry.name, dir_fd=dst_dfd, follow_symlinks=False)
                     if stat.S_ISLNK(dst_st.st_mode):
@@ -1865,6 +1878,19 @@ def _safe_remove_dirfd_recursive(
                     )
                 ):
                     verified = True
+            elif sim_backend is not None and dst_entry_full is not None:
+                norm_dst = sim_backend._norm(dst_entry_full)
+                if norm_dst in sim_backend.virtual_files:
+                    verified = sim_backend.virtual_files[norm_dst] == src_st.st_size
+                elif not sim_backend._is_under_deleted(norm_dst) and dst_dfd is not None:
+                    try:
+                        dst_st = os.stat(entry.name, dir_fd=dst_dfd, follow_symlinks=False)
+                        if stat.S_ISREG(dst_st.st_mode) and _stats_match_for_remove(
+                            src_st, dst_st.st_size, dst_st.st_mtime_ns, non_posix=non_posix
+                        ):
+                            verified = True
+                    except OSError:
+                        verified = False
             elif dst_dfd is not None:
                 try:
                     dst_st = os.stat(entry.name, dir_fd=dst_dfd, follow_symlinks=False)
@@ -1874,10 +1900,6 @@ def _safe_remove_dirfd_recursive(
                         verified = True
                 except OSError:
                     verified = False
-            elif sim_backend is not None and dst_entry_full is not None:
-                norm_dst = sim_backend._norm(dst_entry_full)
-                if norm_dst in sim_backend.virtual_files:
-                    verified = sim_backend.virtual_files[norm_dst] == src_st.st_size
 
         if verified:
             if sim_backend is not None:
@@ -1888,8 +1910,9 @@ def _safe_remove_dirfd_recursive(
             bytes_removed += file_size
         else:
             files_preserved += 1
+            kept_any = True
 
-    return files_removed, files_preserved, dirs_removed, bytes_removed
+    return files_removed, files_preserved, dirs_removed, bytes_removed, kept_any
 
 
 def safe_remove_copied_tree(
@@ -1931,7 +1954,7 @@ def safe_remove_copied_tree(
     try:
         if dst_path is not None and os.path.isdir(dst_path) and not os.path.islink(dst_path):
             dst_dfd = _open_dir_fd_nofollow(dst_path)
-        fr, fp, dr, br = _safe_remove_dirfd_recursive(
+        fr, fp, dr, br, kept_any = _safe_remove_dirfd_recursive(
             src_dfd,
             dst_dfd,
             "",
@@ -1946,7 +1969,7 @@ def safe_remove_copied_tree(
         if dst_dfd is not None:
             os.close(dst_dfd)
 
-    if remove_root and fp == 0:
+    if remove_root and fp == 0 and not kept_any:
         if sim_backend is not None:
             sim_backend.simulate_delete(src_path, 0)
             dr += 1

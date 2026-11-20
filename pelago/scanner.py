@@ -173,7 +173,7 @@ def _scan_dir_unit_stats(
     """Single-pass iterative os.scandir summary for a UNIT directory."""
     total_size = 0
     file_count = 0
-    max_mtime_ns = unit_st.st_mtime_ns
+    max_mtime_ns = 0
     has_excluded = False
     has_included = not colocate.include_glob or colocate.include_glob == ("*",)
 
@@ -205,6 +205,8 @@ def _scan_dir_unit_stats(
                 total_size += st.st_size
                 file_count += 1
                 max_mtime_ns = max(max_mtime_ns, st.st_mtime_ns)
+    if file_count == 0 or max_mtime_ns <= 0:
+        max_mtime_ns = unit_st.st_mtime_ns
     return total_size, file_count, max_mtime_ns, has_excluded, has_included
 
 
@@ -884,8 +886,7 @@ def resolve_vault_branch_specs(
 
     if active_backend.is_test_mode:
         env_branches = os.environ.get("PELAGO_TEST_BRANCHES", "")
-        auto_branches = os.environ.get("PELAGO_TEST_AUTO_BRANCHES") == "1"
-        if env_branches and not auto_branches:
+        if env_branches:
             raw = env_branches
 
     if not raw and vault.mount:
@@ -933,36 +934,73 @@ def resolve_vault_branch_specs(
 def _filter_units_for_simulate(
     units: list[UnitInfo],
     branch_path: str,
+    colocate: ColocateConfig,
     sim_backend: SimulateOverlayBackend,
+    *,
+    disk_name: str,
+    is_staging: bool = False,
 ) -> list[UnitInfo]:
     norm_br = sim_backend._norm(branch_path)
-    kept: list[UnitInfo] = []
-    seen_rels: set[str] = set()
+    unit_map: dict[str, UnitInfo] = {}
     for u in units:
         norm_u = sim_backend._norm(os.path.join(branch_path, u.rel_path))
         if sim_backend._is_under_deleted(norm_u):
             continue
-        kept.append(u)
-        seen_rels.add(u.rel_path)
+        unit_map[u.rel_path] = u
 
     prefix = norm_br.rstrip("/") + "/"
+    now_ns = int(sim_backend.now() * 1_000_000_000)
     for v_path, v_sz in sim_backend.virtual_files.items():
         if not v_path.startswith(prefix):
             continue
-        rel = v_path[len(prefix) :]
-        if rel and rel not in seen_rels:
-            kept.append(
-                UnitInfo(
-                    unit_type="file",
-                    rel_path=rel,
-                    size_bytes=v_sz,
-                    file_count=1,
-                    max_mtime_ns=int(sim_backend.now() * 1_000_000_000),
-                    has_excluded=False,
-                    branch_path=branch_path,
-                    disk_name=branch_disk_name(branch_path),
-                )
+        rel = normalize_relpath(v_path[len(prefix) :])
+        if not rel:
+            continue
+        bn = os.path.basename(rel)
+        if not file_matches_filters(bn, colocate):
+            continue
+        if is_staging:
+            utype: Literal["file", "dir"] = "file"
+            unit_rel = rel
+        else:
+            utype, unit_rel = classify_unit_for_relpath(rel, colocate)
+
+        existing = unit_map.get(unit_rel)
+        if existing is not None and utype == "dir":
+            disk_file = os.path.join(branch_path, rel)
+            old_sz = 0
+            was_on_disk = False
+            if os.path.isfile(disk_file) and not sim_backend._is_under_deleted(
+                sim_backend._norm(disk_file)
+            ):
+                try:
+                    old_sz = os.lstat(disk_file).st_size
+                    was_on_disk = True
+                except OSError:
+                    old_sz = 0
+            unit_map[unit_rel] = UnitInfo(
+                unit_type="dir",
+                rel_path=unit_rel,
+                size_bytes=max(0, existing.size_bytes - old_sz + v_sz),
+                file_count=existing.file_count if was_on_disk else existing.file_count + 1,
+                max_mtime_ns=max(existing.max_mtime_ns, now_ns),
+                has_excluded=existing.has_excluded,
+                branch_path=branch_path,
+                disk_name=disk_name,
             )
+        else:
+            unit_map[unit_rel] = UnitInfo(
+                unit_type=utype,
+                rel_path=unit_rel,
+                size_bytes=v_sz,
+                file_count=1,
+                max_mtime_ns=now_ns,
+                has_excluded=False,
+                branch_path=branch_path,
+                disk_name=disk_name,
+            )
+
+    kept = list(unit_map.values())
     kept.sort(key=lambda u: fs_key(u.rel_path))
     return kept
 
@@ -1082,10 +1120,44 @@ def scan_pool_snapshot(
 
             v_file_bytes = 0
             v_file_count = 0
-            if scan_units and not is_staging and os.path.isdir(bpath):
+            if scan_units and is_staging and active_backend.is_dir(bpath):
+                stage_files = scan_files_in_root(bpath, colocate=vault.colocate)
+                stage_units = [
+                    UnitInfo(
+                        unit_type="file",
+                        rel_path=fi.rel_path,
+                        size_bytes=fi.size_bytes,
+                        file_count=1,
+                        max_mtime_ns=fi.mtime_ns,
+                        has_excluded=False,
+                        branch_path=bpath,
+                        disk_name=d_name,
+                    )
+                    for fi in stage_files
+                ]
+                if sim_backend is not None:
+                    stage_units = _filter_units_for_simulate(
+                        stage_units,
+                        bpath,
+                        vault.colocate,
+                        sim_backend,
+                        disk_name=d_name,
+                        is_staging=True,
+                    )
+                branch_units[(vault.name, bpath)] = {u.rel_path: u for u in stage_units}
+                v_file_bytes = sum(u.size_bytes for u in stage_units)
+                v_file_count = sum(u.file_count for u in stage_units)
+            elif scan_units and not is_staging and active_backend.is_dir(bpath):
                 units = scan_branch_units(bpath, vault.colocate, disk_name=d_name)
                 if sim_backend is not None:
-                    units = _filter_units_for_simulate(units, bpath, sim_backend)
+                    units = _filter_units_for_simulate(
+                        units,
+                        bpath,
+                        vault.colocate,
+                        sim_backend,
+                        disk_name=d_name,
+                        is_staging=False,
+                    )
                 branch_units[(vault.name, bpath)] = {u.rel_path: u for u in units}
                 v_file_bytes = sum(u.size_bytes for u in units)
                 v_file_count = sum(u.file_count for u in units)
@@ -1093,7 +1165,7 @@ def scan_pool_snapshot(
                 if vault.storage.replication < 0 and mode == "RW" and not is_seed:
                     reapable_by_disk[d_root] = reapable_by_disk.get(d_root, 0) + v_file_bytes
                     reapable_units_by_disk.setdefault(d_root, []).extend(units)
-            elif not is_staging and os.path.isdir(bpath):
+            elif os.path.isdir(bpath):
                 v_file_count, v_file_bytes = branch_file_stats(bpath)
 
             v_branches.append(
