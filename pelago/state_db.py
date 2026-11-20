@@ -137,6 +137,15 @@ def decode_fs_text(stored: str) -> str:
     return stored
 
 
+def _sanitize_utf8_text(value: str) -> str:
+    """Ensure human-readable log/status text binds cleanly as valid UTF-8 SQLite TEXT."""
+    try:
+        value.encode("utf-8")
+        return value
+    except UnicodeEncodeError:
+        return value.encode("utf-8", errors="surrogateescape").decode("utf-8", errors="replace")
+
+
 @dataclass(frozen=True, slots=True)
 class CatalogEntry:
     """Persisted warm staging verification catalog entry."""
@@ -466,7 +475,7 @@ def _parse_mirror_state_file(state_file: Path) -> MirrorStateRecord | None:
 
     return MirrorStateRecord(
         dest_path=dest_path,
-        status=parts[0],
+        status=_sanitize_utf8_text(parts[0]),
         last_ok=float(_to_int(parts[1])),
         last_attempt=float(_to_int(parts[2])),
         copied_units=_to_int(parts[3]),
@@ -474,7 +483,7 @@ def _parse_mirror_state_file(state_file: Path) -> MirrorStateRecord | None:
         deleted_units=_to_int(parts[5]),
         pending_units=_to_int(parts[6]),
         pending_bytes=_to_int(parts[7]),
-        last_err=parts[8],
+        last_err=_sanitize_utf8_text(parts[8]),
         updated_at=float(_to_int(parts[2])),
     )
 
@@ -581,9 +590,9 @@ class VaultStateDB(_SQLiteBase):
     def _effective_log_dir(self) -> Path:
         if self._log_dir_override is not None:
             return self._log_dir_override
-        if os.environ.get("PELAGO_LOG_DIR") or os.environ.get("PELAGO_STATE_DIR"):
-            return get_log_dir()
         if self._explicit_state_dir:
+            if os.environ.get("PELAGO_LOG_DIR"):
+                return get_log_dir()
             return self._state_dir / "log"
         return get_log_dir()
 
@@ -687,13 +696,22 @@ class VaultStateDB(_SQLiteBase):
                 if parsed is not None:
                     log_states.append(parsed)
 
+        cat_dedup = list({(e.stage_root, e.rel_path): e for e in cat_entries}.values())
+        mir_dedup = list({r.dest_path: r for r in mir_records}.values())
+        log_dedup = list({s.channel: s for s in log_states}.values())
+
         cat_cnt = 0
         mir_cnt = 0
         sil_cnt = 0
         with self._write_tx() as conn:
-            for entry in cat_entries:
+            if force:
+                conn.execute("DELETE FROM staging_catalog;")
+                conn.execute("DELETE FROM mirror_state;")
+                conn.execute("DELETE FROM log_silence;")
+
+            for entry in cat_dedup:
                 cur = conn.execute(
-                    "INSERT OR IGNORE INTO staging_catalog("
+                    "INSERT OR REPLACE INTO staging_catalog("
                     "stage_root, rel_path, size_bytes, mtime_ns, ctime_ns, ino, "
                     "blake2b, legacy_sec_only, disks_csv, synced_at, origin"
                     ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
@@ -713,15 +731,15 @@ class VaultStateDB(_SQLiteBase):
                 )
                 cat_cnt += cur.rowcount
 
-            for rec in mir_records:
+            for rec in mir_dedup:
                 cur = conn.execute(
-                    "INSERT OR IGNORE INTO mirror_state("
+                    "INSERT OR REPLACE INTO mirror_state("
                     "dest_path, status, last_ok, last_attempt, copied_units, copied_bytes, "
                     "deleted_units, pending_units, pending_bytes, last_err, updated_at"
                     ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
                     (
                         encode_fs_text(rec.dest_path),
-                        rec.status,
+                        _sanitize_utf8_text(rec.status),
                         rec.last_ok,
                         rec.last_attempt,
                         rec.copied_units,
@@ -729,21 +747,21 @@ class VaultStateDB(_SQLiteBase):
                         rec.deleted_units,
                         rec.pending_units,
                         rec.pending_bytes,
-                        rec.last_err,
+                        _sanitize_utf8_text(rec.last_err),
                         rec.updated_at,
                     ),
                 )
                 mir_cnt += cur.rowcount
 
-            for st in log_states:
+            for st in log_dedup:
                 cur = conn.execute(
-                    "INSERT OR IGNORE INTO log_silence("
+                    "INSERT OR REPLACE INTO log_silence("
                     "channel, sig, tag, first_ts, silenced, suppressed_count, updated_at"
                     ") VALUES (?, ?, ?, ?, ?, ?, ?);",
                     (
                         st.channel,
-                        st.sig,
-                        st.tag,
+                        _sanitize_utf8_text(st.sig),
+                        _sanitize_utf8_text(st.tag),
                         st.first_ts,
                         1 if st.silenced else 0,
                         st.suppressed_count,
@@ -1016,7 +1034,7 @@ class VaultStateDB(_SQLiteBase):
                 "updated_at = excluded.updated_at;",
                 (
                     encode_fs_text(record.dest_path),
-                    record.status,
+                    _sanitize_utf8_text(record.status),
                     record.last_ok,
                     record.last_attempt,
                     record.copied_units,
@@ -1024,7 +1042,7 @@ class VaultStateDB(_SQLiteBase):
                     record.deleted_units,
                     record.pending_units,
                     record.pending_bytes,
-                    record.last_err,
+                    _sanitize_utf8_text(record.last_err),
                     updated,
                 ),
             )

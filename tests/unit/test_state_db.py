@@ -448,6 +448,58 @@ class TestPoolStateAndLegacyImporter(unittest.TestCase):
             ):
                 self.assertFalse(db2.is_legacy_imported())
 
+    def test_audit_regressions_state_dir_log_precedence_last_err_and_force_import(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            env_state = tmp / "env_state"
+            explicit_state = tmp / "explicit_state"
+            legacy_root = tmp / "legacy" / "auditv"
+            (legacy_root / "staging").mkdir(parents=True)
+            (legacy_root / "mirrors").mkdir(parents=True)
+
+            # Duplicate catalog rel_path lines -> last line wins on import
+            (legacy_root / "staging" / "nvme.catalog").write_text(
+                "# pelago-stage-catalog v1 dir=/mnt/nvme/auditv\n"
+                "dup.bin\t100\t1700000000\td01\t1700000010\twrite\n"
+                "dup.bin\t200\t1700000001\td01,d02\t1700000020\twrite\n",
+                encoding="utf-8",
+            )
+            # Non-UTF-8 bytes in legacy mirror state last_err must not crash SQLite UTF-8 binding
+            (legacy_root / "mirrors" / "m1.state").write_bytes(
+                b"err\t100\t200\t0\t0\t0\t1\t50\tbad_\xff_err\t/mnt/mir/auditv\n"
+            )
+            (legacy_root / "rebalance.log").write_text("line1\n", encoding="utf-8")
+
+            # Explicit state_dir takes precedence over PELAGO_STATE_DIR env var for imported log dir
+            with (
+                patch.dict(os.environ, {"PELAGO_STATE_DIR": str(env_state)}),
+                VaultStateDB("auditv", state_dir=explicit_state, legacy_dir=legacy_root) as db,
+            ):
+                self.assertTrue((explicit_state / "log" / "auditv.log").is_file())
+                self.assertFalse((env_state / "log" / "auditv.log").exists())
+
+                ent = db.get_catalog_entry("/mnt/nvme/auditv", "dup.bin")
+                self.assertIsNotNone(ent)
+                assert ent is not None
+                self.assertEqual(ent.size_bytes, 200)
+                self.assertEqual(ent.disks, ("d01", "d02"))
+
+                mir = db.get_mirror_state("/mnt/mir/auditv")
+                self.assertIsNotNone(mir)
+                assert mir is not None
+                self.assertIn("bad_\ufffd_err", mir.last_err)
+
+                # force=True clears stale imported rows and re-imports updated catalog
+                (legacy_root / "staging" / "nvme.catalog").write_text(
+                    "# pelago-stage-catalog v1 dir=/mnt/nvme/auditv\n"
+                    "fresh.bin\t300\t1700000002\td02\t1700000030\twrite\n",
+                    encoding="utf-8",
+                )
+                rep = db.import_legacy(legacy_dir=legacy_root, force=True)
+                self.assertTrue(rep.performed)
+                self.assertIsNone(db.get_catalog_entry("/mnt/nvme/auditv", "dup.bin"))
+                self.assertIsNotNone(db.get_catalog_entry("/mnt/nvme/auditv", "fresh.bin"))
+
 
 if __name__ == "__main__":
     unittest.main()

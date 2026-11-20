@@ -224,6 +224,19 @@ def _validate_colocate_relpath(raw_prefix: str, *, label: str) -> str:
     return norm
 
 
+def _validate_branch_subdir(raw: str, *, label: str = "vault.branch_subdir") -> str:
+    """Normalize and validate vault branch_subdir as a safe multi-segment relative path."""
+    if not isinstance(raw, str):
+        raise ConfigError(f"Invalid {label}: expected string.")
+    norm = normalize_relpath(raw)
+    if not norm:
+        raise ConfigError(f"Invalid {label} {raw!r}: must be a non-empty relative path.")
+    wrapped = f"/{norm}/"
+    if "/../" in wrapped or "/./" in wrapped or ":" in norm or "=" in norm:
+        raise ConfigError(f"Invalid {label} {raw!r}.")
+    return norm
+
+
 def _validate_name_cfg(name: str, *, label: str) -> str:
     """Validate a Pelago identifier name and raise ConfigError on failure."""
     try:
@@ -723,7 +736,7 @@ def _check_unique_branch_subdir(
             continue
         if sib_data.get("pool") != pool_name:
             continue
-        sib_sub = normalize_relpath(str(sib_data.get("branch_subdir", "data")))
+        sib_sub = normalize_relpath(str(sib_data.get("branch_subdir") or "data"))
         if sib_sub == branch_subdir:
             raise ConfigError(
                 f"Vault {vault_name!r} and vault {candidate.stem!r} both use "
@@ -749,8 +762,9 @@ def resolve_vault_config(
         if vault_cfg.mount
         else f"/mnt/{vault_cfg.name}"
     )
-    branch_subdir = normalize_relpath(vault_cfg.branch_subdir or "data")
-    _validate_name_cfg(branch_subdir, label="vault.branch_subdir")
+    branch_subdir = _validate_branch_subdir(
+        vault_cfg.branch_subdir or "data", label="vault.branch_subdir"
+    )
 
     if vault_cfg.pool:
         if vault_cfg.pool_config is None:
@@ -1348,8 +1362,7 @@ def _vault_from_dict(
     mount = normalize_abs_path(raw_mount, label="vault.mount") if raw_mount else f"/mnt/{name}"
 
     raw_subdir = _require_str(data.get("branch_subdir", "data"), label="vault.branch_subdir")
-    branch_subdir = normalize_relpath(raw_subdir or "data")
-    _validate_name_cfg(branch_subdir, label="vault.branch_subdir")
+    branch_subdir = _validate_branch_subdir(raw_subdir or "data", label="vault.branch_subdir")
 
     if pool_cfg is None:
         raw_dbase = _require_str(data.get("disk_mount_base", ""), label="vault.disk_mount_base").strip()
@@ -2155,7 +2168,9 @@ def render_vault_toml(
     )
     if sg.high_water_explicit or sg.high_water_pct != 75:
         lines.append(f"high_water_pct = {sg.high_water_pct}")
-    if sg.low_water_explicit or sg.low_water_pct != 65:
+    if sg.low_water_explicit or (
+        sg.low_water_pct != 65 and sg.low_water_pct != min(65, sg.high_water_pct)
+    ):
         lines.append(f"low_water_pct = {sg.low_water_pct}")
     lines.append(f"warm_max_age = {_toml_str(wma_str)}")
     if sg.backfill_max_pct_explicit or sg.backfill_max_pct != 50:
@@ -2301,7 +2316,9 @@ def save_vault_config(
             extra_extensions = None
 
     if vault_cfg.pool:
-        branch_sub = normalize_relpath(vault_cfg.branch_subdir or "data")
+        branch_sub = _validate_branch_subdir(
+            vault_cfg.branch_subdir or "data", label="vault.branch_subdir"
+        )
         _check_unique_branch_subdir(
             vault_cfg.name,
             vault_cfg.pool,
