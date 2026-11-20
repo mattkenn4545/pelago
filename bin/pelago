@@ -28,19 +28,43 @@ pelago ${PELAGO_VERSION} — Multi-vault JBOD union & split-level free-space equ
 
 Usage:
   pelago status [<vault> | --all]
-  sudo pelago init <vault> [--preset <media|largefile|general|...>] [options]
+  pelago top [<vault>] [--pool <pool>] [--interval <sec>] [--once]
+  pelago pool <status|init|setup|hot-add|hot-remove|stage-add|stage-remove|mirror-add|mirror-remove|import> [...]
+  sudo pelago init <vault> [--preset <media|largefile|general|...>] [--pool <pool>] [options]
   sudo pelago setup [<vault>] [--skip-fail-test]
-  pelago rebalance [<vault>] [--plan | --status | --once | --sync-dirs]
+  pelago rebalance [<vault>] [--plan | --status | --once | --sync-dirs | --mirrors-only [--force-prune]]
   pelago migrate [<vault>] [--start-background | --status]
   sudo pelago hot-add [<vault>] <diskXX>
   sudo pelago hot-remove [<vault>] <diskXX>
+  sudo pelago seed-add [<vault>] <path> [--ro | --mirror [options] | --stage [--ttl <dur>]]
+  sudo pelago seed-remove [<vault>] <path> [--mirror | --stage [--skip-flush]]
+  sudo pelago mirror-add [<vault>] <path> [--transient] [--mode mirror|additive|archive] [options]
+  sudo pelago mirror-remove [<vault>] <path>
+  sudo pelago stage-add [<vault>] <path> [--ttl <dur>] [--min-free <size>] [--high-water <pct>] [--low-water <pct>] [--backfill-age <dur>] [--backfill-max-pct <pct>]
+  sudo pelago stage-remove [<vault>] <path> [--skip-flush]
+  pelago stage-evict [<vault>] [--all | --older-than <dur> | --target-free <size>]
 
 Global options:
   -v, --vault <vault>   Select target vault (/etc/pelago/vaults.d/<vault>.conf)
+  --simulate, --dry-run Show what any command would do (and data moves) without modifying anything
   -V, --version         Print version and exit
   -h, --help            Show this help message
 EOF
 }
+
+export PELAGO_SIMULATE="${PELAGO_SIMULATE:-0}"
+FILTERED_ARGS=()
+for arg in "$@"; do
+  case "${arg}" in
+    --simulate|--dry-run)
+      PELAGO_SIMULATE=1
+      ;;
+    *)
+      FILTERED_ARGS+=("${arg}")
+      ;;
+  esac
+done
+set -- "${FILTERED_ARGS[@]}"
 
 GLOBAL_VAULT=""
 while (( $# > 0 )); do
@@ -82,6 +106,11 @@ case "${cmd}" in
     source "${PELAGO_LIB_DIR}/ctl.sh"
     pelago_status_main "$@"
     ;;
+  top)
+    # shellcheck source=../lib/top.sh
+    source "${PELAGO_LIB_DIR}/top.sh"
+    pelago_top_main "$@"
+    ;;
   init)
     # shellcheck source=../lib/ctl.sh
     source "${PELAGO_LIB_DIR}/ctl.sh"
@@ -111,6 +140,46 @@ case "${cmd}" in
     # shellcheck source=../lib/ctl.sh
     source "${PELAGO_LIB_DIR}/ctl.sh"
     pelago_hot_remove_main "$@"
+    ;;
+  seed-add|branch-add)
+    # shellcheck source=../lib/ctl.sh
+    source "${PELAGO_LIB_DIR}/ctl.sh"
+    pelago_seed_add_main "$@"
+    ;;
+  seed-remove|branch-remove)
+    # shellcheck source=../lib/ctl.sh
+    source "${PELAGO_LIB_DIR}/ctl.sh"
+    pelago_seed_remove_main "$@"
+    ;;
+  mirror-add)
+    # shellcheck source=../lib/ctl.sh
+    source "${PELAGO_LIB_DIR}/ctl.sh"
+    pelago_mirror_add_main "$@"
+    ;;
+  mirror-remove)
+    # shellcheck source=../lib/ctl.sh
+    source "${PELAGO_LIB_DIR}/ctl.sh"
+    pelago_mirror_remove_main "$@"
+    ;;
+  stage-add)
+    # shellcheck source=../lib/ctl.sh
+    source "${PELAGO_LIB_DIR}/ctl.sh"
+    pelago_stage_add_main "$@"
+    ;;
+  stage-remove)
+    # shellcheck source=../lib/ctl.sh
+    source "${PELAGO_LIB_DIR}/ctl.sh"
+    pelago_stage_remove_main "$@"
+    ;;
+  stage-evict)
+    # shellcheck source=../lib/ctl.sh
+    source "${PELAGO_LIB_DIR}/ctl.sh"
+    pelago_stage_evict_main "$@"
+    ;;
+  pool)
+    # shellcheck source=../lib/ctl.sh
+    source "${PELAGO_LIB_DIR}/ctl.sh"
+    pelago_pool_main "$@"
     ;;
   presets)
     pelago_list_presets

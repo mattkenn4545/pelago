@@ -9,6 +9,7 @@ all: test deb lint
 
 deb:
 	mkdir -p $(DIST_DIR)
+	rm -f $(DIST_DIR)/*.deb
 	dpkg-buildpackage -us -uc -b
 	mv -f ../pelago_$(VERSION)_* ../pelago-chia_$(VERSION)_* $(DIST_DIR)/
 	dh_clean
@@ -16,6 +17,7 @@ deb:
 
 test:
 	bash tests/smoke-test.sh
+	bash tests/packaging-test.sh
 
 lint: deb
 	lintian $(CORE_DEB) $(CHIA_DEB)

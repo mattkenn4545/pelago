@@ -1,11 +1,11 @@
 [Unit]
-Description=Periodic Pelago Free-Space Rebalance Check (%i)
+Description=Periodic Pelago Vault Reconciliation Check (%i)
 Documentation=man:pelago(1)
 
 [Timer]
 OnBootSec=3min
 OnActiveSec=10s
-OnUnitInactiveSec=30min
+OnUnitInactiveSec=5min
 RandomizedDelaySec=1min
 Persistent=true
 

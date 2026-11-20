@@ -64,7 +64,7 @@ pelago_migrate_main() {
 
   # Drop privileges from root to VAULT_USER when all migration sources are accessible by VAULT_USER
   # so state/locks, screen sessions, destination folders, and hooks belong to VAULT_USER.
-  if [[ "${EUID}" -eq 0 && "${VAULT_USER}" != "root" && "${PELAGO_PRIV_DROPPED:-0}" != "1" ]]; then
+  if [[ "${PELAGO_SIMULATE:-0}" != "1" && "${EUID}" -eq 0 && "${VAULT_USER}" != "root" && "${PELAGO_PRIV_DROPPED:-0}" != "1" ]]; then
     if id "${VAULT_USER}" >/dev/null 2>&1 && command -v runuser >/dev/null 2>&1; then
       local can_drop=1 s_spec s_dir
       for s_spec in "${MIGRATION_SOURCES[@]}"; do
@@ -85,6 +85,7 @@ pelago_migrate_main() {
         exec env PELAGO_PRIV_DROPPED=1 \
           PELAGO_CONF="${CONF_FILE}" \
           PELAGO_CONF_DIR="${PELAGO_CONF_DIR}" \
+          PELAGO_POOL_DIR="${PELAGO_POOL_DIR:-}" \
           PELAGO_LIB_DIR="${PELAGO_LIB_DIR}" \
           PELAGO_SHARE_DIR="${PELAGO_SHARE_DIR}" \
           PELAGO_STATE_DIR="${PELAGO_STATE_DIR:-}" \
@@ -96,9 +97,11 @@ pelago_migrate_main() {
     fi
   fi
 
-  mkdir -p "${STATE_DIR}" "${STATE_DIR}/locks" 2>/dev/null || true
-  if [[ "${EUID}" -eq 0 && "${VAULT_USER}" != "root" ]]; then
-    chown -R "${VAULT_USER}:${VAULT_GROUP}" "${STATE_DIR}" 2>/dev/null || true
+  if [[ "${PELAGO_SIMULATE:-0}" != "1" ]]; then
+    mkdir -p "${STATE_DIR}" "${STATE_DIR}/locks" 2>/dev/null || true
+    if [[ "${EUID}" -eq 0 && "${VAULT_USER}" != "root" ]]; then
+      chown -R "${VAULT_USER}:${VAULT_GROUP}" "${STATE_DIR}" 2>/dev/null || true
+    fi
   fi
   local log_file="${STATE_DIR}/migration.log"
   local lock_file="${STATE_DIR}/migrate.lock"
@@ -130,6 +133,10 @@ pelago_migrate_main() {
   fi
 
   if [[ "${action}" == "background" ]]; then
+    if [[ "${PELAGO_SIMULATE:-0}" == "1" ]]; then
+      pelago_sim_log "Would start background migration in screen session '${session_name}'."
+      return 0
+    fi
     local screen_out=""
     if command -v screen >/dev/null 2>&1; then
       screen_out="$(screen -list 2>/dev/null || true)"
@@ -158,6 +165,30 @@ pelago_migrate_main() {
 
   if (( ${#MIGRATION_SOURCES[@]} == 0 )); then
     echo "No MIGRATION_SOURCES configured in ${CONF_FILE}; nothing to migrate."
+    return 0
+  fi
+
+  if [[ "${PELAGO_SIMULATE:-0}" == "1" ]]; then
+    local sim_mig_cnt=0 sim_mig_bytes=0 src_spec sdir utype usize urel
+    for src_spec in "${MIGRATION_SOURCES[@]}"; do
+      if [[ "${src_spec}" == *:* ]]; then
+        sdir="${src_spec%:*}"
+      else
+        sdir="${src_spec}"
+      fi
+      [[ -d "${sdir}" ]] || { pelago_sim_log "Source missing/unmounted: ${sdir}"; continue; }
+      while IFS=$'\t' read -r -d '' utype usize urel; do
+        if [[ "${utype}" == "dir" ]] && pelago_dir_has_excluded_files "${sdir}/${urel}"; then
+          continue
+        fi
+        pelago_sim_log "Would migrate ${utype} ${sdir}/${urel} ($(pelago_format_bytes "${usize}")) -> ${VAULT_MOUNT}/${urel}"
+        sim_mig_cnt=$(( sim_mig_cnt + 1 ))
+        sim_mig_bytes=$(( sim_mig_bytes + usize ))
+      done < <(pelago_scan_units_in_root "${sdir}")
+    done
+    echo ""
+    echo "=== Simulation Summary (${VAULT_NAME} migrate) ==="
+    echo "  Eligible units : ${sim_mig_cnt} unit(s) ($(pelago_format_bytes "${sim_mig_bytes}"))"
     return 0
   fi
 
@@ -275,7 +306,7 @@ pelago_migrate_main() {
       if [[ "${utype}" == "file" ]]; then
         local src_meta_before src_meta_after rsync_rc=0 dst_sz
         src_meta_before="$(stat -c '%s:%Y' "${src_path}" 2>/dev/null || echo "missing")"
-        rsync -a --inplace --fsync "${src_path}" "${dst_br}/${stage_name}/payload" || rsync_rc=$?
+        rsync -aW --inplace --fsync "${src_path}" "${dst_br}/${stage_name}/payload" || rsync_rc=$?
         if (( rsync_rc != 0 )); then
           rm -rf "${dst_br}/${stage_name}"
           rm -f "${unit_lock}" 2>/dev/null || true
@@ -314,7 +345,7 @@ pelago_migrate_main() {
       else
         local src_state_before src_state_after src_tree dst_tree rsync_rc=0
         src_state_before="$(pelago_dir_source_state_digest "${src_path}")"
-        rsync -a --inplace --fsync "${src_path}/" "${dst_br}/${stage_name}/" || rsync_rc=$?
+        rsync -aW --inplace --fsync "${src_path}/" "${dst_br}/${stage_name}/" || rsync_rc=$?
         if (( rsync_rc != 0 )); then
           rm -rf "${dst_br}/${stage_name}"
           rm -f "${unit_lock}" 2>/dev/null || true
@@ -351,7 +382,7 @@ pelago_migrate_main() {
           find "${dst_br}/${urel}" -depth -type d -empty -delete 2>/dev/null || true
         fi
         if [[ -d "${dst_br}/${urel}" ]]; then
-          rsync -a -u --fsync "${dst_br}/${stage_name}/" "${dst_br}/${urel}/"
+          rsync -aW -u --fsync "${dst_br}/${stage_name}/" "${dst_br}/${urel}/"
           rm -rf "${dst_br}/${stage_name}"
         else
           mv -T "${dst_br}/${stage_name}" "${dst_br}/${urel}"

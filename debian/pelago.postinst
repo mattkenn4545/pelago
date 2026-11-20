@@ -1,8 +1,39 @@
 #!/bin/sh
 set -e
 
-if [ "$1" = "configure" ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
-    systemctl --system daemon-reload >/dev/null 2>&1 || true
+if [ "$1" = "configure" ]; then
+    if command -v pelago >/dev/null 2>&1 && [ -d /etc/pelago/vaults.d ]; then
+        for vconf in /etc/pelago/vaults.d/*.conf; do
+            [ -f "$vconf" ] || continue
+            vname="$(basename "$vconf" .conf)"
+            if ! grep -Eq '^[[:space:]]*DISK_POOL=' "$vconf" && grep -Eq '^[[:space:]]*VAULT_DISKS=' "$vconf"; then
+                pelago pool import "$vname" --quiet >/dev/null 2>&1 || true
+            fi
+        done
+    fi
+    if [ "$(id -u)" -eq 0 ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        migrated_timers=""
+        for old_t in /etc/systemd/system/timers.target.wants/pelago-rebalance@*.timer; do
+            [ -e "$old_t" ] || [ -L "$old_t" ] || continue
+            old_name="$(basename "$old_t")"
+            vinst="${old_name#pelago-rebalance@}"
+            vinst="${vinst%.timer}"
+            if command -v deb-systemd-invoke >/dev/null 2>&1; then
+                deb-systemd-invoke stop "$old_name" >/dev/null 2>&1 || true
+            fi
+            rm -f "$old_t"
+            mkdir -p /etc/systemd/system/timers.target.wants
+            ln -sf /usr/lib/systemd/system/pelago-reconcile@.timer \
+                "/etc/systemd/system/timers.target.wants/pelago-reconcile@${vinst}.timer"
+            migrated_timers="${migrated_timers} pelago-reconcile@${vinst}.timer"
+        done
+        systemctl --system daemon-reload >/dev/null 2>&1 || true
+        if [ -n "$migrated_timers" ] && command -v deb-systemd-invoke >/dev/null 2>&1; then
+            for new_t in $migrated_timers; do
+                deb-systemd-invoke start "$new_t" >/dev/null 2>&1 || true
+            done
+        fi
+    fi
 fi
 
 #DEBHELPER#

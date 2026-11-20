@@ -1,3 +1,205 @@
+pelago (0.5.5) trixie; urgency=medium
+
+  * Add per-vault DROP_CACHE_ON_CLOSE (1|0, default 1) and live setfattr sync
+    of user.mergerfs.cache.files and user.mergerfs.dropcacheonclose in setup.
+  * Upgrade STAGING_DIRS / POOL_STAGING_PATHS to volatile write-through warm
+    landing for REPLICATION>=1 vaults with a per-file reconciler catalog under
+    STATE_DIR/staging/<hash>.catalog, high/low-water hysteresis eviction,
+    STAGING_MIN_FREE floor protection, unit-grouped HDD merge-sync, open-writer
+    and live HDD pre-unlink verification, and cross-vault pool reclamation.
+  * Add manual 'pelago stage-evict' (--all, --older-than, --target-free) and
+    extended stage-add / pool stage-add options (--min-free, --high-water,
+    --low-water, --backfill-age, --backfill-max-pct) with status & top views.
+  * Add opt-in mtime recency backfill (STAGING_WARM_MAX_AGE) at lowest
+    reconciler priority (Stage 4) to promote recently modified HDD files onto
+    staging while respecting backfill space caps and yield preemption.
+
+ -- Matthew Kennedy <mattkenn4545@gmail.com>  Fri, 20 Nov 2026 13:59:15 -0800
+
+pelago (0.5.4) trixie; urgency=medium
+
+  * Harden outbound mirrors for transient/removable backup targets at both
+    vault (MIRROR_PATHS) and shared pool (POOL_MIRROR_PATHS, USE_POOL_MIRROR)
+    levels via 'pelago mirror-add --transient' and 'pelago pool mirror-add'.
+  * Add target identity sentinels (.pelago-mirror-id) and non-root mountpoint
+    guards (--require-mount) to prevent unmounted rootfs writes and wrong-drive
+    pruning, plus offline-disk and --max-delete-pct prune guards.
+  * Support mirror, additive, and archive (.pelago-archive/) sync modes,
+    --include subpath filtering, --min-free target floors, non-POSIX FS
+    tolerance (exFAT/vfat/NTFS/SMB/rclone), and 'rebalance --mirrors-only'.
+  * Decouple outbound mirror sync from the shared pool mutation lock, isolate
+    target disconnect errors, and fix pelago-top mirror transfer/pool display.
+
+ -- Matthew Kennedy <mattkenn4545@gmail.com>  Thu, 19 Nov 2026 16:50:00 -0800
+
+pelago (0.5.3) trixie; urgency=medium
+
+  * Rework pelago-top rendering to anchor strictly to row 1, prevent line
+    wrapping via ANSI-aware clipping, middle-truncate long filenames in
+    active transfers and reconciler logs, and dynamically limit log rows to
+    remaining terminal height.
+  * Color pelago-top progress bars (▪/·) by direction and intensity using
+    live kernel /proc/diskstats system I/O for disks while keeping
+    RECONCILER ACTIVITY and ACTIVE RECONCILER TRANSFERS text rates
+    reconciler-only, and add interactive 'h'/'H'/'?' help & legend view.
+  * Fix TTY cleanup trap on exit so cursor, auto-wrap, and alternate screen
+    restore cleanly under set -u.
+
+ -- Matthew Kennedy <mattkenn4545@gmail.com>  Thu, 19 Nov 2026 15:20:00 -0800
+
+pelago (0.5.2) trixie; urgency=medium
+
+  * Silence repetitive unchanged reconciler log events ([DEFER], already
+    running, [YIELD], [DRAIN-SKIP], and unchanged warnings) via generic
+    per-vault [NO-CHANGE] detection after RECONCILE_LOG_QUIET_AFTER (default
+    15m), resuming automatically with a [RESUME] notice on state change.
+  * Surface active log-silencing status in 'pelago status <vault>'.
+
+ -- Matthew Kennedy <mattkenn4545@gmail.com>  Thu, 19 Nov 2026 09:23:00 -0800
+
+pelago (0.5.1) trixie; urgency=medium
+
+  * Enforce pool-wide priority preemption so REPLICATION>1 and higher-priority
+    vaults take precedence over lower-priority staging flushes and equalizer
+    moves during pre-flight, between flush/equalizer dispatches, and in
+    end-of-pass sibling chaining.
+  * Replace legacy Chia "unit(s)" / "u" displays and k32 move-count estimates
+    with actual vault bytes and file counts across status, pelago-top, and
+    rebalance --plan.
+
+ -- Matthew Kennedy <mattkenn4545@gmail.com>  Wed, 18 Nov 2026 14:00:00 -0800
+
+pelago (0.5.0) trixie; urgency=medium
+
+  * Parallelize staging flush (rolling wait -n refill), replica creation,
+    multi-disk drain, and disjoint equalizer waves across distinct pool
+    spindles (RECONCILE_PARALLEL=auto) with priority sibling chaining.
+  * Add real-time .pelago-meta progress telemetry inside .rebalance.* dirs
+    and 'pelago-top' ('pelago top') live single-screen terminal dashboard.
+
+ -- Matthew Kennedy <mattkenn4545@gmail.com>  Wed, 18 Nov 2026 13:07:00 -0800
+
+pelago (0.4.10) trixie; urgency=medium
+
+  * Display Effective Free Space (raw free + reapable REPLICATION=-1 capacity)
+    in 'pelago status' and 'pelago pool status' headers and per-drive rows.
+  * Extend ZFS staging tuning detection in 'status'/'stage-add' to also
+    recommend sync=disabled when suboptimal.
+
+ -- Matthew Kennedy <mattkenn4545@gmail.com>  Wed, 18 Nov 2026 12:10:00 -0800
+
+pelago (0.4.9) trixie; urgency=medium
+
+  * Exclude .scratch/ and .temp/ directories under staging tiers from
+    spanning-dir sync, flushing, replication, and mirroring.
+  * Automatically purge files older than 24h (STAGING_SCRATCH_TTL=24h)
+    inside staging .scratch/ and .temp/ folders during reconciliation.
+
+ -- Matthew Kennedy <mattkenn4545@gmail.com>  Wed, 18 Nov 2026 11:02:00 -0800
+
+pelago (0.4.8) trixie; urgency=medium
+
+  * Enable parallel-direct-writes=true in mergerfs mount options and live
+    staging attach so direct-IO writes under cache.files=off scale cleanly.
+  * Set STAGING_TTL="0s" in chia-plots preset for immediate plot offload and
+    tighten pelago-reconcile@.timer OnUnitInactiveSec to 5min.
+  * Pass -W (--whole-file) to local rsync moves in rebalance and migrate.
+  * Auto-detect ZFS staging datasets in status/stage-add and emit tuning
+    tips (recordsize=1M, compression=off, primarycache=metadata,
+    direct=disabled) when suboptimal.
+
+ -- Matthew Kennedy <mattkenn4545@gmail.com>  Tue, 17 Nov 2026 19:50:00 -0800
+
+pelago (0.4.7) trixie; urgency=medium
+
+  * Add pool-wide and per-vault write-back staging tiers (POOL_STAGING_PATHS
+    and STAGING_PATHS) via 'pelago pool stage-add/remove' & 'stage-add/remove'.
+  * Enable pool staging by default for REPLICATION<=1 vaults (including plot
+    vaults) and opt-in (USE_POOL_STAGING=1) for REPLICATION>1 vaults.
+  * Support idle TTL and high-water flushing, immediate REPLICATION>1 pool
+    mirroring while staged, and REPLICATION=-1-aware =NC overcommit gating.
+
+ -- Matthew Kennedy <mattkenn4545@gmail.com>  Tue, 17 Nov 2026 14:32:00 -0800
+
+pelago (0.4.6) trixie; urgency=medium
+
+  * Add outbound full-vault strict 1:1 mirrors (MIRROR_PATHS) via
+    'pelago mirror-add' / 'pelago mirror-remove' and 'seed-add --mirror'.
+  * Reconcile mirrors independently of pool REPLICATION (adds, updates, and
+    strict pruning of deleted units) with full --simulate preview support.
+
+ -- Matthew Kennedy <mattkenn4545@gmail.com>  Mon, 16 Nov 2026 15:44:00 -0800
+
+pelago (0.4.5) trixie; urgency=medium
+
+  * Add REBALANCE_PRIORITY and REBALANCE_SCOPE (auto|pool|vault|yield) to
+    resolve mixed-strategy pool conflicts without tug-of-war.
+  * Add REPLICATION=-1 (ephemeral & reapable, default for chia-plots) with
+    oldest-first autonomous reaping when drives drop below MIN_FREE_GIB or
+    replication/drain lacks space, plus persistent operator warnings.
+  * Add --incoming-size <size> to 'pelago rebalance --simulate' to preview
+    projected unit reaps.
+
+ -- Matthew Kennedy <mattkenn4545@gmail.com>  Mon, 16 Nov 2026 10:22:00 -0800
+
+pelago (0.4.4) trixie; urgency=medium
+
+  * Add universal --simulate (--dry-run) flag across all pelago commands to
+    preview config, mount, and disk changes without mutating system state.
+  * Simulate full reconciliation passes (consolidation, replication, drain, and
+    equalizer moves) with projected unit moves and per-drive free space.
+
+ -- Matthew Kennedy <mattkenn4545@gmail.com>  Sun, 15 Nov 2026 16:25:00 -0800
+
+pelago (0.4.3) trixie; urgency=medium
+
+  * Add pool disk cordon (=NC), uncordon (=RW), drain (=RO), and non-blocking
+    'pelago pool remove-disk <pool> <diskXX> [--skip-drain]' orchestration.
+  * Allow REPLICATION=0 (ephemeral / skip-drain) for vaults like Chia plots,
+    and set REPLICATION=0 in the chia-plots preset.
+  * Rename pelago-rebalance@.service/.timer to pelago-reconcile@.service/.timer
+    with automatic timer migration on upgrade.
+
+ -- Matthew Kennedy <mattkenn4545@gmail.com>  Sun, 15 Nov 2026 16:05:00 -0800
+
+pelago (0.4.2) trixie; urgency=medium
+
+  * Add EXTRA_RO_BRANCHES and 'pelago branch-add <vault> <path> --ro' /
+    'pelago branch-remove <vault> <path>' for attaching arbitrary local paths
+    as immutable read-only (=RO) vault members.
+  * Count =RO replicas toward REPLICATION > 1 without ever writing to or
+    deleting from =RO paths, enabling phased non-destructive migration into
+    replicated pools.
+
+ -- Matthew Kennedy <mattkenn4545@gmail.com>  Sun, 15 Nov 2026 15:12:00 -0800
+
+pelago (0.4.1) trixie; urgency=medium
+
+  * Add per-vault REPLICATION=N (default 1) unit-level mirroring across distinct
+    RW branches with automatic reconciliation on replication increases, decreases
+    (3->2->1), and stale replica updates.
+  * Add --replication <N> to 'pelago init' and Replication status reporting in
+    'pelago status' and 'pelago rebalance --plan/--status'.
+  * Defer enabling pelago-rebalance@<vault>.timer in 'pelago setup' until after
+    single-drive loss verification and trigger immediate non-blocking
+    reconciliation when REPLICATION > 1.
+
+ -- Matthew Kennedy <mattkenn4545@gmail.com>  Sun, 15 Nov 2026 15:00:00 -0800
+
+pelago (0.4.0) trixie; urgency=medium
+
+  * Add configurable balancing strategies (BALANCE_STRATEGY: equal-free,
+    equal-used-pct, equal-used, pack) and CACHE_MODE abstraction, removing
+    raw MERGERFS_OPTIONS from vault presets.
+  * Add shared physical backing-drive pools (/etc/pelago/pools.d/<pool>.conf,
+    DISK_POOL, and 'pelago pool' CLI) with pool-level rebalance locking,
+    strategy-conflict and branch-collision guards, root-owned disk roots,
+    reference-counted hot-remove, and zero-downtime migration of existing
+    standalone vault configs.
+
+ -- Matthew Kennedy <mattkenn4545@gmail.com>  Sun, 15 Nov 2026 14:50:00 -0800
+
+
 pelago (0.3.0) trixie; urgency=medium
 
   * Rebrand and generalize chia-plot-vault into multi-vault pelago core package

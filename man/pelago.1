@@ -1,9 +1,10 @@
-.TH PELAGO 1 "November 2026" "pelago 0.3.0" "User Commands"
+.TH PELAGO 1 "November 2026" "pelago 0.5.4" "User Commands"
 .SH NAME
 pelago \- multi-vault JBOD union manager and split-level free-space equalizer
 .SH SYNOPSIS
 .B pelago
 [\fB\-v\fR \fIvault\fR]
+[\fB\-\-simulate\fR|\fB\-\-dry\-run\fR]
 \fIcommand\fR [\fIoptions\fR]
 .SH DESCRIPTION
 \fBpelago\fR provisions, mounts, migrates, and rebalances non-redundant multi-drive
@@ -20,19 +21,35 @@ such as \fIseries/\fR distribute across all drives while atomic subtrees such as
 .TP
 .B status \fR[\fIvault\fR | \fB\-\-all\fR]
 Display mount status, active mergerfs branches, split-level settings, per-drive
-free space and unit counts, migration sources, and automatic rebalancer state.
+free space and unit counts, effective free space (including reclaimable
+\fBREPLICATION=\-1\fR capacity on shared pools), migration sources, and
+automatic rebalancer state.
 .TP
-.B init \fIvault\fR \fR[\fB\-\-preset\fR \fImedia\fR|\fIlargefile\fR|\fIgeneral\fR] [\fB\-\-mount\fR \fIpath\fR] [\fB\-\-colocate\-depth\fR \fIN\fR]
-Create \fI/etc/pelago/vaults.d/<vault>.conf\fR from an installed preset.
+.B top \fR[\fIvault\fR] [\fB\-p\fR \fIpool\fR] [\fB\-i\fR \fIsec\fR] [\fB\-\-once\fR]
+Launch \fBpelago\-top\fR(1), a single-screen live terminal dashboard showing pool
+drives, effective free space, staging queues, active parallel reconciler
+progress bars/speeds/ETAs, and recent log events.
+.TP
+.B init \fIvault\fR \fR[\fB\-\-preset\fR \fImedia\fR|\fIlargefile\fR|\fIgeneral\fR] [\fB\-\-mount\fR \fIpath\fR] [\fB\-\-strategy\fR \fIequal\-free\fR|\fIequal\-used\-pct\fR|\fIequal\-used\fR|\fIpack\fR] [\fB\-\-colocate\-depth\fR \fIN\fR] [\fB\-\-replication\fR \fIN\fR]
+Create \fI/etc/pelago/vaults.d/<vault>.conf\fR from an installed preset. Supports
+\fBBALANCE_STRATEGY\fR (\fIequal\-free\fR, \fIequal\-used\-pct\fR, \fIequal\-used\fR, \fIpack\fR),
+\fBCACHE_MODE\fR (\fIpartial\fR, \fIoff\fR, \fIfull\fR, \fIauto\-full\fR, \fIper\-process\fR), and
+per-vault \fBREPLICATION\fR (\fI>= 1\fR, default \fI1\fR) for unit-level mirroring across distinct drives, automatically
+translating them into underlying mount policies and background reconciliation.
 .TP
 .B setup \fR[\fIvault\fR] [\fB\-\-skip\-fail\-test\fR]
 Verify hardware IDs and SMART health, partition and format uninitialized drives,
 lock unmounted mountpoints (\fBchattr +i\fR), render systemd \fI.mount\fR units,
 mirror spanning directories across branches, and enable \fBpelago\-rebalance@\fIvault\fB.timer\fR.
 .TP
-.B rebalance \fR[\fIvault\fR] [\fB\-\-plan\fR | \fB\-\-status\fR | \fB\-\-once\fR | \fB\-\-sync\-dirs\fR]
+.B rebalance \fR[\fIvault\fR] [\fB\-\-plan\fR | \fB\-\-status\fR | \fB\-\-once\fR | \fB\-\-sync\-dirs\fR | \fB\-\-mirrors\-only\fR [\fB\-\-force\-prune\fR] | \fB\-\-incoming\-size\fR \fIsize\fR]
 Synchronize spanning directories, consolidate split co-located directory units,
-and equalize free space across active RW branches without ping-pong oscillation.
+equalize free space (using \fBREBALANCE_PRIORITY\fR and \fBREBALANCE_SCOPE\fR to
+resolve mixed-strategy pools), and autonomously reap \fBREPLICATION=\-1\fR vaults
+when \fBREPLICATION >= 1\fR vaults lack \fBMIN_FREE_GIB\fR headroom or replication/drain space.
+Pass \fB\-\-mirrors\-only\fR to synchronize configured outbound mirrors immediately
+without acquiring pool mutation locks, and \fB\-\-force\-prune\fR to override the
+\fBmaxdel\fR percentage fuse for a single pass (never overrides offline\-disk prune protection).
 .TP
 .B migrate \fR[\fIvault\fR] [\fB\-\-start\-background\fR | \fB\-\-status\fR]
 Drain configured \fBMIGRATION_SOURCES\fR into the vault with atomic renames and
@@ -42,7 +59,47 @@ invoke executable hooks in \fI/usr/share/pelago/hooks/post\-drain.d/\fR.
 Mount \fIdiskXX\fR, synchronize spanning directories, and attach the branch live to mergerfs.
 .TP
 .B hot\-remove \fR[\fIvault\fR] \fIdiskXX\fR
-Detach \fIdiskXX\fR live from mergerfs and unmount it cleanly.
+Detach \fIdiskXX\fR live from mergerfs and unmount it cleanly (keeps the physical disk mounted if sibling vaults in the same \fBDISK_POOL\fR still use it).
+.TP
+.B seed\-add \fR[\fIvault\fR] \fIpath\fR [\fB\-\-ro\fR | \fB\-\-mirror\fR]
+Attach an arbitrary local directory as a read\-only (\fB=RO\fR) seed path via \fBSEED_PATHS\fR (alias: \fBbranch\-add\fR), or pass \fB\-\-mirror\fR to attach an outbound strict 1:1 mirror (\fBMIRROR_PATHS\fR). Read\-only seeds are never written to or deleted from; when \fBREPLICATION > 1\fR, their units replicate into the pool.
+.TP
+.B seed\-remove \fR[\fIvault\fR] \fIpath\fR [\fB\-\-mirror\fR]
+Detach a read\-only seed path from \fBSEED_PATHS\fR without modifying \fIpath\fR on disk (alias: \fBbranch\-remove\fR). When \fBREPLICATION > 1\fR, subsequent rebalancing duplicates units across pool drives to restore target redundancy.
+.TP
+.B mirror\-add \fR[\fIvault\fR] \fIpath\fR [\fB\-\-transient\fR] [\fB\-\-mode\fR \fImirror\fR|\fIadditive\fR|\fIarchive\fR] [\fB\-\-min\-free\fR \fIsize\fR] [\fB\-\-max\-delete\-pct\fR \fIN\fR] [\fB\-\-stale\-after\fR \fIdur\fR] [\fB\-\-include\fR \fIprefix\fR] [\fB\-\-require\-mount\fR]
+Attach an external outbound destination directory via \fBMIRROR_PATHS\fR (alias: \fBseed\-add \-\-mirror\fR), writing a \fI.pelago\-mirror\-id\fR sentinel to verify target identity before every sync. Supports \fB\-\-transient\fR for removable/intermittent drives (suppresses offline warnings, defaults to \fBmode=mirror\fR with \fBmaxdel=25\fR, \fBminfree=5G\fR, \fBstale=14d\fR, and non-root mount verification), \fBadditive\fR (copy/update only) and \fBarchive\fR (\fI.pelago\-archive/\fR) modes, \fB\-\-include\fR subpath scoping, non\-POSIX filesystem tolerance (exFAT/vfat/NTFS/SMB/rclone), and hard refusal of pruning when any pool disk or seed is offline. Outbound mirror sync runs outside shared pool mutation locks.
+.TP
+.B mirror\-remove \fR[\fIvault\fR] \fIpath\fR
+Detach an outbound mirror path from \fBMIRROR_PATHS\fR (alias: \fBseed\-remove \-\-mirror\fR) without modifying files inside \fIpath\fR.
+.TP
+.B stage\-add \fR[\fIvault\fR] \fIpath\fR [\fB\-\-ttl\fR \fIduration\fR] [\fB\-\-min\-free\fR \fIsize\fR] [\fB\-\-high\-water\fR \fIN\fR] [\fB\-\-low\-water\fR \fIN\fR] [\fB\-\-backfill\-age\fR \fIduration\fR] [\fB\-\-backfill\-max\-pct\fR \fIN\fR]
+Attach or update a fast volatile staging tier (\fBSTAGING_PATHS\fR; alias: \fBseed\-add \-\-stage\fR). Routes new writes to staging first (\fBcategory.create=ff\fR). For \fBREPLICATION >= 1\fR vaults with warm retention active (\fBSTAGING_WARM_RETENTION=auto\fR and \fITTL > 0\fR), new/modified files sync promptly write\-through to HDD pool drives while remaining warm on staging until \fITTL\fR expires or space limits (\fBSTAGING_HIGH_WATER_PCT\fR / \fBSTAGING_LOW_WATER_PCT\fR / \fBSTAGING_MIN_FREE\fR) require oldest\-first eviction backed by the reconciler's per\-file catalog and live HDD + open\-writer verification. Optional \fBmtime\fR recency backfill (\fBSTAGING_WARM_MAX_AGE\fR, \fBSTAGING_BACKFILL_MAX_PCT\fR, \fBSTAGING_BACKFILL_MAX_FILE_SIZE\fR, \fBSTAGING_BACKFILL_PER_PASS\fR) promotes recently modified HDD files into staging at lowest priority. Vault mounts also support \fBDROP_CACHE_ON_CLOSE=1|0\fR (mapped to \fBmergerfs\fR \fBdropcacheonclose\fR and synced live via \fBsetup\fR). Subdirectories named \fB.scratch/\fR and \fB.temp/\fR under a staging tier are never synced to backing drives and files inside them older than 24 hours (\fBSTAGING_SCRATCH_TTL=24h\fR) are automatically removed during reconciliation. When staging resides on ZFS, \fBstatus\fR and \fBstage\-add\fR automatically inspect dataset properties and recommend optimal tuning (\fBrecordsize=1M\fR, \fBcompression=off\fR, \fBprimarycache=metadata\fR, \fBdirect=disabled\fR).
+.TP
+.B stage\-remove \fR[\fIvault\fR] \fIpath\fR [\fB\-\-skip\-flush\fR]
+Flush remaining staged units into the vault pool (unless \fB\-\-skip\-flush\fR is passed) and detach the staging tier.
+.TP
+.B stage\-evict \fR[\fIvault\fR] [\fB\-\-all\fR | \fB\-\-older\-than\fR \fIduration\fR | \fB\-\-target\-free\fR \fIsize\fR]
+Manually evict warm staging files after re\-verifying catalog signatures, no open writable file descriptors, and live HDD replica counts (refusing to delete any un\-backed, dirty, or open files).
+.TP
+.B pool \fIsubcommand\fR [\fIargs\fR]
+Manage shared physical backing-drive pools in \fI/etc/pelago/pools.d/<pool>.conf\fR (\fBstatus\fR, \fBinit\fR, \fBsetup\fR, \fBhot\-add\fR, \fBhot\-remove\fR, \fBcordon\fR, \fBuncordon\fR, \fBdrain\fR, \fBremove\-disk\fR, \fBstage\-add\fR, \fBstage\-remove\fR, \fBmirror\-add\fR, \fBmirror\-remove\fR, \fBimport\fR). Pool\-wide staging (\fBPOOL_STAGING_PATHS\fR, supporting \fB\-\-min\-free\fR, \fB\-\-high\-water\fR, \fB\-\-low\-water\fR, \fB\-\-backfill\-age\fR, \fB\-\-backfill\-max\-pct\fR, and cross\-vault warm reclamation) applies by default to \fBREPLICATION <= 1\fR vaults (\fBUSE_POOL_STAGING=auto\fR) and is opt\-in for \fBREPLICATION > 1\fR vaults. Pool\-wide mirrors (\fBPOOL_MIRROR_PATHS\fR) apply by default to \fBREPLICATION >= 1\fR vaults (\fBUSE_POOL_MIRROR=auto\fR) and sync each vault into \fI<path>/<BRANCH_SUBDIR>\fR.
+.SH GLOBAL OPTIONS
+.TP
+.BR \-\-simulate ", " \-\-dry\-run
+Preview any mutating command without modifying files, disks, mounts, or
+systemd units, and print projected data moves and capacity impact where
+applicable.
+.SH CONFIGURATION PERSISTENCE
+Persistent membership and state commands (\fBinit\fR, \fBpool init\fR,
+\fBpool import\fR, \fBpool cordon\fR, \fBpool uncordon\fR, \fBpool drain\fR,
+\fBpool remove\-disk\fR, \fBpool stage\-add\fR, \fBpool stage\-remove\fR, \fBpool mirror\-add\fR, \fBpool mirror\-remove\fR, \fBseed\-add\fR, \fBseed\-remove\fR, \fBmirror\-add\fR, \fBmirror\-remove\fR, \fBstage\-add\fR, and \fBstage\-remove\fR) update
+\fI/etc/pelago/pools.d/*.conf\fR or \fI/etc/pelago/vaults.d/*.conf\fR and
+re\-render affected systemd \fI.mount\fR units in addition to updating live
+\fBmergerfs\fR mounts. By contrast, \fBhot\-add\fR, \fBhot\-remove\fR,
+\fBpool hot\-add\fR, and \fBpool hot\-remove\fR are runtime mount/branch
+operations for disks already configured in \fBVAULT_DISKS\fR and do not edit
+\fBVAULT_DISKS\fR.
 .SH FILES
 .TP
 .I /etc/pelago/vaults.d/*.conf
@@ -51,8 +108,8 @@ Per-vault configuration files.
 .I /usr/share/pelago/presets/*.conf
 Built-in and auxiliary workload presets.
 .TP
-.I /usr/lib/systemd/system/pelago\-rebalance@.timer
-Per-vault periodic idle-I/O free-space rebalance timer.
+.I /usr/lib/systemd/system/pelago\-reconcile@.timer
+Per-vault periodic idle-I/O vault reconciliation timer.
 .SH SEE ALSO
 .BR mergerfs (1),
 .BR systemd.mount (5)

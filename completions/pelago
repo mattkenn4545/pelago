@@ -4,10 +4,14 @@ _pelago() {
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
 
-  local subcommands="status init setup rebalance migrate hot-add hot-remove presets help"
+  local subcommands="status top init setup rebalance migrate hot-add hot-remove seed-add seed-remove mirror-add mirror-remove stage-add stage-remove stage-evict pool presets help"
   local vaults=""
   if [[ -d /etc/pelago/vaults.d ]]; then
     vaults="$(find /etc/pelago/vaults.d -maxdepth 1 -type f -name '*.conf' -printf '%f\n' 2>/dev/null | sed 's/\.conf$//' | tr '\n' ' ')"
+  fi
+  local pools=""
+  if [[ -d /etc/pelago/pools.d ]]; then
+    pools="$(find /etc/pelago/pools.d -maxdepth 1 -type f -name '*.conf' -printf '%f\n' 2>/dev/null | sed 's/\.conf$//' | tr '\n' ' ')"
   fi
 
   if [[ "${prev}" == "-v" || "${prev}" == "--vault" ]]; then
@@ -24,9 +28,24 @@ _pelago() {
     return 0
   fi
 
+  if [[ "${prev}" == "--strategy" || "${prev}" == "-s" ]]; then
+    mapfile -t COMPREPLY < <(compgen -W "equal-free equal-used-pct equal-used pack" -- "${cur}")
+    return 0
+  fi
+
+  if [[ "${prev}" == "--pool" ]]; then
+    mapfile -t COMPREPLY < <(compgen -W "${pools}" -- "${cur}")
+    return 0
+  fi
+
+  if [[ "${prev}" == "--mode" ]]; then
+    mapfile -t COMPREPLY < <(compgen -W "mirror additive archive" -- "${cur}")
+    return 0
+  fi
+
   for (( i = 1; i < COMP_CWORD; i++ )); do
     case "${COMP_WORDS[i]}" in
-      status|init|setup|rebalance|migrate|hot-add|hot-remove|presets|help)
+      status|top|init|setup|rebalance|migrate|hot-add|hot-remove|seed-add|seed-remove|mirror-add|mirror-remove|stage-add|stage-remove|stage-evict|branch-add|branch-remove|pool|presets|help)
         subcmd="${COMP_WORDS[i]}"
         break
         ;;
@@ -34,7 +53,7 @@ _pelago() {
   done
 
   if [[ -z "${subcmd}" ]]; then
-    mapfile -t COMPREPLY < <(compgen -W "${subcommands} -v --vault --version --help" -- "${cur}")
+    mapfile -t COMPREPLY < <(compgen -W "${subcommands} -v --vault --simulate --dry-run --version --help" -- "${cur}")
     return 0
   fi
 
@@ -42,17 +61,29 @@ _pelago() {
     status)
       mapfile -t COMPREPLY < <(compgen -W "${vaults} --all --help" -- "${cur}")
       ;;
+    top)
+      mapfile -t COMPREPLY < <(compgen -W "${vaults} --vault --pool --interval --once --no-loop --help" -- "${cur}")
+      ;;
     init)
-      mapfile -t COMPREPLY < <(compgen -W "--preset --mount --disks-base --user --colocate-depth --force --list-presets --help" -- "${cur}")
+      mapfile -t COMPREPLY < <(compgen -W "--preset --pool --mount --disks-base --user --strategy --colocate-depth --replication --priority --rebalance-scope --force --list-presets --simulate --dry-run --help" -- "${cur}")
+      ;;
+    pool)
+      mapfile -t COMPREPLY < <(compgen -W "status init setup hot-add hot-remove cordon uncordon drain remove-disk stage-add stage-remove mirror-add mirror-remove import ${pools} --ttl --min-free --high-water --low-water --backfill-age --backfill-max-pct --skip-flush --skip-drain --transient --mode --max-delete-pct --stale-after --include --require-mount --simulate --dry-run --help" -- "${cur}")
       ;;
     setup)
-      mapfile -t COMPREPLY < <(compgen -W "${vaults} --skip-fail-test --help" -- "${cur}")
+      mapfile -t COMPREPLY < <(compgen -W "${vaults} --skip-fail-test --simulate --dry-run --help" -- "${cur}")
       ;;
     rebalance)
-      mapfile -t COMPREPLY < <(compgen -W "${vaults} --plan --status --once --sync-dirs --help" -- "${cur}")
+      mapfile -t COMPREPLY < <(compgen -W "${vaults} --plan --status --once --sync-dirs --mirrors-only --force-prune --incoming-size --simulate --dry-run --help" -- "${cur}")
       ;;
     migrate)
-      mapfile -t COMPREPLY < <(compgen -W "${vaults} --start-background --status --help" -- "${cur}")
+      mapfile -t COMPREPLY < <(compgen -W "${vaults} --start-background --status --simulate --dry-run --help" -- "${cur}")
+      ;;
+    seed-add|seed-remove|mirror-add|mirror-remove|stage-add|stage-remove|branch-add|branch-remove)
+      mapfile -t COMPREPLY < <(compgen -W "${vaults} --ro --mirror --stage --ttl --min-free --high-water --low-water --backfill-age --backfill-max-pct --skip-flush --transient --mode --max-delete-pct --stale-after --include --require-mount --simulate --dry-run --help" -- "${cur}")
+      ;;
+    stage-evict)
+      mapfile -t COMPREPLY < <(compgen -W "${vaults} --vault --all --older-than --target-free --simulate --dry-run --help" -- "${cur}")
       ;;
     hot-add|hot-remove)
       local disks=""

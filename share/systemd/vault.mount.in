@@ -2,9 +2,10 @@
 Description=Pelago Vault (@VAULT_NAME@) Single Namespace (mergerfs)
 Wants=@DISK_UNITS@
 After=@DISK_UNITS@
+@EXTRA_REQUIRES_MOUNTS@
 
 [Mount]
-What=@DISK_MOUNT_BASE@/disk*/@BRANCH_SUBDIR@
+What=@MERGERFS_WHAT@
 Where=@VAULT_MOUNT@
 Type=mergerfs
 Options=@MERGERFS_OPTIONS@

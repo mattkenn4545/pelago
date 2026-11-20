@@ -1,11 +1,13 @@
 [Unit]
-Description=Pelago Free-Space Rebalancer & Spanning-Dir Sync (%i)
+Description=Pelago Vault Reconciler (Replication, Drain, Split-Level & Free-Space) (%i)
 Documentation=man:pelago(1)
 After=local-fs.target
 ConditionPathExists=/etc/pelago/vaults.d/%i.conf
+IgnoreOnIsolate=yes
 
 [Service]
 Type=oneshot
 Nice=19
 IOSchedulingClass=idle
+TimeoutStartSec=infinity
 ExecStart=/usr/bin/pelago rebalance %i

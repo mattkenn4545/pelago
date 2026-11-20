@@ -1,2 +1,3 @@
+etc/pelago/pools.d
 etc/pelago/vaults.d
 usr/share/pelago/hooks/post-drain.d

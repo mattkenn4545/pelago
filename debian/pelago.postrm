@@ -2,7 +2,7 @@
 set -e
 
 if [ "$1" = "purge" ]; then
-    for u in /etc/systemd/system/timers.target.wants/pelago-rebalance@*.timer; do
+    for u in /etc/systemd/system/timers.target.wants/pelago-reconcile@*.timer /etc/systemd/system/timers.target.wants/pelago-rebalance@*.timer; do
         [ -e "$u" ] || [ -L "$u" ] || continue
         uname="$(basename "$u")"
         if command -v deb-systemd-invoke >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
@@ -10,7 +10,7 @@ if [ "$1" = "purge" ]; then
         fi
         rm -f "$u"
     done
-    rmdir /etc/pelago/vaults.d /etc/pelago 2>/dev/null || true
+    rmdir /etc/pelago/pools.d /etc/pelago/vaults.d /etc/pelago 2>/dev/null || true
 fi
 
 if { [ "$1" = "remove" ] || [ "$1" = "purge" ]; } && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then

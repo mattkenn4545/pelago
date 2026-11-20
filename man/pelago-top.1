@@ -1,0 +1,49 @@
+.TH PELAGO-TOP 1 "November 2026" "pelago 0.5.4" "User Commands"
+.SH NAME
+pelago-top \- single-screen live monitor for Pelago pools, staging tiers, and reconcilers
+.SH SYNOPSIS
+.B pelago-top
+[\fIvault\fR]
+[\fB\-v\fR \fIvault\fR]
+[\fB\-p\fR \fIpool\fR]
+[\fB\-i\fR \fIseconds\fR]
+[\fB\-\-once\fR]
+.br
+.B pelago top
+[\fIoptions\fR]
+.SH DESCRIPTION
+.B pelago-top
+displays a single-screen, periodically refreshing dashboard of Pelago shared
+drive pools, backing disk utilization and effective free space (including
+reclaimable \fBREPLICATION=\-1\fR capacity), fast staging queues and live
+incoming \fI*.tmp\fR write rates, active parallel reconciler workers (with
+progress bar, throughput in MiB/s, and ETA), and recent reconciler events.
+.PP
+Output rows are anchored to the top of the screen and fitted to the terminal
+width without wrapping, middle-truncating long filenames (\fIfront...end\fR) and
+dynamically sizing the recent reconciler log list to the remaining terminal height.
+Disk \fBUSAGE (SYS I/O)\fR bars color-code live kernel \fI/proc/diskstats\fR
+read/write bandwidth by direction and intensity, while \fBRECONCILER ACTIVITY\fR
+and \fBACTIVE RECONCILER TRANSFERS\fR display Pelago reconciler throughput.
+.SH OPTIONS
+.TP
+.BR \-v ", " \-\-vault " " \fIvault\fR
+Monitor only the specified vault and its backing pool.
+.TP
+.BR \-p ", " \-\-pool " " \fIpool\fR
+Monitor only the specified physical drive pool and its member vaults.
+.TP
+.BR \-i ", " \-\-interval " " \fIseconds\fR
+Refresh interval in seconds (default: \fI2\fR).
+.TP
+.BR \-1 ", " \-\-once ", " \-\-no\-loop
+Render a single snapshot to stdout and exit. Automatically enabled when stdout
+is not a terminal.
+.TP
+.BR \-h ", " \-\-help
+Show command usage and exit.
+.SH INTERACTIVE KEYS
+Press \fBh\fR, \fBH\fR, or \fB?\fR to toggle the help and bar color legend view,
+\fBr\fR to trigger an immediate refresh, or \fBq\fR to exit.
+.SH SEE ALSO
+.BR pelago (1)
