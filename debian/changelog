@@ -1,3 +1,22 @@
+pelago (0.6.0) trixie; urgency=medium
+
+  * Rewrite core runtime in modular standard-library Python 3.11+ while
+    preserving Architecture: all packaging and dropping attr, rsync, and screen
+    runtime dependencies.
+  * Replace Bash .conf files with inert TOML configs (/etc/pelago/pools.d/*.toml
+    and /etc/pelago/vaults.d/*.toml), add automatic legacy .conf -> .toml
+    migration ('pelago config migrate'), and consolidate persistent state/logs
+    into ACID SQLite databases under /var/lib/pelago/ and /var/log/pelago/.
+  * Add priority-ordered pool-level reconciliation ('pelago pool reconcile' and
+    pelago-pool-reconcile@.timer/.service) with shared PoolSnapshot, unified
+    parallel staging, F_SETLEASE open-writer detection, reversible seteuid
+    privilege transitions, file-level incremental mirror/replica sync, and
+    systemd-run transient background migration.
+  * Add --json output across status, pool status, pool reconcile, rebalance
+    --plan, config migrate, and pelago-top --once.
+
+ -- Matthew Kennedy <mattkenn4545@gmail.com>  Fri, 20 Nov 2026 15:52:18 -0800
+
 pelago (0.5.5) trixie; urgency=medium
 
   * Add per-vault DROP_CACHE_ON_CLOSE (1|0, default 1) and live setfattr sync

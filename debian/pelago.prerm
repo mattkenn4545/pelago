@@ -1,0 +1,16 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    remove|upgrade|deconfigure)
+        if command -v py3clean >/dev/null 2>&1; then
+            if [ "$(id -u)" -eq 0 ] || [ -n "${PELAGO_SANDBOX:-}" ] || [ "$(command -v py3clean)" != "/usr/bin/py3clean" ]; then
+                py3clean -p pelago >/dev/null 2>&1 || true
+            fi
+        fi
+        ;;
+esac
+
+#DEBHELPER#
+
+exit 0

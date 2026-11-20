@@ -1,0 +1,54 @@
+# ==============================================================================
+# /etc/pelago/vaults.d/@VAULT_NAME@.toml (preset: chia-plots)
+# Pelago Chia plot farming vault configuration (provided by pelago-chia)
+# ==============================================================================
+
+name = "@VAULT_NAME@"
+mount = "@VAULT_MOUNT@"
+branch_subdir = "plots"
+user = "@VAULT_USER@"
+group = "@VAULT_GROUP@"
+disk_mount_base = "@DISK_MOUNT_BASE@"
+disk_label_prefix = "plot-disk"
+
+# Tuned ext4 for ~78-108 GiB Chia plots (0% root reserve, minimal inode table)
+ext4_mkfs_args = ["-m", "0", "-T", "largefile4"]
+
+# Target JBOD disks (when standalone; omit when referencing pool = "<pool>")
+# [[disks]]
+# slot = "01"
+# device = "/dev/disk/by-id/ata-..."
+# state = "normal"
+
+[storage]
+# Tuned for Chia plots + ZFS coexistence (no page-cache double buffering)
+balance_strategy = "equal-free"
+cache_mode = "off"
+drop_cache_on_close = true
+min_free_gib = 80
+# REPLICATION=-1 allows autonomous reaping when REPLICATION>=1 vaults need headroom
+replication = -1
+
+[colocate]
+# Individual .plot files balance independently across drives
+depth = 0
+rules = {}
+include_glob = ["*.plot"]
+exclude_glob = ["*.tmp"]
+
+[rebalance]
+# Threshold must exceed 2x plot size (~158 GiB) to guarantee zero ping-pong moves
+enabled = true
+threshold_gib = 180
+priority = 20
+scope = "auto"
+
+[staging]
+ttl = "0s"
+
+[migration]
+sources = []
+
+[extensions.chia]
+# Path to Chia CLI binary for live harvester plot_directories cleanup hook
+bin = "/opt/chia/resources/app.asar.unpacked/daemon/chia"

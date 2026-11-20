@@ -12,7 +12,7 @@ override_dh_auto_build:
 override_dh_auto_install:
 
 override_dh_auto_test:
-	bash tests/smoke-test.sh
+	python3 -m unittest discover -s tests/unit -v && bash tests/smoke-test.sh
 
 override_dh_installsystemd:
 	dh_installsystemd --no-stop-on-upgrade --no-start

@@ -2,7 +2,7 @@
 Description=Pelago Vault Reconciler (Replication, Drain, Split-Level & Free-Space) (%i)
 Documentation=man:pelago(1)
 After=local-fs.target
-ConditionPathExists=/etc/pelago/vaults.d/%i.conf
+ConditionPathExists=/etc/pelago/vaults.d/%i.toml
 IgnoreOnIsolate=yes
 
 [Service]

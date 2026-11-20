@@ -6,25 +6,21 @@ set -euo pipefail
 # Post-migration hook (pelago-chia): active BladeBit guard + Chia harvester sync
 # ==============================================================================
 
-src_dir="${1:-${PELAGO_SOURCE_DIR:-}}"
+src_dir="${1:-${PELAGO_MIGRATE_SRC:-${PELAGO_SOURCE_DIR:-}}}"
 src_dir="${src_dir%/}"
-conf_file="${PELAGO_CONF_FILE:-}"
 log_file="${PELAGO_LOG_FILE:-}"
 
 [[ -n "${src_dir}" && -d "${src_dir}" ]] || exit 0
 
-if [[ -n "${conf_file}" && -f "${conf_file}" ]]; then
-  # shellcheck source=/dev/null
-  source "${conf_file}"
-fi
-
-# Only run for Chia plot vaults
-if [[ "${INCLUDE_GLOB:-}" != "*.plot" && -z "${CHIA_BIN:-}" ]]; then
+# Only run for Chia plot vaults (configured via PELAGO_* env vars from pelago.migrate)
+include_glob="${PELAGO_INCLUDE_GLOB:-}"
+ext_chia_bin="${PELAGO_EXT_CHIA_BIN:-}"
+if [[ " ${include_glob} " != *" *.plot "* && -z "${ext_chia_bin}" ]]; then
   exit 0
 fi
 
-CHIA_BIN="${CHIA_BIN:-/opt/chia/resources/app.asar.unpacked/daemon/chia}"
-VAULT_USER="${VAULT_USER:-${USER:-root}}"
+CHIA_BIN="${ext_chia_bin:-/opt/chia/resources/app.asar.unpacked/daemon/chia}"
+VAULT_USER="${PELAGO_VAULT_USER:-${USER:-root}}"
 
 hook_log() {
   local msg="[$(date '+%Y-%m-%d %H:%M:%S')] $*"

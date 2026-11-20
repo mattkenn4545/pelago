@@ -1,0 +1,13 @@
+[Unit]
+Description=Pelago Pool Reconciler (Priority-Ordered Multi-Vault Pass) (%i)
+Documentation=man:pelago(1)
+After=local-fs.target
+ConditionPathExists=/etc/pelago/pools.d/%i.toml
+IgnoreOnIsolate=yes
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=infinity
+ExecStart=/usr/bin/pelago pool reconcile %i

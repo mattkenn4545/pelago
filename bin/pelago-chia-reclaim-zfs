@@ -1,132 +1,218 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/usr/bin/python3
+"""Post-migration Chia ZFS plot dataset cleanup helper (pelago-chia)."""
 
-# ==============================================================================
-# pelago-chia-reclaim-zfs — Post-migration Chia ZFS plot dataset cleanup helper
-# Part of optional package: pelago-chia
-# ==============================================================================
+from __future__ import annotations
 
-export PATH="/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin"
+import argparse
+import os
+import pwd
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import TYPE_CHECKING
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if [[ -n "${PELAGO_LIB_DIR:-}" ]]; then
-  :
-elif [[ -d "${SCRIPT_DIR}/../lib" && -f "${SCRIPT_DIR}/../lib/common.sh" ]]; then
-  PELAGO_LIB_DIR="$(cd "${SCRIPT_DIR}/../lib" && pwd)"
-else
-  PELAGO_LIB_DIR="/usr/lib/pelago"
-fi
+if TYPE_CHECKING:
+    from pelago.sys_ops import SystemBackend
 
-# shellcheck source=../lib/common.sh
-source "${PELAGO_LIB_DIR}/common.sh"
 
-usage() {
-  cat <<'EOF'
-Usage: sudo pelago-chia-reclaim-zfs [<vault>] [--dataset <zfs_dataset>] [--pool <zpool>]
+def _bootstrap_sys_path() -> None:
+    """Resolve local repository root ahead of /usr/share/pelago."""
+    script_path = os.path.realpath(__file__)
+    repo_root = os.path.dirname(os.path.dirname(script_path))
+    if os.path.isdir(os.path.join(repo_root, "pelago")):
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+    elif os.path.isdir("/usr/share/pelago/pelago") and "/usr/share/pelago" not in sys.path:
+        sys.path.insert(0, "/usr/share/pelago")
 
-Verifies all configured MIGRATION_SOURCES for a Chia plot vault (default: plots)
-contain zero remaining .plot or .tmp files, removes legacy plot directories from
-Chia harvester config.yaml, and destroys/exports retired ZFS plot datasets.
 
-Options:
-  --dataset <name>   ZFS dataset to destroy when empty (default: tank/bulk/plots)
-  --pool <name>      ZFS pool to export when empty (default: portable)
-  -h, --help         Show this help text
-EOF
-}
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="pelago-chia-reclaim-zfs",
+        description=(
+            "Verify all migration.sources for a Chia plot vault contain zero "
+            "remaining .plot or .tmp files, prune drained directories from Chia "
+            "harvester config.yaml, and destroy/export retired ZFS datasets."
+        ),
+    )
+    parser.add_argument(
+        "vault",
+        nargs="?",
+        default=None,
+        help="Vault name to inspect (default: plots).",
+    )
+    parser.add_argument(
+        "-v",
+        "--vault",
+        dest="vault_opt",
+        default=None,
+        help="Vault name to inspect (default: plots).",
+    )
+    parser.add_argument(
+        "--dataset",
+        default="tank/bulk/plots",
+        help="ZFS dataset to destroy when empty (default: tank/bulk/plots).",
+    )
+    parser.add_argument(
+        "--pool",
+        default="portable",
+        help="ZFS pool to export when empty (default: portable).",
+    )
+    return parser
 
-VAULT_ARG="plots"
-ZFS_DATASET="tank/bulk/plots"
-ZFS_POOL="portable"
 
-while (( $# > 0 )); do
-  case "$1" in
-    -h|--help)
-      usage
-      exit 0
-      ;;
-    -v|--vault)
-      if (( $# < 2 )) || [[ -z "${2:-}" ]]; then
-        echo "ERROR: Option '$1' requires a vault name." >&2
-        exit 1
-      fi
-      shift
-      VAULT_ARG="$1"
-      ;;
-    --dataset)
-      if (( $# < 2 )) || [[ -z "${2:-}" ]]; then
-        echo "ERROR: Option '$1' requires a dataset name." >&2
-        exit 1
-      fi
-      shift
-      ZFS_DATASET="$1"
-      ;;
-    --pool)
-      if (( $# < 2 )) || [[ -z "${2:-}" ]]; then
-        echo "ERROR: Option '$1' requires a pool name." >&2
-        exit 1
-      fi
-      shift
-      ZFS_POOL="$1"
-      ;;
-    -*)
-      echo "Unknown option: $1" >&2
-      usage >&2
-      exit 1
-      ;;
-    *)
-      VAULT_ARG="$1"
-      ;;
-  esac
-  shift
-done
+def _count_remaining_plots(src_dir: Path) -> int:
+    """Count top-level .plot and .tmp files in src_dir."""
+    if not src_dir.is_dir():
+        return 0
+    count = 0
+    try:
+        with os.scandir(src_dir) as entries:
+            for entry in entries:
+                if entry.name.endswith((".plot", ".tmp")):
+                    count += 1
+    except OSError:
+        return 0
+    return count
 
-if [[ "${EUID}" -ne 0 ]]; then
-  echo "ERROR: Please run with sudo:" >&2
-  echo "  sudo pelago-chia-reclaim-zfs ${VAULT_ARG}" >&2
-  exit 1
-fi
 
-pelago_load_vault "${VAULT_ARG}"
-CHIA_BIN="${CHIA_BIN:-/opt/chia/resources/app.asar.unpacked/daemon/chia}"
+def _bladebit_targets_dir(backend: SystemBackend, target: str) -> bool:
+    """Return True if an active bladebit process targets target."""
+    if not shutil.which("pgrep"):
+        return False
+    res = backend.run_command(["pgrep", "-af", "bladebit"], check=False)
+    if res.returncode != 0 or not res.stdout.strip():
+        return False
+    tokens = (f" {target} ", f" {target}/", f"={target} ", f"={target}/")
+    for line in res.stdout.splitlines():
+        padded = f"{line} "
+        if any(tok in padded for tok in tokens):
+            return True
+    return False
 
-for src_spec in "${MIGRATION_SOURCES[@]}"; do
-  src="${src_spec%:*}"
-  if [[ -d "${src}" ]]; then
-    rem="$(find "${src}" -maxdepth 1 \( -name '*.plot' -o -name '*.tmp' \) 2>/dev/null | wc -l)"
-    if (( rem > 0 )); then
-      echo "ERROR: ${src} still contains ${rem} plot/tmp files! Aborting ZFS cleanup." >&2
-      exit 1
-    fi
-  fi
-done
 
-user_home="$(getent passwd "${VAULT_USER}" 2>/dev/null | cut -d: -f6 || echo "/home/${VAULT_USER}")"
-chia_cfg="${user_home}/.chia/mainnet/config/config.yaml"
-if [[ -f "${chia_cfg}" && -x "${CHIA_BIN}" ]]; then
-  bb_lines="$(pgrep -af bladebit 2>/dev/null || true)"
-  for src_spec in "${MIGRATION_SOURCES[@]}"; do
-    src="${src_spec%:*}"
-    src="${src%/}"
-    if grep -Fq "${src}" "${chia_cfg}"; then
-      if [[ -n "${bb_lines}" ]] && { grep -Fq " ${src} " <<< "${bb_lines} " || grep -Fq " ${src}/" <<< "${bb_lines}" || grep -Fq "=${src} " <<< "${bb_lines} " || grep -Fq "=${src}/" <<< "${bb_lines}"; }; then
-        echo "Skipping 'chia plots remove -d ${src}' because BladeBit is still targeting ${src}."
-      else
-        echo "Removing ${src} from Chia harvester config..."
-        su -s /bin/bash "${VAULT_USER}" -- -c '"$1" plots remove -d "$2" || true' _ "${CHIA_BIN}" "${src}"
-      fi
-    fi
-  done
-fi
+def _resolve_user_home(username: str) -> tuple[str, int | None, int | None]:
+    """Return (home_dir, uid, gid) for username."""
+    try:
+        pw = pwd.getpwnam(username)
+        return pw.pw_dir, pw.pw_uid, pw.pw_gid
+    except KeyError:
+        return f"/home/{username}", None, None
 
-if [[ -n "${ZFS_DATASET}" ]] && command -v zfs >/dev/null 2>&1 && zfs list "${ZFS_DATASET}" >/dev/null 2>&1; then
-  echo "Destroying empty dataset ${ZFS_DATASET}..."
-  zfs destroy "${ZFS_DATASET}"
-fi
 
-if [[ -n "${ZFS_POOL}" ]] && command -v zpool >/dev/null 2>&1 && zpool list "${ZFS_POOL}" >/dev/null 2>&1; then
-  echo "Exporting empty ZFS pool ${ZFS_POOL}..."
-  zpool export "${ZFS_POOL}"
-fi
+def _run_chia_plots_remove(
+    backend: SystemBackend,
+    chia_bin: str,
+    src_dir: str,
+    vault_user: str,
+    user_home: str,
+    uid: int | None,
+    gid: int | None,
+) -> None:
+    """Execute `<chia_bin> plots remove -d <src_dir>` as vault_user when root."""
+    cmd = [chia_bin, "plots", "remove", "-d", src_dir]
+    if not backend.is_test_mode and os.geteuid() == 0 and vault_user != "root" and uid is not None:
+        env = dict(os.environ)
+        env["HOME"] = user_home
+        env["USER"] = vault_user
+        env["LOGNAME"] = vault_user
+        subprocess.run(
+            cmd,
+            shell=False,
+            check=False,
+            user=uid,
+            group=gid,
+            env=env,
+        )
+        return
+    backend.run_command(cmd, check=False, capture_output=False)
 
-echo "Legacy ZFS plot datasets cleanly reclaimed/exported."
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for pelago-chia-reclaim-zfs."""
+    _bootstrap_sys_path()
+    from pelago.conf import ConfigError, load_vault_config
+    from pelago.sys_ops import get_backend
+
+    args = _build_parser().parse_args(argv)
+    vault_name = args.vault_opt or args.vault or "plots"
+    backend = get_backend()
+
+    if not backend.is_test_mode:
+        os.environ["PATH"] = "/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin"
+
+    if os.geteuid() != 0 and not backend.is_test_mode:
+        print("ERROR: Please run with sudo:", file=sys.stderr)
+        print(f"  sudo pelago-chia-reclaim-zfs {vault_name}", file=sys.stderr)
+        return 1
+
+    try:
+        vault = load_vault_config(vault_name)
+    except (FileNotFoundError, ConfigError) as exc:
+        print(f"ERROR: Failed to load vault {vault_name!r}: {exc}", file=sys.stderr)
+        return 1
+
+    chia_bin = vault.chia_bin or "/opt/chia/resources/app.asar.unpacked/daemon/chia"
+    sources = [ms.path for ms in vault.migration_sources]
+
+    for src in sources:
+        rem = _count_remaining_plots(Path(src))
+        if rem > 0:
+            print(
+                f"ERROR: {src} still contains {rem} plot/tmp files! Aborting ZFS cleanup.",
+                file=sys.stderr,
+            )
+            return 1
+
+    user_home, uid, gid = _resolve_user_home(vault.user)
+    chia_cfg = Path(user_home) / ".chia" / "mainnet" / "config" / "config.yaml"
+    if chia_cfg.is_file() and os.path.isfile(chia_bin) and os.access(chia_bin, os.X_OK):
+        chia_cfg_text = chia_cfg.read_text(encoding="utf-8", errors="replace")
+        for raw_src in sources:
+            src_clean = raw_src.rstrip("/") or "/"
+            if src_clean not in chia_cfg_text:
+                continue
+            if _bladebit_targets_dir(backend, src_clean):
+                print(
+                    f"Skipping 'chia plots remove -d {src_clean}' "
+                    f"because BladeBit is still targeting {src_clean}."
+                )
+            else:
+                print(f"Removing {src_clean} from Chia harvester config...")
+                _run_chia_plots_remove(
+                    backend,
+                    chia_bin,
+                    src_clean,
+                    vault.user,
+                    user_home,
+                    uid,
+                    gid,
+                )
+
+    if args.dataset and shutil.which("zfs"):
+        chk = backend.run_command(["zfs", "list", args.dataset], check=False)
+        if chk.returncode == 0:
+            print(f"Destroying empty dataset {args.dataset}...")
+            destroy = backend.run_command(["zfs", "destroy", args.dataset], check=False)
+            if destroy.returncode != 0:
+                if destroy.stderr:
+                    print(destroy.stderr.rstrip(), file=sys.stderr)
+                return destroy.returncode
+
+    if args.pool and shutil.which("zpool"):
+        chk_pool = backend.run_command(["zpool", "list", args.pool], check=False)
+        if chk_pool.returncode == 0:
+            print(f"Exporting empty ZFS pool {args.pool}...")
+            exp = backend.run_command(["zpool", "export", args.pool], check=False)
+            if exp.returncode != 0:
+                if exp.stderr:
+                    print(exp.stderr.rstrip(), file=sys.stderr)
+                return exp.returncode
+
+    print("Legacy ZFS plot datasets cleanly reclaimed/exported.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

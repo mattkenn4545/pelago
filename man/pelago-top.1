@@ -1,4 +1,4 @@
-.TH PELAGO-TOP 1 "November 2026" "pelago 0.5.4" "User Commands"
+.TH PELAGO-TOP 1 "November 2026" "pelago 0.6.0" "User Commands"
 .SH NAME
 pelago-top \- single-screen live monitor for Pelago pools, staging tiers, and reconcilers
 .SH SYNOPSIS
@@ -7,21 +7,24 @@ pelago-top \- single-screen live monitor for Pelago pools, staging tiers, and re
 [\fB\-v\fR \fIvault\fR]
 [\fB\-p\fR \fIpool\fR]
 [\fB\-i\fR \fIseconds\fR]
-[\fB\-\-once\fR]
+[\fB\-1\fR|\fB\-\-once\fR|\fB\-\-no\-loop\fR]
+[\fB\-\-json\fR]
 .br
 .B pelago top
 [\fIoptions\fR]
 .SH DESCRIPTION
 .B pelago-top
-displays a single-screen, periodically refreshing dashboard of Pelago shared
+displays a single-screen, periodically refreshing direct-ANSI dashboard of Pelago shared
 drive pools, backing disk utilization and effective free space (including
-reclaimable \fBREPLICATION=\-1\fR capacity), fast staging queues and live
-incoming \fI*.tmp\fR write rates, active parallel reconciler workers (with
-progress bar, throughput in MiB/s, and ETA), and recent reconciler events.
+reclaimable \fBreplication = \-1\fR capacity), fast staging queues and live
+incoming \fI*.tmp\fR write rates, active parallel reconciler and migration workers
+(with progress bar, throughput in MiB/s, and ETA read from SQLite
+\fBactive_transfers\fR), and recent reconciler events.
 .PP
-Output rows are anchored to the top of the screen and fitted to the terminal
-width without wrapping, middle-truncating long filenames (\fIfront...end\fR) and
-dynamically sizing the recent reconciler log list to the remaining terminal height.
+Output rows are anchored to the top of the screen with synchronized frame
+updates, fitted to the terminal width without wrapping using Unicode-aware
+clipping, middle-truncating long filenames (\fIfront...end\fR), and dynamically
+sizing the recent reconciler log list to the remaining terminal height.
 Disk \fBUSAGE (SYS I/O)\fR bars color-code live kernel \fI/proc/diskstats\fR
 read/write bandwidth by direction and intensity, while \fBRECONCILER ACTIVITY\fR
 and \fBACTIVE RECONCILER TRANSFERS\fR display Pelago reconciler throughput.
@@ -39,6 +42,9 @@ Refresh interval in seconds (default: \fI2\fR).
 .BR \-1 ", " \-\-once ", " \-\-no\-loop
 Render a single snapshot to stdout and exit. Automatically enabled when stdout
 is not a terminal.
+.TP
+.B \-\-json
+Emit structured JSON snapshot output (implies single-shot output when combined with \fB\-\-once\fR).
 .TP
 .BR \-h ", " \-\-help
 Show command usage and exit.

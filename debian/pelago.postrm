@@ -1,20 +1,36 @@
 #!/bin/sh
 set -e
 
-if [ "$1" = "purge" ]; then
-    for u in /etc/systemd/system/timers.target.wants/pelago-reconcile@*.timer /etc/systemd/system/timers.target.wants/pelago-rebalance@*.timer; do
+CONF_DIR="${PELAGO_CONF_DIR:-/etc/pelago/vaults.d}"
+POOL_DIR="${PELAGO_POOL_DIR:-/etc/pelago/pools.d}"
+STATE_DIR="${PELAGO_STATE_DIR:-/var/lib/pelago}"
+LOG_DIR="${PELAGO_LOG_DIR:-/var/log/pelago}"
+SYSTEMD_WANTS_DIR="${PELAGO_SYSTEMD_WANTS_DIR:-/etc/systemd/system/timers.target.wants}"
+RUN_SYSTEMD_DIR="${PELAGO_RUN_SYSTEMD_DIR:-/run/systemd/system}"
+
+if [ "$1" = "purge" ] && { [ "$(id -u)" -eq 0 ] || [ -n "${PELAGO_SANDBOX:-}" ] || [ -n "${PELAGO_CONF_DIR:-}" ]; }; then
+    for u in "$SYSTEMD_WANTS_DIR"/pelago-pool-reconcile@*.timer "$SYSTEMD_WANTS_DIR"/pelago-reconcile@*.timer; do
         [ -e "$u" ] || [ -L "$u" ] || continue
         uname="$(basename "$u")"
-        if command -v deb-systemd-invoke >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+        if command -v deb-systemd-invoke >/dev/null 2>&1 && [ -d "$RUN_SYSTEMD_DIR" ]; then
             deb-systemd-invoke stop "$uname" >/dev/null 2>&1 || true
         fi
         rm -f "$u"
     done
-    rmdir /etc/pelago/pools.d /etc/pelago/vaults.d /etc/pelago 2>/dev/null || true
+    rm -rf "$CONF_DIR" "$POOL_DIR" "$STATE_DIR" "$LOG_DIR" 2>/dev/null || true
+    if [ -n "${PELAGO_ETC_DIR:-}" ]; then
+        rm -rf "$PELAGO_ETC_DIR" 2>/dev/null || true
+    elif [ -z "${PELAGO_CONF_DIR:-}" ]; then
+        rm -rf /etc/pelago 2>/dev/null || true
+    else
+        rmdir "$(dirname "$CONF_DIR")" 2>/dev/null || true
+    fi
 fi
 
-if { [ "$1" = "remove" ] || [ "$1" = "purge" ]; } && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
-    systemctl --system daemon-reload >/dev/null 2>&1 || true
+if { [ "$1" = "remove" ] || [ "$1" = "purge" ]; } && [ -d "$RUN_SYSTEMD_DIR" ] && command -v systemctl >/dev/null 2>&1; then
+    if [ "$(id -u)" -eq 0 ] || [ -n "${PELAGO_SANDBOX:-}" ]; then
+        systemctl --system daemon-reload >/dev/null 2>&1 || true
+    fi
 fi
 
 #DEBHELPER#

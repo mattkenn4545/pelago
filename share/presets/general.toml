@@ -1,0 +1,42 @@
+# ==============================================================================
+# /etc/pelago/vaults.d/@VAULT_NAME@.toml (preset: general)
+# Pelago non-redundant multi-drive general-purpose JBOD vault configuration
+# ==============================================================================
+
+name = "@VAULT_NAME@"
+mount = "@VAULT_MOUNT@"
+branch_subdir = "data"
+user = "@VAULT_USER@"
+group = "@VAULT_GROUP@"
+disk_mount_base = "@DISK_MOUNT_BASE@"
+disk_label_prefix = "pelago-@VAULT_NAME@-"
+ext4_mkfs_args = ["-m", "0"]
+
+# Target JBOD disks (when standalone; omit when referencing pool = "<pool>")
+# [[disks]]
+# slot = "01"
+# device = "/dev/disk/by-id/ata-..."
+# state = "normal"
+
+[storage]
+balance_strategy = "equal-free"
+cache_mode = "partial"
+drop_cache_on_close = true
+min_free_gib = 20
+replication = 1
+
+[colocate]
+# Top-level directories stay co-located on a single drive by default
+depth = 1
+rules = {}
+include_glob = ["*"]
+exclude_glob = ["*.tmp"]
+
+[rebalance]
+enabled = true
+threshold_gib = 50
+priority = 50
+scope = "auto"
+
+[migration]
+sources = []

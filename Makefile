@@ -16,6 +16,7 @@ deb:
 	@echo "Built packages: $(CORE_DEB) $(CHIA_DEB)"
 
 test:
+	python3 -m unittest discover -s tests/unit -v
 	bash tests/smoke-test.sh
 	bash tests/packaging-test.sh
 

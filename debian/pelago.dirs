@@ -1,3 +1,6 @@
 etc/pelago/pools.d
 etc/pelago/vaults.d
 usr/share/pelago/hooks/post-drain.d
+var/lib/pelago/vaults
+var/lib/pelago/pools
+var/log/pelago

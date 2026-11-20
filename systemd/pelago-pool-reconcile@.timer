@@ -1,0 +1,14 @@
+[Unit]
+Description=Periodic Pelago Pool Reconciliation Check (%i)
+Documentation=man:pelago(1)
+
+[Timer]
+OnBootSec=3min
+OnActiveSec=10s
+OnUnitActiveSec=5min
+AccuracySec=1min
+RandomizedDelaySec=1min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
