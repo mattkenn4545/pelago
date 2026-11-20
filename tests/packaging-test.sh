@@ -103,8 +103,7 @@ fi
 if [[ "${in_dpkg_build}" -eq 0 ]]; then
   # Ensure packages are freshly built
   if [[ ! -f "${dist_dir}/pelago_${version}_all.deb" || \
-        ! -f "${dist_dir}/pelago-chia_${version}_all.deb" || \
-        ! -f "${dist_dir}/chia-plot-vault_${version}_all.deb" ]]; then
+        ! -f "${dist_dir}/pelago-chia_${version}_all.deb" ]]; then
     echo "Building Debian packages via 'make deb'..."
     PELAGO_BUILDING_DEB=1 make -C "${REPO_ROOT}" deb
   fi

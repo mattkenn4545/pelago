@@ -1,4 +1,10 @@
 dist/
+.venv/
+__pycache__/
+*.pyc
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
 debian/.debhelper/
 debian/pelago/
 debian/pelago-chia/
