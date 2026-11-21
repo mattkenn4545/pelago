@@ -167,8 +167,14 @@ def main(argv: list[str] | None = None) -> int:
 
     user_home, uid, gid = _resolve_user_home(vault.user)
     chia_cfg = Path(user_home) / ".chia" / "mainnet" / "config" / "config.yaml"
-    if chia_cfg.is_file() and os.path.isfile(chia_bin) and os.access(chia_bin, os.X_OK):
-        chia_cfg_text = chia_cfg.read_text(encoding="utf-8", errors="replace")
+    chia_cfg_text = ""
+    try:
+        if chia_cfg.is_file() and os.path.isfile(chia_bin) and os.access(chia_bin, os.X_OK):
+            chia_cfg_text = chia_cfg.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        chia_cfg_text = ""
+
+    if chia_cfg_text:
         for raw_src in sources:
             src_clean = raw_src.rstrip("/") or "/"
             if src_clean not in chia_cfg_text:
