@@ -1,0 +1,4405 @@
+"""Control plane commands: status, init, pool management, staging/mirror/seed, and config migrate."""
+
+from __future__ import annotations
+
+import errno
+import grp
+import json
+import os
+import pwd
+import secrets
+import shutil
+import stat
+import sys
+import time
+import tomllib
+from collections.abc import Sequence
+from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from pelago import get_conf_dir, get_log_dir, get_pool_dir, get_share_dir, get_state_dir
+from pelago.conf import (
+    ConfigError,
+    _default_user_group,
+    _vault_from_dict,
+    atomic_write_text,
+    derive_create_policy,
+    list_pools,
+    list_presets,
+    list_vaults,
+    load_pool_config,
+    load_vault_config,
+    merge_stage_spec,
+    normalize_abs_path,
+    save_pool_config,
+    save_vault_config,
+    vaults_in_pool,
+)
+from pelago.models import (
+    BalanceStrategy,
+    DiskSpec,
+    DiskState,
+    MirrorMode,
+    MirrorSpec,
+    PoolConfig,
+    PoolSnapshot,
+    RebalanceScope,
+    SeedSpec,
+    StageSpec,
+    VaultConfig,
+    format_bytes,
+    format_duration,
+    format_human_bytes,
+    parse_duration,
+    parse_size,
+    validate_name,
+)
+from pelago.planner import compute_reapable_headroom, resolve_vault_role
+from pelago.scanner import (
+    branch_file_stats,
+    has_open_writer,
+    resolve_vault_branch_specs,
+    scan_branch_units,
+    scan_files_in_root,
+    scan_pool_snapshot,
+)
+from pelago.setup import (
+    render_vault_mount_unit,
+    run_pool_setup_cli,
+    sync_spanning_dirs,
+    systemd_unit_dir,
+)
+from pelago.state_db import PoolStateDB, VaultStateDB
+from pelago.sys_ops import (
+    FileLock,
+    PrivilegeManager,
+    SystemBackend,
+    fs_key,
+    get_backend,
+    mirror_lock_path,
+    pool_lock_path,
+    safe_display,
+    systemd_escape_mount,
+    vault_lock_path,
+)
+
+__all__ = [
+    "check_staging_zfs_tuning",
+    "collect_pool_status",
+    "collect_vault_status",
+    "read_mirror_sentinel",
+    "run_branch_add_cli",
+    "run_branch_remove_cli",
+    "run_config_cli",
+    "run_hot_add_cli",
+    "run_hot_remove_cli",
+    "run_init_cli",
+    "run_mirror_add_cli",
+    "run_mirror_remove_cli",
+    "run_pool_cli",
+    "run_seed_add_cli",
+    "run_seed_remove_cli",
+    "run_stage_add_cli",
+    "run_stage_evict_cli",
+    "run_stage_remove_cli",
+    "run_status_cli",
+    "verify_mirror_target",
+    "write_mirror_sentinel",
+]
+
+
+def _is_under_or_equal(path: str, base: str) -> bool:
+    if not base:
+        return False
+    base_clean = base.rstrip("/") or "/"
+    if base_clean == "/":
+        return path.startswith("/")
+    return path == base_clean or path.startswith(base_clean + "/")
+
+
+def _require_write_access(
+    target_path: Path,
+    *,
+    simulate: bool,
+    backend: SystemBackend,
+) -> bool:
+    if simulate or os.geteuid() == 0 or backend.is_test_mode:
+        return True
+    parent = target_path.parent
+    if target_path.exists():
+        if os.access(target_path, os.W_OK):
+            return True
+    elif parent.exists() and os.access(parent, os.W_OK):
+        return True
+    print(f"ERROR: Run with sudo to modify {target_path}.", file=sys.stderr)
+    return False
+
+
+def _acquire_lock_with_timeout(
+    lock_path: Path, *, timeout_seconds: float = 10.0
+) -> FileLock | None:
+    deadline = time.monotonic() + timeout_seconds
+    lock = FileLock(lock_path, exclusive=True, blocking=False)
+    while True:
+        try:
+            lock.acquire()
+            return lock
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.05)
+        except OSError:
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.05)
+
+
+def _normalize_disk_arg(raw_disk: str) -> str:
+    disk = raw_disk.strip()
+    if disk.isdigit():
+        return f"disk{disk}"
+    return disk
+
+
+def _validate_disk_arg(raw_disk: str) -> str | None:
+    disk = _normalize_disk_arg(raw_disk)
+    if not disk.startswith("disk") or len(disk) <= 4:
+        print(
+            f"ERROR: Invalid disk identifier {raw_disk!r} (expected e.g. disk01 or 01).",
+            file=sys.stderr,
+        )
+        return None
+    slot = disk[4:]
+    try:
+        validate_name(slot)
+    except ValueError:
+        print(
+            f"ERROR: Invalid disk identifier {raw_disk!r} (expected e.g. disk01 or 01).",
+            file=sys.stderr,
+        )
+        return None
+    return disk
+
+
+def _get_live_mergerfs_branches(mount_path: str, backend: SystemBackend) -> str:
+    ctrl = os.path.join(mount_path, ".mergerfs")
+    for attr in ("user.mergerfs.branches", "user.mergerfs.srcmounts"):
+        try:
+            raw = os.fsdecode(backend.getxattr(ctrl, attr))
+            if raw:
+                return raw
+        except OSError:
+            continue
+    return ""
+
+
+def _is_vault_mounted(mount_path: str, backend: SystemBackend) -> bool:
+    if not mount_path:
+        return False
+    if backend.is_test_mode:
+        return backend.is_mounted(mount_path)
+    entry = backend.find_mount_for_path(mount_path)
+    return (
+        entry is not None
+        and entry.mount_point.rstrip("/") == mount_path.rstrip("/")
+        and entry.fstype == "fuse.mergerfs"
+    )
+
+
+def _reconcile_unit_names(vault_cfg: VaultConfig) -> tuple[str, str]:
+    if vault_cfg.pool:
+        return (
+            f"pelago-pool-reconcile@{vault_cfg.pool}.timer",
+            f"pelago-pool-reconcile@{vault_cfg.pool}.service",
+        )
+    return (
+        f"pelago-reconcile@{vault_cfg.name}.timer",
+        f"pelago-reconcile@{vault_cfg.name}.service",
+    )
+
+
+def _systemctl_is_active(unit_name: str, backend: SystemBackend) -> str:
+    if backend.is_test_mode:
+        return "inactive"
+    try:
+        res = backend.run_command(["systemctl", "is-active", unit_name], timeout=5.0)
+    except OSError:
+        return "inactive"
+    out = res.stdout.strip()
+    return out if out else "inactive"
+
+
+# --- Mirror sentinel & ZFS tuning helpers ---
+
+
+def read_mirror_sentinel(root_dir: str | Path) -> dict[str, str]:
+    """Read key=value metadata from <root_dir>/.pelago-mirror-id."""
+    sf = Path(root_dir) / ".pelago-mirror-id"
+    if not sf.is_file():
+        return {}
+    try:
+        text = sf.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    out: dict[str, str] = {}
+    for line in text.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def write_mirror_sentinel(
+    root_dir: str | Path,
+    mirror_id: str,
+    scope: str,
+    owner: str,
+) -> Path:
+    """Atomically write <root_dir>/.pelago-mirror-id sentinel metadata."""
+    sf = Path(root_dir) / ".pelago-mirror-id"
+    created = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    content = (
+        f"id={mirror_id}\n"
+        f"scope={scope}\n"
+        f"owner={owner}\n"
+        f"created={created}\n"
+    )
+    return atomic_write_text(sf, content, mode=0o644)
+
+
+def verify_mirror_target(
+    root_dir: str,
+    dest_dir: str,
+    expected_id: str = "",
+    require_mount: bool = False,
+    *,
+    backend: SystemBackend | None = None,
+) -> str:
+    """Verify outbound mirror root/sentinel/mount health (ONLINE, OFFLINE, or WRONG-TARGET)."""
+    active_backend = backend if backend is not None else get_backend()
+    if not os.path.isdir(root_dir):
+        return "OFFLINE"
+
+    if require_mount:
+        if active_backend.is_test_mode:
+            if "PELAGO_TEST_MIRROR_MOUNT" in os.environ:
+                mnt = os.environ["PELAGO_TEST_MIRROR_MOUNT"]
+                if not mnt or mnt == "/":
+                    return "OFFLINE"
+        else:
+            mnt = active_backend.mirror_mount_target(root_dir) or ""
+            if not mnt or mnt == "/":
+                return "OFFLINE"
+
+    if expected_id:
+        sentinel = read_mirror_sentinel(root_dir)
+        if not sentinel:
+            return "OFFLINE"
+        if sentinel.get("id", "") != expected_id:
+            return "WRONG-TARGET"
+
+    if root_dir == dest_dir and not os.path.isdir(dest_dir):
+        return "OFFLINE"
+    return "ONLINE"
+
+
+def check_staging_zfs_tuning(
+    target_dir: str,
+    *,
+    backend: SystemBackend | None = None,
+) -> list[str]:
+    """Return ZFS dataset tuning tips if target_dir resides on a suboptimal ZFS dataset."""
+    if not target_dir:
+        return []
+    active_backend = backend if backend is not None else get_backend()
+    if active_backend.is_test_mode and os.environ.get("PELAGO_TEST_ZFS") != "1":
+        return []
+
+    zfs_bin = (
+        os.environ.get("PELAGO_ZFS_BIN", "zfs") if active_backend.is_test_mode else "zfs"
+    )
+    if shutil.which(zfs_bin) is None and not os.path.isfile(zfs_bin):
+        return []
+
+    check_dir = target_dir if os.path.isdir(target_dir) else os.path.dirname(target_dir)
+    if not check_dir or not os.path.isdir(check_dir):
+        return []
+
+    if not active_backend.is_test_mode:
+        fstype = active_backend.get_fstype(check_dir).lower()
+        if fstype != "zfs":
+            return []
+
+    z_line = ""
+    for cols in (
+        "name,recordsize,compression,primarycache,direct,sync",
+        "name,recordsize,compression,primarycache,direct",
+        "name,recordsize,compression,primarycache",
+    ):
+        try:
+            res = active_backend.run_command([zfs_bin, "list", "-H", "-o", cols, check_dir])
+        except OSError:
+            return []
+        if res.returncode == 0 and res.stdout.strip():
+            z_line = res.stdout.strip().splitlines()[0]
+            break
+    if not z_line:
+        return []
+
+    parts = z_line.split("\t")
+    z_ds = parts[0] if len(parts) > 0 else ""
+    z_rec = parts[1] if len(parts) > 1 else ""
+    z_comp = parts[2] if len(parts) > 2 else ""
+    z_pcache = parts[3] if len(parts) > 3 else ""
+    z_direct = parts[4] if len(parts) > 4 else ""
+    z_sync = parts[5] if len(parts) > 5 else ""
+    if not z_ds:
+        return []
+
+    issues: list[str] = []
+    recs: list[str] = []
+    if z_rec and not (z_rec.endswith("M") and z_rec[:-1].isdigit()):
+        issues.append(f"recordsize={z_rec}")
+        recs.append("recordsize=1M")
+    if z_comp and z_comp not in ("off", "-"):
+        issues.append(f"compression={z_comp}")
+        recs.append("compression=off")
+    if z_pcache == "all":
+        issues.append(f"primarycache={z_pcache}")
+        recs.append("primarycache=metadata")
+    if z_direct and z_direct not in ("disabled", "-"):
+        issues.append(f"direct={z_direct}")
+        recs.append("direct=disabled")
+    if z_sync and z_sync not in ("disabled", "-"):
+        issues.append(f"sync={z_sync}")
+        recs.append("sync=disabled")
+
+    if not recs:
+        return []
+    return [
+        f"TIP (ZFS)  : Staging dataset '{z_ds}' has suboptimal properties ({', '.join(issues)})",
+        f"             Recommend: sudo zfs set {' '.join(recs)} {z_ds}",
+    ]
+
+
+def _pool_reap_stats_summary(
+    pool_name: str,
+    pool_vaults: Sequence[VaultConfig],
+    snapshot: PoolSnapshot,
+) -> tuple[dict[str, Any], int]:
+    """Compute reapable summary dict and total reapable file count for a pool."""
+    summary = compute_reapable_headroom(pool_vaults, snapshot)
+    total_files = 0
+    for v in pool_vaults:
+        if v.storage.replication >= 0:
+            continue
+        for br in snapshot.vault_branches.get(v.name, ()):
+            if br.mode == "RW" and not br.is_staging and not br.is_seed:
+                total_files += br.vault_file_count
+    return {
+        "total_bytes": summary.total_bytes,
+        "by_disk": dict(summary.by_disk),
+        "reapable_vaults": list(summary.reapable_vaults),
+        "total_files": total_files,
+    }, total_files
+
+
+def _load_pool_vault_configs(
+    pool_name: str,
+    *,
+    conf_dir: Path | None = None,
+    pool_dir: Path | None = None,
+) -> list[VaultConfig]:
+    cdir = conf_dir if conf_dir is not None else get_conf_dir()
+    pdir = pool_dir if pool_dir is not None else get_pool_dir()
+    loaded: list[VaultConfig] = []
+    for vname in vaults_in_pool(pool_name, conf_dir=cdir):
+        try:
+            loaded.append(
+                load_vault_config(vname, conf_dir=cdir, pool_dir=pdir, check_siblings=False)
+            )
+        except (ConfigError, FileNotFoundError):
+            continue
+    return loaded
+
+
+def _disk_dirs_for_config(disk_mount_base: str, disks: Sequence[DiskSpec]) -> list[tuple[str, DiskSpec | None]]:
+    """Return ordered (disk_dir_path, DiskSpec | None) pairs covering config and disk* dirs."""
+    by_name: dict[str, DiskSpec | None] = {}
+    base = Path(disk_mount_base)
+    for d in disks:
+        dname = f"disk{d.slot}"
+        by_name[dname] = d
+    if base.is_dir():
+        try:
+            for child in sorted(base.iterdir(), key=lambda p: p.name):
+                if child.is_dir() and child.name.startswith("disk") and child.name not in by_name:
+                    by_name[child.name] = None
+        except OSError:
+            pass
+    return [(str(base / dname), by_name[dname]) for dname in sorted(by_name)]
+
+
+def _format_df_like(stats: Any) -> str:
+    total = int(stats.total_bytes)
+    avail = int(stats.avail_bytes)
+    used = max(0, total - avail)
+    used_pct = (used * 100 // total) if total > 0 else 0
+    return f"{format_human_bytes(avail)} free / {format_human_bytes(total)} total ({used_pct}% used)"
+
+
+# --- Status Collection & Formatting ---
+
+
+def collect_vault_status(
+    vault_name_or_path: str | Path | None = None,
+    *,
+    backend: SystemBackend | None = None,
+    conf_dir: Path | None = None,
+    pool_dir: Path | None = None,
+    state_dir: Path | None = None,
+    log_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Collect structured status metadata for a single Pelago vault."""
+    active_backend = backend if backend is not None else get_backend()
+    cdir = conf_dir if conf_dir is not None else get_conf_dir()
+    pdir = pool_dir if pool_dir is not None else get_pool_dir()
+    sdir = state_dir if state_dir is not None else get_state_dir()
+    ldir = log_dir if log_dir is not None else get_log_dir()
+
+    vcfg = load_vault_config(vault_name_or_path, conf_dir=cdir, pool_dir=pdir)
+    create_policy = derive_create_policy(vcfg)
+    now_ep = active_backend.now_epoch()
+
+    pool_vaults: list[VaultConfig] = [vcfg]
+    role_info: dict[str, Any] | None = None
+    reap_info: dict[str, Any] = {
+        "total_bytes": 0,
+        "by_disk": {},
+        "reapable_vaults": [],
+        "total_files": 0,
+    }
+    reap_warning = ""
+
+    if vcfg.pool:
+        pool_vaults = _load_pool_vault_configs(vcfg.pool, conf_dir=cdir, pool_dir=pdir)
+        if not any(v.name == vcfg.name for v in pool_vaults):
+            pool_vaults.append(vcfg)
+        role = resolve_vault_role(vcfg, pool_vaults)
+        role_info = {
+            "configured_scope": vcfg.rebalance.scope.value,
+            "effective_scope": role.effective_scope,
+            "primary_vault": role.primary_vault,
+            "primary_strategy": role.primary_strategy.value,
+            "conflict_reason": role.conflict_reason,
+        }
+        if any(v.storage.replication < 0 for v in pool_vaults):
+            reap_snap = scan_pool_snapshot(
+                vcfg.pool_config if vcfg.pool_config is not None else pool_vaults,
+                active_backend,
+                vaults=pool_vaults,
+                pool_name=vcfg.pool,
+                scan_units=True,
+            )
+            reap_info, _ = _pool_reap_stats_summary(vcfg.pool, pool_vaults, reap_snap)
+        with PoolStateDB(vcfg.pool, state_dir=sdir, readonly=True) as pdb:
+            cnt = pdb.count_reap_events()
+            if cnt > 0:
+                tot_b = pdb.total_reaped_bytes()
+                last_ev = pdb.last_reap_event()
+                last_ts = (
+                    datetime.fromtimestamp(last_ev.timestamp).strftime("%Y-%m-%d %H:%M:%S")
+                    if last_ev is not None
+                    else ""
+                )
+                reap_warning = (
+                    f"Autonomous reap has reclaimed {cnt} unit(s) ({format_bytes(tot_b)}) "
+                    f"in pool '{vcfg.pool}' (last: {last_ts}; db: {pdb.db_path})"
+                )
+
+    raw_vault_free_bytes = 0
+    vault_mounted = _is_vault_mounted(vcfg.mount, active_backend)
+    mount_stats: dict[str, Any] | None = None
+    active_branches = ""
+    if vault_mounted:
+        try:
+            st = active_backend.statvfs_info(vcfg.mount)
+            raw_vault_free_bytes = st.avail_bytes
+            mount_stats = {
+                "total_bytes": st.total_bytes,
+                "free_bytes": st.free_bytes,
+                "avail_bytes": st.avail_bytes,
+                "used_pct": round(st.used_pct, 2),
+            }
+        except OSError:
+            pass
+        active_branches = _get_live_mergerfs_branches(vcfg.mount, active_backend)
+    else:
+        for dpath, _ in _disk_dirs_for_config(
+            vcfg.disk_mount_base,
+            vcfg.pool_config.disks if vcfg.pool_config is not None else vcfg.disks,
+        ):
+            if active_backend.is_mounted(dpath):
+                try:
+                    st = active_backend.statvfs_info(
+                        dpath, fallback_root=os.path.join(dpath, vcfg.branch_subdir)
+                    )
+                    raw_vault_free_bytes += st.avail_bytes
+                except OSError:
+                    pass
+
+    reap_total_b = int(reap_info["total_bytes"])
+    eff_free_bytes = (
+        raw_vault_free_bytes + reap_total_b
+        if vcfg.storage.replication >= 1 and reap_total_b > 0
+        else raw_vault_free_bytes
+    )
+
+    with VaultStateDB(vcfg.name, state_dir=sdir, readonly=True, log_dir=ldir) as vdb:
+        mir_states = {m.dest_path: m for m in vdb.get_mirror_states()}
+        cat_entries = vdb.list_catalog_entries()
+        log_sil = vdb.get_log_silence("reconcile")
+        xfers = vdb.get_active_transfers(include_stale=False)
+
+    mirrors_out: list[dict[str, Any]] = []
+    for ms in vcfg.resolved_mirrors:
+        mroot = ms.root_path or ms.path
+        if FileLock.is_path_locked(mirror_lock_path(ms.path)):
+            m_state = "SYNCING"
+        else:
+            m_state = verify_mirror_target(
+                mroot, ms.path, ms.mirror_id, ms.require_mount, backend=active_backend
+            )
+        rec = mir_states.get(ms.path)
+        sync_age: int | None = None
+        stale_warn = False
+        if rec is not None and rec.last_ok > 0:
+            sync_age = max(0, int(now_ep - rec.last_ok))
+            if (
+                m_state == "OFFLINE"
+                and ms.transient
+                and ms.stale_after_seconds > 0
+                and sync_age >= ms.stale_after_seconds
+            ):
+                stale_warn = True
+        mirrors_out.append(
+            {
+                "path": safe_display(ms.path),
+                "root_path": safe_display(mroot),
+                "scope": ms.scope,
+                "mode": ms.mode.value,
+                "transient": ms.transient,
+                "state": m_state,
+                "sync_status": rec.status if rec is not None else "",
+                "last_ok": rec.last_ok if rec is not None else 0.0,
+                "sync_age_seconds": sync_age,
+                "stale": stale_warn,
+                "pending_units": rec.pending_units if rec is not None else 0,
+                "pending_bytes": rec.pending_bytes if rec is not None else 0,
+                "last_err": rec.last_err if rec is not None else "",
+            }
+        )
+
+    pool_mirrors_skipped = bool(
+        vcfg.pool_config is not None
+        and vcfg.pool_config.mirrors
+        and not vcfg.resolved_mirrors
+    )
+
+    specs = resolve_vault_branch_specs(vcfg, active_backend)
+    stage_set = {s.path.rstrip("/") for s in vcfg.resolved_staging}
+    rw_cnt = sum(1 for bp, md in specs if md == "RW" and bp.rstrip("/") not in stage_set)
+    ro_cnt = sum(1 for bp, md in specs if md == "RO" and bp.rstrip("/") not in stage_set)
+    eff_r = min(max(1, vcfg.storage.replication), max(1, rw_cnt + ro_cnt))
+
+    cat_by_root: dict[str, dict[str, Any]] = {}
+    for ce in cat_entries:
+        cat_by_root.setdefault(ce.stage_root.rstrip("/"), {})[ce.rel_path] = ce
+
+    staging_out: list[dict[str, Any]] = []
+    zfs_tips: list[str] = []
+    for st_spec in vcfg.resolved_staging:
+        sd = st_spec.path
+        warm_on = bool(vcfg.warm_retention_active and st_spec.ttl_seconds > 0)
+        warm_cnt = 0
+        warm_bytes = 0
+        pend_cnt = 0
+        pend_bytes = 0
+        if warm_on and os.path.isdir(sd):
+            root_cat = cat_by_root.get(sd.rstrip("/"), {})
+            for fi in scan_files_in_root(sd, colocate=vcfg.colocate):
+                cat_entry = root_cat.get(fi.rel_path)
+                if (
+                    cat_entry is not None
+                    and cat_entry.matches_file(fi.size_bytes, fi.mtime_ns)
+                    and len(cat_entry.disks) >= eff_r
+                ):
+                    warm_cnt += 1
+                    warm_bytes += fi.size_bytes
+                else:
+                    pend_cnt += 1
+                    pend_bytes += fi.size_bytes
+        staging_out.append(
+            {
+                "path": safe_display(sd),
+                "scope": st_spec.scope,
+                "ttl_seconds": st_spec.ttl_seconds,
+                "warm": warm_on,
+                "high_water_pct": (
+                    st_spec.high_water_pct
+                    if st_spec.high_water_pct is not None
+                    else vcfg.staging.high_water_pct
+                ),
+                "low_water_pct": (
+                    st_spec.low_water_pct
+                    if st_spec.low_water_pct is not None
+                    else vcfg.staging.low_water_pct
+                ),
+                "min_free_bytes": (
+                    st_spec.min_free_bytes
+                    if st_spec.min_free_bytes is not None
+                    else vcfg.effective_min_free_bytes
+                ),
+                "backfill_age_seconds": st_spec.backfill_age_seconds or 0,
+                "backfill_max_pct": (
+                    st_spec.backfill_max_pct
+                    if st_spec.backfill_max_pct is not None
+                    else vcfg.staging.backfill_max_pct
+                ),
+                "warm_files": warm_cnt,
+                "warm_bytes": warm_bytes,
+                "pending_files": pend_cnt,
+                "pending_bytes": pend_bytes,
+            }
+        )
+        zfs_tips.extend(check_staging_zfs_tuning(sd, backend=active_backend))
+
+    pool_staging_skipped = bool(
+        vcfg.pool_config is not None
+        and vcfg.pool_config.staging
+        and not vcfg.resolved_staging
+    )
+
+    disks_cfg = vcfg.pool_config.disks if vcfg.pool_config is not None else vcfg.disks
+    reap_by_disk: dict[str, int] = reap_info["by_disk"]
+    drives_out: list[dict[str, Any]] = []
+    orphan_transfers: list[dict[str, Any]] = []
+    for dpath, dspec in _disk_dirs_for_config(vcfg.disk_mount_base, disks_cfg):
+        dname = os.path.basename(dpath)
+        online = active_backend.is_mounted(dpath)
+        br_path = os.path.join(dpath, vcfg.branch_subdir)
+        if online:
+            fcnt, fbytes = branch_file_stats(br_path) if os.path.isdir(br_path) else (0, 0)
+            try:
+                dfs = active_backend.statvfs_info(dpath, fallback_root=br_path)
+                tot_b, av_b = dfs.total_bytes, dfs.avail_bytes
+            except OSError:
+                tot_b, av_b = 0, 0
+            d_reap = reap_by_disk.get(dpath, 0)
+            drives_out.append(
+                {
+                    "name": dname,
+                    "path": safe_display(dpath),
+                    "state": dspec.state.value if dspec is not None else "normal",
+                    "online": True,
+                    "file_count": fcnt,
+                    "file_bytes": fbytes,
+                    "total_bytes": tot_b,
+                    "avail_bytes": av_b,
+                    "reapable_bytes": d_reap,
+                }
+            )
+            if os.path.isdir(br_path):
+                try:
+                    with os.scandir(br_path) as it:
+                        for ent in it:
+                            if ent.name.startswith(".rebalance."):
+                                orphan_transfers.append(
+                                    {"path": safe_display(ent.path), "kind": "dir"}
+                                )
+                except OSError:
+                    pass
+        else:
+            drives_out.append(
+                {
+                    "name": dname,
+                    "path": safe_display(dpath),
+                    "state": dspec.state.value if dspec is not None else "normal",
+                    "online": False,
+                }
+            )
+
+    mig_out: list[dict[str, Any]] = []
+    for ms_src in vcfg.migration_sources:
+        present = os.path.isdir(ms_src.path)
+        ucnt = len(scan_branch_units(ms_src.path, vcfg.colocate)) if present else 0
+        mig_out.append(
+            {
+                "path": safe_display(ms_src.path),
+                "streams": ms_src.streams,
+                "present": present,
+                "eligible_units": ucnt,
+            }
+        )
+
+    tmr_unit, svc_unit = _reconcile_unit_names(vcfg)
+    tmr_active = _systemctl_is_active(tmr_unit, active_backend)
+    svc_active = _systemctl_is_active(svc_unit, active_backend)
+
+    log_path = ldir / f"{vcfg.name}.log"
+    if not log_path.is_file():
+        legacy_log = sdir / vcfg.name / "rebalance.log"
+        if legacy_log.is_file():
+            log_path = legacy_log
+    recent_log_tail: list[str] = []
+    if svc_active in ("active", "activating") and log_path.is_file():
+        try:
+            recent_log_tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-4:]
+        except OSError:
+            pass
+
+    mig_svc = f"pelago-migrate-{vcfg.name}.service"
+    mig_svc_active = _systemctl_is_active(mig_svc, active_backend)
+    active_mig_xfers = [x for x in xfers if x.kind.value == "migrate"]
+
+    return {
+        "vault": vcfg.name,
+        "mount": safe_display(vcfg.mount),
+        "conf_path": safe_display(vcfg.conf_path),
+        "pool": vcfg.pool,
+        "pool_conf_path": safe_display(vcfg.pool_config.conf_path) if vcfg.pool_config else "",
+        "priority": vcfg.rebalance.priority,
+        "role": role_info,
+        "strategy": vcfg.storage.balance_strategy.value,
+        "cache_mode": vcfg.storage.cache_mode.value,
+        "drop_cache_on_close": vcfg.storage.drop_cache_on_close,
+        "create_policy": create_policy,
+        "colocate": {
+            "depth": vcfg.colocate.depth,
+            "rules": [{"prefix": p, "depth": d} for p, d in vcfg.colocate.rules],
+        },
+        "replication": vcfg.storage.replication,
+        "raw_free_bytes": raw_vault_free_bytes,
+        "effective_free_bytes": eff_free_bytes,
+        "reapable": reap_info,
+        "reap_warning": reap_warning,
+        "seeds": [safe_display(s.path) for s in vcfg.mirrors.seeds],
+        "mirrors": mirrors_out,
+        "pool_mirrors_skipped": pool_mirrors_skipped,
+        "staging": staging_out,
+        "pool_staging_skipped": pool_staging_skipped,
+        "zfs_tips": zfs_tips,
+        "mounted": vault_mounted,
+        "mount_stats": mount_stats,
+        "active_branches": safe_display(active_branches),
+        "disk_mount_base": safe_display(vcfg.disk_mount_base),
+        "drives": drives_out,
+        "migration_sources": mig_out,
+        "reconciler": {
+            "timer_unit": tmr_unit,
+            "timer_state": tmr_active,
+            "service_unit": svc_unit,
+            "service_state": svc_active,
+            "threshold_gib": vcfg.rebalance.threshold_gib,
+            "log_silence": (
+                {
+                    "silenced": log_sil.silenced,
+                    "tag": log_sil.tag,
+                    "suppressed_count": log_sil.suppressed_count,
+                }
+                if log_sil is not None
+                else None
+            ),
+            "active_transfers": [
+                {
+                    "transfer_id": x.transfer_id,
+                    "kind": x.kind.value,
+                    "src_label": x.src_label,
+                    "dst_label": x.dst_label,
+                    "rel_path": safe_display(x.rel_path),
+                    "total_bytes": x.total_bytes,
+                    "bytes_done": x.bytes_done,
+                    "pid": x.pid,
+                }
+                for x in xfers
+            ],
+            "orphan_transfers": orphan_transfers,
+            "recent_log_tail": recent_log_tail,
+        },
+        "active_migration": {
+            "running": mig_svc_active in ("active", "activating") or bool(active_mig_xfers),
+            "service_unit": mig_svc,
+            "service_state": mig_svc_active,
+            "transfers": len(active_mig_xfers),
+        },
+    }
+
+
+def _format_vault_status_text(st: dict[str, Any]) -> str:
+    lines: list[str] = []
+    lines.append(f"=== Pelago Vault: {st['vault']} ({st['mount']}) ===")
+    lines.append(f"Config     : {st['conf_path']}")
+    if st["pool"]:
+        lines.append(f"Disk Pool  : {st['pool']} ({st['pool_conf_path']})")
+        role = st["role"]
+        if role is not None:
+            lines.append(
+                f"Priority   : {st['priority']} (scope: {role['configured_scope']} -> "
+                f"{role['effective_scope']}; pool primary: {role['primary_vault']})"
+            )
+    lines.append(
+        f"Strategy   : {st['strategy']} (cache: {st['cache_mode']}, create: {st['create_policy']})"
+    )
+    drop_num = 1 if st["drop_cache_on_close"] else 0
+    lines.append(f"Cache      : {st['cache_mode']} (drop-on-close={drop_num})")
+    rules = st["colocate"]["rules"]
+    rules_desc = " ".join(f"{r['prefix']}:{r['depth']}" for r in rules) if rules else "none"
+    lines.append(f"Split-level: depth={st['colocate']['depth']} (rules: {rules_desc})")
+    lines.append(f"Replication: {st['replication']}")
+
+    reap = st["reapable"]
+    reap_b = int(reap["total_bytes"])
+    reap_files = int(reap["total_files"])
+    reap_vaults = " ".join(reap["reapable_vaults"])
+    if st["replication"] >= 1 and reap_b > 0:
+        lines.append(
+            f"Eff. Free  : {format_human_bytes(st['effective_free_bytes'])} "
+            f"({format_human_bytes(st['raw_free_bytes'])} raw free + "
+            f"{format_human_bytes(reap_b)} reapable across {reap_files} files in {reap_vaults})"
+        )
+    elif st["replication"] < 0 and reap_b > 0:
+        lines.append(
+            f"Reapable   : {format_human_bytes(reap_b)} across {reap_files} files "
+            "(reclaimable by REPLICATION>=1 vaults)"
+        )
+    if st["reap_warning"]:
+        lines.append(f"WARNING    : {st['reap_warning']}")
+
+    if st["seeds"]:
+        lines.append(f"Seed Paths : {' '.join(st['seeds'])}")
+
+    if st["mirrors"]:
+        for idx, m in enumerate(st["mirrors"]):
+            parts: list[str] = [str(m["state"]), str(m["scope"]), f"mode={m['mode']}"]
+            if m["transient"]:
+                parts.append("transient")
+            if m["state"] == "ONLINE" and m["sync_status"] in (
+                "DEGRADED-HOLD",
+                "PARTIAL",
+                "ERROR",
+                "SYNCED",
+            ):
+                parts.append(str(m["sync_status"]))
+            if m["sync_age_seconds"] is not None:
+                parts.append(f"last: {format_duration(int(m['sync_age_seconds']))} ago")
+                if m["stale"]:
+                    parts.append("STALE")
+            else:
+                parts.append("never synced")
+            if m["pending_units"] > 0:
+                parts.append(
+                    f"pending: {m['pending_units']} ({format_human_bytes(int(m['pending_bytes']))})"
+                )
+            if m["last_err"] and m["state"] != "OFFLINE":
+                parts.append(str(m["last_err"]))
+            if m["state"] == "SYNCING":
+                parts.append("DO NOT DISCONNECT")
+            elif (
+                m["state"] == "ONLINE"
+                and m["sync_status"] == "SYNCED"
+                and m["pending_units"] == 0
+            ):
+                parts.append("safe to disconnect")
+            badge = ", ".join(parts)
+            prefix = "Mirrors    : " if idx == 0 else "             "
+            lines.append(f"{prefix}{m['path']} [{badge}]")
+    elif st["pool_mirrors_skipped"]:
+        lines.append(
+            "Mirrors    : skipped (pool mirrors default to REPLICATION>=1; set use_pool_mirror = \"true\" to opt in)"
+        )
+
+    if st["staging"]:
+        for idx, s in enumerate(st["staging"]):
+            warm_str = "on" if s["warm"] else "off"
+            desc = (
+                f"ttl={s['ttl_seconds']}s, warm={warm_str}, "
+                f"hw={s['high_water_pct']}%/lw={s['low_water_pct']}%, "
+                f"minfree={format_human_bytes(int(s['min_free_bytes']))}"
+            )
+            if s["warm"] and s["backfill_age_seconds"] > 0:
+                desc += f", backfill={s['backfill_age_seconds']}s @ <={s['backfill_max_pct']}%"
+            if s["warm"]:
+                desc += (
+                    f" | warm={s['warm_files']} ({format_human_bytes(int(s['warm_bytes']))}), "
+                    f"pending={s['pending_files']} ({format_human_bytes(int(s['pending_bytes']))})"
+                )
+            prefix = "Staging    : " if idx == 0 else "             "
+            lines.append(f"{prefix}{s['path']} ({desc})")
+        lines.extend(st["zfs_tips"])
+    elif st["pool_staging_skipped"]:
+        lines.append(
+            "Staging    : skipped (pool staging defaults to REPLICATION<=1; set use_pool_staging = \"true\" to opt in)"
+        )
+
+    if st["mounted"]:
+        if st["mount_stats"] is not None:
+            ms = st["mount_stats"]
+            lines.append(
+                f"Mount      : {st['mount']} ({format_human_bytes(ms['avail_bytes'])} free / "
+                f"{format_human_bytes(ms['total_bytes'])} total, {ms['used_pct']:.1f}% used)"
+            )
+        lines.append(f"Active mergerfs branches: {st['active_branches']}")
+    else:
+        lines.append(f"{st['mount']} is NOT currently mounted.")
+
+    lines.append("")
+    lines.append(f"=== Per-Drive Breakdown ({st['disk_mount_base']}) ===")
+    if not st["drives"]:
+        lines.append(
+            f"  (no disk mountpoints initialized yet — run 'sudo pelago setup {st['vault']}')"
+        )
+    else:
+        for drv in st["drives"]:
+            if drv["online"]:
+                tot_b = int(drv["total_bytes"])
+                av_b = int(drv["avail_bytes"])
+                used_pct = ((tot_b - av_b) * 100 // tot_b) if tot_b > 0 else 0
+                avail_str = (
+                    f"{format_human_bytes(av_b)} free / "
+                    f"{format_human_bytes(tot_b)} total ({used_pct}% used)"
+                )
+                d_reap = int(drv["reapable_bytes"])
+                if st["replication"] >= 1 and d_reap > 0:
+                    avail_str += (
+                        f" | eff: {format_human_bytes(av_b + d_reap)} free "
+                        f"(+{format_human_bytes(d_reap)} reapable)"
+                    )
+                lines.append(
+                    f"  {drv['name']:<8}: ONLINE  | {format_human_bytes(int(drv['file_bytes'])):>10} "
+                    f"({int(drv['file_count']):5d} files) | {avail_str}"
+                )
+            else:
+                lines.append(f"  {drv['name']:<8}: OFFLINE (unmounted)")
+
+    if st["migration_sources"]:
+        lines.append("")
+        lines.append("=== Migration Sources ===")
+        for src in st["migration_sources"]:
+            if src["present"]:
+                lines.append(f"  {src['path']}: {src['eligible_units']} eligible unit(s)")
+            else:
+                lines.append(f"  {src['path']}: (not present)")
+
+    rec = st["reconciler"]
+    lines.append("")
+    lines.append("=== Automatic Rebalancer ===")
+    lines.append(
+        f"  Timer ({rec['timer_unit']}): {rec['timer_state']} | "
+        f"Service: {rec['service_state']} (threshold: {rec['threshold_gib']} GiB)"
+    )
+    lsil = rec["log_silence"]
+    if lsil is not None and lsil["silenced"]:
+        tag = lsil["tag"] or "UNCHANGED"
+        lines.append(
+            f"  Log status : silenced (unchanged in {tag}; "
+            f"{lsil['suppressed_count']} suppressed pass(es))"
+        )
+    for x in rec["active_transfers"]:
+        pct = (x["bytes_done"] * 100 // x["total_bytes"]) if x["total_bytes"] > 0 else 0
+        lines.append(
+            f"  Active transfer: [{x['kind']}] {x['src_label']} -> {x['dst_label']} "
+            f"{x['rel_path']} ({pct}%, {format_human_bytes(x['bytes_done'])} / "
+            f"{format_human_bytes(x['total_bytes'])})"
+        )
+    for orph in rec["orphan_transfers"]:
+        lines.append(f"  Active transfer: {orph['path']}")
+    for tl in rec["recent_log_tail"]:
+        lines.append(f"  {tl}")
+
+    if st["active_migration"]["running"]:
+        lines.append("")
+        lines.append("=== Active Migration ===")
+        lines.append(
+            f"Unit '{st['active_migration']['service_unit']}' is "
+            f"{st['active_migration']['service_state']}."
+        )
+
+    return "\n".join(lines)
+
+
+def run_status_cli(
+    argv: Sequence[str],
+    *,
+    vault_name: str | None = None,
+    json_output: bool = False,
+    backend: SystemBackend | None = None,
+) -> int:
+    """CLI entrypoint for `pelago status`."""
+    vault_arg = vault_name or ""
+    show_all = False
+    use_json = json_output
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg in ("-h", "--help"):
+            print("Usage: pelago status [<vault> | --all] [--json]")
+            return 0
+        if arg in ("--all", "-a"):
+            show_all = True
+        elif arg == "--json":
+            use_json = True
+        elif arg in ("-v", "--vault"):
+            if idx + 1 >= len(argv) or not argv[idx + 1]:
+                print(f"ERROR: Option '{arg}' requires a vault name.", file=sys.stderr)
+                return 1
+            idx += 1
+            vault_arg = argv[idx]
+        elif arg.startswith("-"):
+            print(f"Unknown option for status: {arg}", file=sys.stderr)
+            return 1
+        else:
+            vault_arg = arg
+        idx += 1
+
+    active_backend = backend if backend is not None else get_backend()
+    has_env_conf = bool(os.environ.get("PELAGO_CONF", "").strip())
+
+    if (vault_arg or has_env_conf) and not show_all:
+        try:
+            st = collect_vault_status(vault_arg or None, backend=active_backend)
+        except FileNotFoundError as exc:
+            print(f"ERROR: Configuration file not found: {exc.filename or vault_arg}", file=sys.stderr)
+            return 1
+        except ConfigError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        if use_json:
+            print(json.dumps(st, indent=2))
+        else:
+            print(_format_vault_status_text(st))
+        return 0
+
+    cdir = get_conf_dir()
+    vaults = list_vaults(cdir)
+    if not vaults:
+        if use_json:
+            print(json.dumps({"vaults": []}, indent=2))
+        else:
+            print(f"No Pelago vaults configured in {cdir}.")
+            print(f"Available presets: {' '.join(list_presets())}")
+            print("Initialize a vault with: sudo pelago init <vault> --preset <preset>")
+        return 0
+
+    statuses: list[dict[str, Any]] = []
+    for idx_v, vname in enumerate(vaults):
+        try:
+            st = collect_vault_status(vname, backend=active_backend)
+        except (ConfigError, FileNotFoundError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        statuses.append(st)
+        if not use_json:
+            if idx_v > 0:
+                print("\n" + "-" * 66)
+            print(_format_vault_status_text(st))
+
+    if use_json:
+        print(json.dumps({"vaults": statuses}, indent=2))
+    return 0
+
+
+# --- Init ---
+
+
+def _subst_placeholders(obj: Any, mapping: dict[str, str]) -> Any:
+    if isinstance(obj, str):
+        out = obj
+        for k, v in mapping.items():
+            out = out.replace(k, v)
+        return out
+    if isinstance(obj, list):
+        return [_subst_placeholders(item, mapping) for item in obj]
+    if isinstance(obj, dict):
+        return {k: _subst_placeholders(v, mapping) for k, v in obj.items()}
+    return obj
+
+
+def _print_init_usage() -> None:
+    print(
+        """Usage: sudo pelago init <vault> [options]
+
+Creates a multi-vault configuration file at /etc/pelago/vaults.d/<vault>.toml
+from a workload preset.
+
+Options:
+  --preset <name>          Workload preset (default: general; see --list-presets)
+  --pool <name>            Share backing drives from /etc/pelago/pools.d/<pool>.toml
+  --mount <path>           Unified mergerfs mountpoint (default: /mnt/<vault>)
+  --disks-base <path>      Per-disk mount base directory for auto-created pool
+  --branch-subdir <path>   Subdirectory on each pool disk for this vault
+  --user <username>        Vault owner user (default: invoking user)
+  --strategy <name>        Balancing strategy (equal-free, equal-used-pct, equal-used, pack)
+  --colocate-depth <N>     Override default colocate.depth (0, 1, 2, 3, ...)
+  --replication <N>        Per-vault unit replication count (default: 1, >= -1; -1 = reapable)
+  --priority <N>           Pool rebalance priority (default: 50; higher wins pool conflicts)
+  --rebalance-scope <mode> Strategy conflict scope (auto, pool, vault, yield; default: auto)
+  --force                  Overwrite existing <vault>.toml if present
+  --list-presets           List installed presets and exit
+  --help, -h               Show this help text"""
+    )
+
+
+def run_init_cli(
+    argv: Sequence[str],
+    *,
+    vault_name: str | None = None,
+    simulate: bool = False,
+) -> int:
+    """CLI entrypoint for `pelago init`."""
+    vname = vault_name or ""
+    preset = "general"
+    custom_pool = ""
+    custom_mount = ""
+    custom_disks_base = ""
+    custom_branch_subdir = ""
+    custom_user = ""
+    custom_strategy = ""
+    custom_depth: int | None = None
+    custom_replication: int | None = None
+    custom_priority: int | None = None
+    custom_scope = ""
+    force = False
+
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg in ("-h", "--help"):
+            _print_init_usage()
+            return 0
+        if arg == "--list-presets":
+            for p in list_presets():
+                print(p)
+            return 0
+        if arg in ("-v", "--vault"):
+            if idx + 1 >= len(argv) or not argv[idx + 1]:
+                print(f"ERROR: Option '{arg}' requires a vault name.", file=sys.stderr)
+                return 1
+            idx += 1
+            vname = argv[idx]
+        elif arg in ("--preset", "-p"):
+            if idx + 1 >= len(argv) or not argv[idx + 1]:
+                print(f"ERROR: Option '{arg}' requires a preset name.", file=sys.stderr)
+                return 1
+            idx += 1
+            preset = argv[idx]
+        elif arg == "--pool":
+            if idx + 1 >= len(argv) or not argv[idx + 1]:
+                print("ERROR: Option '--pool' requires a pool name.", file=sys.stderr)
+                return 1
+            idx += 1
+            custom_pool = argv[idx]
+        elif arg in ("--mount", "-m"):
+            if idx + 1 >= len(argv) or not argv[idx + 1]:
+                print(f"ERROR: Option '{arg}' requires a mount path.", file=sys.stderr)
+                return 1
+            idx += 1
+            custom_mount = argv[idx]
+        elif arg == "--disks-base":
+            if idx + 1 >= len(argv) or not argv[idx + 1]:
+                print("ERROR: Option '--disks-base' requires a directory path.", file=sys.stderr)
+                return 1
+            idx += 1
+            custom_disks_base = argv[idx]
+        elif arg == "--branch-subdir":
+            if idx + 1 >= len(argv) or not argv[idx + 1]:
+                print("ERROR: Option '--branch-subdir' requires a relative path.", file=sys.stderr)
+                return 1
+            idx += 1
+            custom_branch_subdir = argv[idx]
+        elif arg in ("--user", "-u"):
+            if idx + 1 >= len(argv) or not argv[idx + 1]:
+                print(f"ERROR: Option '{arg}' requires a username.", file=sys.stderr)
+                return 1
+            idx += 1
+            custom_user = argv[idx]
+        elif arg in ("--strategy", "-s"):
+            if idx + 1 >= len(argv) or not argv[idx + 1]:
+                print(f"ERROR: Option '{arg}' requires a strategy name.", file=sys.stderr)
+                return 1
+            idx += 1
+            custom_strategy = argv[idx]
+        elif arg == "--colocate-depth":
+            if idx + 1 >= len(argv) or not argv[idx + 1]:
+                print("ERROR: Option '--colocate-depth' requires a depth integer.", file=sys.stderr)
+                return 1
+            idx += 1
+            try:
+                custom_depth = int(argv[idx])
+                if custom_depth < 0:
+                    raise ValueError
+            except ValueError:
+                print(
+                    f"ERROR: --colocate-depth must be a non-negative integer (got '{argv[idx]}').",
+                    file=sys.stderr,
+                )
+                return 1
+        elif arg == "--replication":
+            if idx + 1 >= len(argv) or not argv[idx + 1]:
+                print("ERROR: Option '--replication' requires an integer >= -1.", file=sys.stderr)
+                return 1
+            idx += 1
+            try:
+                custom_replication = int(argv[idx])
+                if custom_replication < -1:
+                    raise ValueError
+            except ValueError:
+                print(
+                    f"ERROR: --replication must be an integer >= -1 (got '{argv[idx]}').",
+                    file=sys.stderr,
+                )
+                return 1
+        elif arg == "--priority":
+            if idx + 1 >= len(argv) or not argv[idx + 1]:
+                print("ERROR: Option '--priority' requires a non-negative integer.", file=sys.stderr)
+                return 1
+            idx += 1
+            try:
+                custom_priority = int(argv[idx])
+                if custom_priority < 0:
+                    raise ValueError
+            except ValueError:
+                print(
+                    f"ERROR: --priority must be a non-negative integer (got '{argv[idx]}').",
+                    file=sys.stderr,
+                )
+                return 1
+        elif arg == "--rebalance-scope":
+            if idx + 1 >= len(argv) or not argv[idx + 1]:
+                print(
+                    "ERROR: Option '--rebalance-scope' requires a scope (auto, pool, vault, yield).",
+                    file=sys.stderr,
+                )
+                return 1
+            idx += 1
+            custom_scope = argv[idx]
+        elif arg in ("--force", "-f"):
+            force = True
+        elif arg.startswith("-"):
+            print(f"Unknown option for init: {arg}", file=sys.stderr)
+            _print_init_usage()
+            return 1
+        elif not vname:
+            vname = arg
+        else:
+            print(f"Unexpected argument: {arg}", file=sys.stderr)
+            _print_init_usage()
+            return 1
+        idx += 1
+
+    if not vname:
+        _print_init_usage()
+        return 1
+
+    try:
+        validate_name(vname)
+    except ValueError:
+        print(
+            f"ERROR: Invalid vault name '{vname}' (use letters, digits, '_' or '-').",
+            file=sys.stderr,
+        )
+        return 1
+
+    if custom_strategy:
+        try:
+            BalanceStrategy(custom_strategy)
+        except ValueError:
+            print(
+                "ERROR: --strategy must be one of: equal-free, equal-used-pct, equal-used, pack "
+                f"(got '{custom_strategy}').",
+                file=sys.stderr,
+            )
+            return 1
+
+    if custom_scope:
+        try:
+            RebalanceScope(custom_scope)
+        except ValueError:
+            print(
+                "ERROR: --rebalance-scope must be one of: auto, pool, vault, yield "
+                f"(got '{custom_scope}').",
+                file=sys.stderr,
+            )
+            return 1
+
+    preset_dir = get_share_dir() / "presets"
+    preset_toml = preset_dir / f"{preset}.toml"
+    preset_conf = preset_dir / f"{preset}.conf"
+    if not preset_toml.is_file() and not preset_conf.is_file():
+        print(
+            f"ERROR: Unknown preset '{preset}' (not found at {preset_toml}).",
+            file=sys.stderr,
+        )
+        print(f"Installed presets: {' '.join(list_presets())}", file=sys.stderr)
+        return 1
+
+    target_pool = custom_pool or vname
+    try:
+        validate_name(target_pool)
+    except ValueError:
+        print(
+            f"ERROR: Invalid pool name '{target_pool}' (use letters, digits, '_' or '-').",
+            file=sys.stderr,
+        )
+        return 1
+
+    cdir = get_conf_dir()
+    pdir = get_pool_dir()
+    pool_toml_path = pdir / f"{target_pool}.toml"
+    if custom_pool and not pool_toml_path.is_file():
+        print(
+            f"ERROR: Shared pool '{custom_pool}' not found at {pool_toml_path}.",
+            file=sys.stderr,
+        )
+        print(f"Guidance: Create it first with 'sudo pelago pool init {custom_pool}'.", file=sys.stderr)
+        return 1
+
+    target_conf = cdir / f"{vname}.toml"
+    if target_conf.exists() and not force:
+        print(
+            f"ERROR: {target_conf} already exists (pass --force to overwrite).",
+            file=sys.stderr,
+        )
+        return 1
+
+    if not simulate:
+        try:
+            cdir.mkdir(parents=True, exist_ok=True)
+            pdir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            print(f"ERROR: Cannot write to {cdir}. Run with sudo:", file=sys.stderr)
+            print(f"  sudo pelago init {vname} --preset {preset}", file=sys.stderr)
+            return 1
+        if not os.access(cdir, os.W_OK):
+            print(f"ERROR: Cannot write to {cdir}. Run with sudo:", file=sys.stderr)
+            print(f"  sudo pelago init {vname} --preset {preset}", file=sys.stderr)
+            return 1
+
+    v_user, v_group = _default_user_group(custom_user or None, None)
+    v_mount = custom_mount or f"/mnt/{vname}"
+    v_disks_base = custom_disks_base or f"/mnt/{target_pool}-disks"
+    placeholders = {
+        "@VAULT_NAME@": vname,
+        "@VAULT_USER@": v_user,
+        "@VAULT_GROUP@": v_group,
+        "@VAULT_MOUNT@": v_mount,
+        "@DISK_MOUNT_BASE@": v_disks_base,
+    }
+
+    try:
+        raw_text = preset_toml.read_text(encoding="utf-8")
+        raw_data = tomllib.loads(raw_text)
+        data = _subst_placeholders(raw_data, placeholders)
+        lbl_pref = str(data.get("disk_label_prefix") or f"pelago-{target_pool}-")
+        raw_mkfs = data.get("ext4_mkfs_args", ["-m", "0"])
+        if isinstance(raw_mkfs, str):
+            mkfs_tuple = tuple(raw_mkfs.split()) or ("-m", "0")
+        elif isinstance(raw_mkfs, list):
+            mkfs_tuple = tuple(str(x) for x in raw_mkfs) or ("-m", "0")
+        else:
+            mkfs_tuple = ("-m", "0")
+
+        for phys_key in ("disk_mount_base", "disk_label_prefix", "ext4_mkfs_args", "disks"):
+            data.pop(phys_key, None)
+
+        data["name"] = vname
+        data["pool"] = target_pool
+        data["user"] = v_user
+        data["group"] = v_group
+        data["mount"] = v_mount
+        if custom_branch_subdir:
+            data["branch_subdir"] = custom_branch_subdir
+        elif custom_pool:
+            data["branch_subdir"] = vname
+
+        if custom_strategy:
+            data.setdefault("storage", {})["balance_strategy"] = custom_strategy
+        if custom_replication is not None:
+            data.setdefault("storage", {})["replication"] = custom_replication
+        if custom_depth is not None:
+            data.setdefault("colocate", {})["depth"] = custom_depth
+        if custom_priority is not None:
+            data.setdefault("rebalance", {})["priority"] = custom_priority
+        if custom_scope:
+            data.setdefault("rebalance", {})["scope"] = custom_scope
+
+        if custom_pool:
+            pool_cfg = load_pool_config(custom_pool, pool_dir=pdir)
+        elif pool_toml_path.is_file() and not force:
+            pool_cfg = load_pool_config(target_pool, pool_dir=pdir)
+        else:
+            pool_cfg = PoolConfig(
+                name=target_pool,
+                disk_mount_base=normalize_abs_path(v_disks_base, label="disks-base"),
+                disk_label_prefix=lbl_pref,
+                ext4_mkfs_args=mkfs_tuple,
+                conf_path=str(pool_toml_path),
+            )
+
+        vault_cfg = _vault_from_dict(
+            data,
+            default_name=vname,
+            conf_path=str(target_conf),
+            pools={pool_cfg.name: pool_cfg},
+            pool_dir=pdir,
+            conf_dir=cdir,
+            check_siblings=True,
+        )
+    except (ConfigError, FileNotFoundError, tomllib.TOMLDecodeError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if simulate:
+        if not custom_pool and (not pool_toml_path.is_file() or force):
+            print(
+                f"[SIMULATE] Would create pool configuration: {pool_toml_path} "
+                f"(disk_mount_base={v_disks_base})"
+            )
+        print(
+            f"[SIMULATE] Would create vault configuration: {target_conf} "
+            f"(preset={preset}, pool={target_pool}, mount={v_mount}, user={v_user}:{v_group})"
+        )
+        return 0
+
+    if not custom_pool and (not pool_toml_path.is_file() or force):
+        save_pool_config(pool_cfg, path=pool_toml_path)
+    save_vault_config(vault_cfg, path=target_conf)
+
+    print(f"Created vault configuration: {target_conf} (preset: {preset}, pool: {target_pool})")
+    print("Next steps:")
+    if not custom_pool:
+        print(f"  1. Edit {pool_toml_path} and populate [[disks]] entries")
+        print(f"  2. Run: sudo pelago setup {vname}")
+    else:
+        print(f"  1. Ensure pool '{custom_pool}' drives are mounted (sudo pelago pool setup {custom_pool})")
+        print(f"  2. Run: sudo pelago setup {vname}")
+    return 0
+
+
+# --- Hot-add / Hot-remove ---
+
+
+def _parse_hotplug_args(action: str, argv: Sequence[str], *, vault_name: str | None) -> tuple[int, str, str]:
+    hot_vault = vault_name or ""
+    pos: list[str] = []
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg in ("-h", "--help"):
+            print(f"Usage: sudo pelago {action} [<vault>] <disk01|disk02|...>")
+            return 2, "", ""
+        if arg in ("-v", "--vault"):
+            if idx + 1 >= len(argv) or not argv[idx + 1]:
+                print(f"ERROR: Option '{arg}' requires a vault name.", file=sys.stderr)
+                return 1, "", ""
+            idx += 1
+            hot_vault = argv[idx]
+        elif arg.startswith("-"):
+            print(f"Unknown option: {arg}", file=sys.stderr)
+            return 1, "", ""
+        else:
+            pos.append(arg)
+        idx += 1
+
+    if len(pos) == 2:
+        if hot_vault:
+            print(f"Usage: sudo pelago {action} [<vault>] <disk01|disk02|...>", file=sys.stderr)
+            return 1, "", ""
+        hot_vault, raw_disk = pos
+    elif len(pos) == 1:
+        raw_disk = pos[0]
+    else:
+        print(f"Usage: sudo pelago {action} [<vault>] <disk01|disk02|...>", file=sys.stderr)
+        return 1, "", ""
+
+    disk = _validate_disk_arg(raw_disk)
+    if disk is None:
+        return 1, "", ""
+    return 0, hot_vault, disk
+
+
+def _lock_if_empty_unmounted(mount_dir: str, backend: SystemBackend) -> None:
+    """Restore immutable bit (+i) on an empty, unmounted disk mountpoint."""
+    if not backend.is_mounted(mount_dir) and os.path.isdir(mount_dir) and not any(os.scandir(mount_dir)):
+        backend.run_command(["chattr", "+i", mount_dir])
+
+
+def _hot_remove_vault_disk(
+    vcfg: VaultConfig,
+    disk: str,
+    *,
+    simulate: bool,
+    backend: SystemBackend,
+) -> int:
+    mount_dir = os.path.join(vcfg.disk_mount_base, disk)
+    branch = os.path.join(mount_dir, vcfg.branch_subdir)
+    if _is_vault_mounted(vcfg.mount, backend):
+        cur = _get_live_mergerfs_branches(vcfg.mount, backend)
+        cur_paths = {item.split("=", 1)[0].rstrip("/") for item in cur.split(":") if item}
+        if branch.rstrip("/") in cur_paths:
+            if simulate:
+                print(f"[SIMULATE] Would remove branch {branch} live from {vcfg.mount}")
+            else:
+                print(f"Removing branch {branch} live from {vcfg.mount}...")
+                backend.setxattr(
+                    os.path.join(vcfg.mount, ".mergerfs"),
+                    "user.mergerfs.branches",
+                    f"-{branch}",
+                )
+
+    still_in_use_by: list[str] = []
+    if vcfg.pool:
+        for sib in _load_pool_vault_configs(vcfg.pool):
+            if sib.name == vcfg.name:
+                continue
+            if _is_vault_mounted(sib.mount, backend):
+                sib_branches = _get_live_mergerfs_branches(sib.mount, backend)
+                sib_paths = [item.split("=", 1)[0].rstrip("/") for item in sib_branches.split(":") if item]
+                if any(p.startswith(mount_dir.rstrip("/") + "/") for p in sib_paths):
+                    still_in_use_by.append(sib.name)
+
+    if still_in_use_by:
+        print(f"Detached vault '{vcfg.name}' from {disk}.")
+        print(
+            f"Note: {mount_dir} remains mounted because sibling vault(s) "
+            f"[{' '.join(still_in_use_by)}] still use it."
+        )
+        print("To unmount and physically remove this disk across all vaults, run:")
+        print(f"  sudo pelago pool hot-remove {vcfg.pool} {disk}")
+        return 0
+
+    unit = systemd_escape_mount(mount_dir)
+    if simulate:
+        print(f"[SIMULATE] Would stop {unit} / unmount {mount_dir} and mark immutable if empty.")
+        return 0
+
+    res = backend.systemctl(["stop", unit])
+    if res.returncode != 0:
+        backend.run_command(["umount", "-l", mount_dir])
+    _lock_if_empty_unmounted(mount_dir, backend)
+    print(f"Disk {disk} safely detached from '{vcfg.name}' and unmounted.")
+    return 0
+
+
+def _hot_add_vault_disk(
+    vcfg: VaultConfig,
+    disk: str,
+    *,
+    simulate: bool,
+    backend: SystemBackend,
+) -> int:
+    mount_dir = os.path.join(vcfg.disk_mount_base, disk)
+    branch = os.path.join(mount_dir, vcfg.branch_subdir)
+    unit = systemd_escape_mount(mount_dir)
+    if simulate:
+        print(
+            f"[SIMULATE] Would start {unit} (mount {mount_dir}), ensure {branch} "
+            f"({vcfg.user}:{vcfg.group}), attach +>{branch} to {vcfg.mount}, and sync spanning dirs."
+        )
+        return 0
+
+    backend.systemctl(["start", unit], check=True)
+    if not backend.is_mounted(mount_dir):
+        print(
+            f"ERROR: {mount_dir} failed to mount; refusing to attach unmounted directory to {vcfg.mount}.",
+            file=sys.stderr,
+        )
+        return 1
+
+    backend.mkdir(branch, mode=0o775, parents=True, exist_ok=True)
+    if os.geteuid() == 0:
+        try:
+            uid = pwd.getpwnam(vcfg.user).pw_uid
+            gid = grp.getgrnam(vcfg.group).gr_gid
+            if not vcfg.pool:
+                os.chown(mount_dir, uid, gid)
+            os.chown(branch, uid, gid)
+        except KeyError:
+            pass
+    os.chmod(branch, 0o775)
+
+    if _is_vault_mounted(vcfg.mount, backend):
+        cur = _get_live_mergerfs_branches(vcfg.mount, backend)
+        cur_paths = {item.split("=", 1)[0].rstrip("/") for item in cur.split(":") if item}
+        if branch.rstrip("/") not in cur_paths:
+            print(f"Adding branch {branch} live to {vcfg.mount}...")
+            backend.setxattr(
+                os.path.join(vcfg.mount, ".mergerfs"),
+                "user.mergerfs.branches",
+                f"+>{branch}",
+            )
+        else:
+            print(f"Branch {branch} is already attached to {vcfg.mount}.")
+
+    sync_spanning_dirs(vcfg, backend=backend)
+    print(f"Disk {disk} online in '{vcfg.name}'!")
+    return 0
+
+
+def run_hot_remove_cli(
+    argv: Sequence[str],
+    *,
+    vault_name: str | None = None,
+    simulate: bool = False,
+    backend: SystemBackend | None = None,
+) -> int:
+    """CLI entrypoint for `pelago hot-remove`."""
+    rc, hot_vault, disk = _parse_hotplug_args("hot-remove", argv, vault_name=vault_name)
+    if rc == 2:
+        return 0
+    if rc != 0:
+        return rc
+
+    active_backend = backend if backend is not None else get_backend(simulate=simulate)
+    is_sim = simulate or active_backend.is_simulate
+    if os.geteuid() != 0 and not is_sim and not active_backend.is_test_mode:
+        print("ERROR: Please run hot-remove with sudo.", file=sys.stderr)
+        return 1
+
+    try:
+        vcfg = load_vault_config(hot_vault or None)
+    except (ConfigError, FileNotFoundError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    return _hot_remove_vault_disk(vcfg, disk, simulate=is_sim, backend=active_backend)
+
+
+def run_hot_add_cli(
+    argv: Sequence[str],
+    *,
+    vault_name: str | None = None,
+    simulate: bool = False,
+    backend: SystemBackend | None = None,
+) -> int:
+    """CLI entrypoint for `pelago hot-add`."""
+    rc, hot_vault, disk = _parse_hotplug_args("hot-add", argv, vault_name=vault_name)
+    if rc == 2:
+        return 0
+    if rc != 0:
+        return rc
+
+    active_backend = backend if backend is not None else get_backend(simulate=simulate)
+    is_sim = simulate or active_backend.is_simulate
+    if os.geteuid() != 0 and not is_sim and not active_backend.is_test_mode:
+        print("ERROR: Please run hot-add with sudo.", file=sys.stderr)
+        return 1
+
+    try:
+        vcfg = load_vault_config(hot_vault or None)
+    except (ConfigError, FileNotFoundError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    return _hot_add_vault_disk(vcfg, disk, simulate=is_sim, backend=active_backend)
+
+
+# --- Pool Commands ---
+
+
+def _print_pool_usage() -> None:
+    print(
+        """Usage: pelago pool <subcommand> [args]
+
+Manage shared physical backing-drive pools (/etc/pelago/pools.d/<pool>.toml):
+  status [<pool> | --all] [--json] Show physical drives, mounts, and attached vaults
+  init <pool> [options]             Create /etc/pelago/pools.d/<pool>.toml
+  setup [<pool>]                    Format & mount pool drives (root:root 0755)
+  reconcile [<pool>] [options]      Run priority-ordered pool reconciliation pass
+  hot-add <pool> <diskXX>           Mount diskXX and attach branches to all vaults in <pool>
+  hot-remove <pool> <diskXX>        Detach diskXX from all vaults in <pool> and unmount
+  cordon <pool> <diskXX>            Mark diskXX =NC (no new writes; excluded from replicas)
+  uncordon <pool> <diskXX>          Restore diskXX to =RW (prunes excess replicas)
+  drain <pool> <diskXX>             Mark diskXX =RO and evacuate REPLICATION>=1 vaults
+  remove-disk <pool> <diskXX> [--skip-drain]
+                                    Non-blocking drain, unmount, and permanent pool removal
+  stage-add <pool> <path> [--ttl <dur>] [--min-free <size>] [--high-water <pct>] [--low-water <pct>] [--backfill-age <dur>] [--backfill-max-pct <pct>]
+                                    Attach or update a fast pool-wide staging path
+  stage-remove <pool> <path> [--skip-flush]
+                                    Flush and detach a pool-wide staging path
+  mirror-add <pool> <path> [options]
+                                    Attach a pool-wide outbound mirror
+  mirror-remove <pool> <path>       Detach a pool-wide outbound mirror without modifying files
+  import <vault> [<pool>]           Migrate standalone vault config to use pool"""
+    )
+
+
+def collect_pool_status(
+    pool_name_or_path: str | Path | None = None,
+    *,
+    backend: SystemBackend | None = None,
+    conf_dir: Path | None = None,
+    pool_dir: Path | None = None,
+    state_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Collect structured status metadata for a Pelago shared disk pool."""
+    active_backend = backend if backend is not None else get_backend()
+    cdir = conf_dir if conf_dir is not None else get_conf_dir()
+    pdir = pool_dir if pool_dir is not None else get_pool_dir()
+    sdir = state_dir if state_dir is not None else get_state_dir()
+
+    pcfg = load_pool_config(pool_name_or_path, pool_dir=pdir)
+    pool_vaults = _load_pool_vault_configs(pcfg.name, conf_dir=cdir, pool_dir=pdir)
+    reap_info: dict[str, Any] = {
+        "total_bytes": 0,
+        "by_disk": {},
+        "reapable_vaults": [],
+        "total_files": 0,
+    }
+    if any(v.storage.replication < 0 for v in pool_vaults):
+        snap = scan_pool_snapshot(
+            pcfg, active_backend, vaults=pool_vaults, pool_name=pcfg.name, scan_units=True
+        )
+        reap_info, _ = _pool_reap_stats_summary(pcfg.name, pool_vaults, snap)
+
+    reap_warning = ""
+    with PoolStateDB(pcfg.name, state_dir=sdir, readonly=True) as pdb:
+        cnt = pdb.count_reap_events()
+        if cnt > 0:
+            tot_b = pdb.total_reaped_bytes()
+            last_ev = pdb.last_reap_event()
+            last_ts = (
+                datetime.fromtimestamp(last_ev.timestamp).strftime("%Y-%m-%d %H:%M:%S")
+                if last_ev is not None
+                else ""
+            )
+            reap_warning = (
+                f"Autonomous reap has reclaimed {cnt} unit(s) ({format_bytes(tot_b)}) "
+                f"in pool '{pcfg.name}' (last: {last_ts}; db: {pdb.db_path})"
+            )
+
+    raw_free_total = 0
+    disks_out: list[dict[str, Any]] = []
+    reap_by_disk: dict[str, int] = reap_info["by_disk"]
+    for d in pcfg.disks:
+        mdir = os.path.join(pcfg.disk_mount_base, f"disk{d.slot}")
+        online = active_backend.is_mounted(mdir)
+        if online:
+            try:
+                dfs = active_backend.statvfs_info(mdir)
+                tot_b, av_b = dfs.total_bytes, dfs.avail_bytes
+            except OSError:
+                tot_b, av_b = 0, 0
+            raw_free_total += av_b
+            d_reap = reap_by_disk.get(mdir, 0)
+            disks_out.append(
+                {
+                    "slot": d.slot,
+                    "name": f"disk{d.slot}",
+                    "device": d.device,
+                    "device_name": os.path.basename(d.device),
+                    "state": d.state.value,
+                    "mount_path": safe_display(mdir),
+                    "online": True,
+                    "total_bytes": tot_b,
+                    "avail_bytes": av_b,
+                    "reapable_bytes": d_reap,
+                }
+            )
+        else:
+            disks_out.append(
+                {
+                    "slot": d.slot,
+                    "name": f"disk{d.slot}",
+                    "device": d.device,
+                    "device_name": os.path.basename(d.device),
+                    "state": d.state.value,
+                    "mount_path": safe_display(mdir),
+                    "online": False,
+                }
+            )
+
+    staging_out: list[dict[str, Any]] = []
+    zfs_tips: list[str] = []
+    for st in pcfg.staging:
+        entry: dict[str, Any] = {
+            "path": safe_display(st.path),
+            "ttl": st.ttl_raw or format_duration(st.ttl_seconds),
+            "min_free": st.min_free_raw,
+            "high_water_pct": st.high_water_pct,
+            "low_water_pct": st.low_water_pct,
+            "backfill_age": st.backfill_age_raw,
+            "backfill_max_pct": st.backfill_max_pct,
+            "total_bytes": 0,
+            "avail_bytes": 0,
+        }
+        if os.path.isdir(st.path):
+            try:
+                dfs = active_backend.statvfs_info(st.path, fallback_root=st.path)
+                entry["total_bytes"] = dfs.total_bytes
+                entry["avail_bytes"] = dfs.avail_bytes
+            except OSError:
+                pass
+            zfs_tips.extend(check_staging_zfs_tuning(st.path, backend=active_backend))
+        staging_out.append(entry)
+
+    mirrors_out: list[dict[str, Any]] = []
+    for mr in pcfg.mirrors:
+        m_st = verify_mirror_target(
+            mr.path, mr.path, mr.mirror_id, mr.require_mount, backend=active_backend
+        )
+        m_entry: dict[str, Any] = {
+            "path": safe_display(mr.path),
+            "mode": mr.mode.value,
+            "transient": mr.transient,
+            "state": m_st,
+            "total_bytes": 0,
+            "avail_bytes": 0,
+        }
+        if m_st == "ONLINE":
+            try:
+                dfs = active_backend.statvfs_info(mr.path)
+                m_entry["total_bytes"] = dfs.total_bytes
+                m_entry["avail_bytes"] = dfs.avail_bytes
+            except OSError:
+                pass
+        mirrors_out.append(m_entry)
+
+    return {
+        "pool": pcfg.name,
+        "disk_mount_base": safe_display(pcfg.disk_mount_base),
+        "conf_path": safe_display(pcfg.conf_path),
+        "disk_label_prefix": pcfg.disk_label_prefix,
+        "vaults": [v.name for v in pool_vaults],
+        "raw_free_bytes": raw_free_total,
+        "effective_free_bytes": raw_free_total + int(reap_info["total_bytes"]),
+        "reapable": reap_info,
+        "reap_warning": reap_warning,
+        "staging": staging_out,
+        "zfs_tips": zfs_tips,
+        "mirrors": mirrors_out,
+        "disks": disks_out,
+    }
+
+
+def _format_pool_status_text(st: dict[str, Any]) -> str:
+    lines: list[str] = [
+        f"=== Pelago Pool: {st['pool']} ({st['disk_mount_base']}) ===",
+        f"Config     : {st['conf_path']}",
+        f"Label Pref : {st['disk_label_prefix']}",
+        f"Vaults     : {' '.join(st['vaults']) if st['vaults'] else '(none)'}",
+    ]
+    reap = st["reapable"]
+    if reap["total_bytes"] > 0 and st["disks"]:
+        lines.append(
+            f"Eff. Free  : {format_human_bytes(st['effective_free_bytes'])} "
+            f"({format_human_bytes(st['raw_free_bytes'])} raw free + "
+            f"{format_human_bytes(reap['total_bytes'])} reapable across {reap['total_files']} "
+            f"files in {' '.join(reap['reapable_vaults'])})"
+        )
+    for idx, s in enumerate(st["staging"]):
+        tags = [f"ttl={s['ttl']}"]
+        if s["min_free"]:
+            tags.append(f"minfree={s['min_free']}")
+        if s["high_water_pct"] is not None:
+            tags.append(f"hw={s['high_water_pct']}%")
+        if s["low_water_pct"] is not None:
+            tags.append(f"lw={s['low_water_pct']}%")
+        if s["backfill_age"]:
+            tags.append(f"backfill={s['backfill_age']}")
+        if s["backfill_max_pct"] is not None:
+            tags.append(f"backfillpct={s['backfill_max_pct']}%")
+        if s["total_bytes"] > 0:
+            tags.append(
+                f"{format_human_bytes(s['avail_bytes'])} free / {format_human_bytes(s['total_bytes'])} total"
+            )
+        prefix = "Staging    : " if idx == 0 else "             "
+        lines.append(f"{prefix}{s['path']} [{', '.join(tags)}]")
+    lines.extend(st["zfs_tips"])
+
+    for idx, m in enumerate(st["mirrors"]):
+        tags = [str(m["state"]), f"mode={m['mode']}"]
+        if m["transient"]:
+            tags.append("transient")
+        if m["state"] == "ONLINE" and m["total_bytes"] > 0:
+            tags.append(
+                f"{format_human_bytes(m['avail_bytes'])} free / {format_human_bytes(m['total_bytes'])} total"
+            )
+        prefix = "Mirrors    : " if idx == 0 else "             "
+        lines.append(f"{prefix}{m['path']} [{', '.join(tags)}]")
+
+    if st["reap_warning"]:
+        lines.append(f"WARNING    : {st['reap_warning']}")
+
+    if not st["disks"]:
+        lines.append("Disks      : (none configured)")
+    else:
+        for d in st["disks"]:
+            if d["online"]:
+                state_tag = {
+                    "cordoned": "CORDONED (=NC)",
+                    "drained": "DRAINING (=RO)",
+                    "removing": "REMOVING (=RO)",
+                }.get(d["state"], "ONLINE  ")
+                tot_b = int(d["total_bytes"])
+                av_b = int(d["avail_bytes"])
+                pct = ((tot_b - av_b) * 100 // tot_b) if tot_b > 0 else 0
+                avail_s = (
+                    f"{format_human_bytes(av_b)} free / "
+                    f"{format_human_bytes(tot_b)} total ({pct}% used)"
+                )
+                d_reap = int(d["reapable_bytes"])
+                if d_reap > 0:
+                    avail_s += (
+                        f" | eff: {format_human_bytes(av_b + d_reap)} free "
+                        f"(+{format_human_bytes(d_reap)} reapable)"
+                    )
+                line_s = f"{state_tag} | {avail_s}"
+            else:
+                line_s = "OFFLINE (unmounted)"
+            lines.append(f"  disk{d['slot']:<4} : {line_s} ({d['device_name']})")
+    return "\n".join(lines)
+
+
+def _pool_status_cmd(
+    argv: Sequence[str], *, json_output: bool, backend: SystemBackend
+) -> int:
+    pool_arg = ""
+    show_all = False
+    use_json = json_output
+    for arg in argv:
+        if arg in ("-h", "--help"):
+            print("Usage: pelago pool status [<pool> | --all] [--json]")
+            return 0
+        if arg in ("--all", "-a"):
+            show_all = True
+        elif arg == "--json":
+            use_json = True
+        elif arg.startswith("-"):
+            print(f"Unknown option for pool status: {arg}", file=sys.stderr)
+            return 1
+        else:
+            pool_arg = arg
+
+    if pool_arg and not show_all:
+        try:
+            st = collect_pool_status(pool_arg, backend=backend)
+        except (ConfigError, FileNotFoundError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        if use_json:
+            print(json.dumps(st, indent=2))
+        else:
+            print(_format_pool_status_text(st))
+        return 0
+
+    pdir = get_pool_dir()
+    pools = list_pools(pdir)
+    if not pools:
+        if use_json:
+            print(json.dumps({"pools": []}, indent=2))
+        else:
+            print(f"No Pelago pools configured in {pdir}.")
+        return 0
+
+    statuses: list[dict[str, Any]] = []
+    for idx, pname in enumerate(pools):
+        try:
+            st = collect_pool_status(pname, backend=backend)
+        except (ConfigError, FileNotFoundError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        statuses.append(st)
+        if not use_json:
+            if idx > 0:
+                print()
+            print(_format_pool_status_text(st))
+    if use_json:
+        print(json.dumps({"pools": statuses}, indent=2))
+    return 0
+
+
+def _pool_init_cmd(argv: Sequence[str], *, simulate: bool) -> int:
+    pname = ""
+    dbase = ""
+    lpref = ""
+    eargs = "-m 0"
+    force = False
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg in ("-h", "--help"):
+            print(
+                "Usage: sudo pelago pool init <pool> [--disks-base <path>] "
+                "[--label-prefix <pref>] [--ext4-args <args>] [--force]"
+            )
+            return 0
+        if arg == "--disks-base":
+            if idx + 1 >= len(argv):
+                print("ERROR: --disks-base requires a path.", file=sys.stderr)
+                return 1
+            idx += 1
+            dbase = argv[idx]
+        elif arg == "--label-prefix":
+            if idx + 1 >= len(argv):
+                print("ERROR: --label-prefix requires a prefix.", file=sys.stderr)
+                return 1
+            idx += 1
+            lpref = argv[idx]
+        elif arg == "--ext4-args":
+            if idx + 1 >= len(argv):
+                print("ERROR: --ext4-args requires args.", file=sys.stderr)
+                return 1
+            idx += 1
+            eargs = argv[idx]
+        elif arg in ("--force", "-f"):
+            force = True
+        elif arg.startswith("-"):
+            print(f"Unknown option: {arg}", file=sys.stderr)
+            return 1
+        else:
+            pname = arg
+        idx += 1
+
+    if not pname:
+        _print_pool_usage()
+        return 1
+    try:
+        validate_name(pname)
+    except ValueError:
+        print(f"ERROR: Invalid pool name '{pname}'.", file=sys.stderr)
+        return 1
+
+    pdir = get_pool_dir()
+    pconf = pdir / f"{pname}.toml"
+    if pconf.exists() and not force:
+        print(f"ERROR: {pconf} already exists (pass --force to overwrite).", file=sys.stderr)
+        return 1
+
+    eff_base = dbase or f"/mnt/{pname}-disks"
+    eff_pref = lpref or f"pelago-{pname}-"
+    eff_mkfs = tuple(eargs.split()) or ("-m", "0")
+
+    if simulate:
+        print(
+            f"[SIMULATE] Would create pool configuration: {pconf} "
+            f"(disk_mount_base={eff_base}, disk_label_prefix={eff_pref}, ext4_mkfs_args={eff_mkfs!r})"
+        )
+        return 0
+
+    try:
+        pcfg = PoolConfig(
+            name=pname,
+            disk_mount_base=normalize_abs_path(eff_base, label="disks-base"),
+            disk_label_prefix=eff_pref,
+            ext4_mkfs_args=eff_mkfs,
+            conf_path=str(pconf),
+        )
+        save_pool_config(pcfg, path=pconf)
+    except (ConfigError, OSError) as exc:
+        print(f"ERROR: Cannot create {pconf}: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"Created pool configuration: {pconf}")
+    print(
+        f"Next: add [[disks]] to {pconf}, run 'sudo pelago pool setup {pname}', "
+        f"then 'sudo pelago init <vault> --pool {pname}'."
+    )
+    return 0
+
+
+def _pool_import_cmd(argv: Sequence[str], *, simulate: bool) -> int:
+    quiet = False
+    vname = ""
+    pname = ""
+    for arg in argv:
+        if arg in ("-h", "--help"):
+            print("Usage: sudo pelago pool import <vault> [<pool>] [--quiet]")
+            return 0
+        if arg in ("--quiet", "-q"):
+            quiet = True
+        elif arg.startswith("-"):
+            print(f"Unknown option: {arg}", file=sys.stderr)
+            return 1
+        elif not vname:
+            vname = arg
+        else:
+            pname = arg
+
+    if not vname:
+        print("Usage: sudo pelago pool import <vault> [<pool>]", file=sys.stderr)
+        return 1
+
+    cdir = get_conf_dir()
+    pdir = get_pool_dir()
+    v_toml = cdir / f"{vname}.toml"
+    v_conf = cdir / f"{vname}.conf"
+
+    if not v_toml.is_file() and v_conf.is_file():
+        res = migrate_conf_file(v_conf, dry_run=simulate, quiet=True, conf_dir=cdir, pool_dir=pdir)
+        if simulate:
+            target_pool = pname or vname
+            print(
+                f"[SIMULATE] Would migrate '{vname}' -> {pdir / (target_pool + '.toml')} + "
+                f"{res.target_path} (pool={target_pool!r})."
+            )
+            return 0
+        v_toml = res.target_path
+
+    if not v_toml.is_file():
+        print(f"ERROR: Vault config not found: {v_toml}", file=sys.stderr)
+        return 1
+
+    try:
+        vcfg = load_vault_config(v_toml, conf_dir=cdir, pool_dir=pdir, check_siblings=False)
+    except (ConfigError, FileNotFoundError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if vcfg.pool:
+        if not quiet:
+            print(f"Vault '{vname}' already uses pool '{vcfg.pool}'.")
+        return 0
+
+    target_pool = pname or vname
+    p_toml = pdir / f"{target_pool}.toml"
+    if simulate:
+        print(f"[SIMULATE] Would migrate '{vname}' -> {p_toml} + {v_toml} (pool={target_pool!r}).")
+        return 0
+
+    pdir.mkdir(parents=True, exist_ok=True)
+    if p_toml.is_file():
+        pcfg = load_pool_config(p_toml, pool_dir=pdir)
+    else:
+        pcfg = PoolConfig(
+            name=target_pool,
+            disk_mount_base=vcfg.disk_mount_base or f"/mnt/{target_pool}-disks",
+            disk_label_prefix=vcfg.disk_label_prefix or f"pelago-{target_pool}-",
+            ext4_mkfs_args=vcfg.ext4_mkfs_args,
+            disks=vcfg.disks,
+            conf_path=str(p_toml),
+        )
+        save_pool_config(pcfg, path=p_toml)
+
+    new_vcfg = replace(
+        vcfg,
+        pool=target_pool,
+        disk_mount_base="",
+        disk_label_prefix="",
+        ext4_mkfs_args=("-m", "0"),
+        disks=(),
+        pool_config=pcfg,
+    )
+    save_vault_config(new_vcfg, path=v_toml)
+    if not quiet:
+        print(f"Migrated '{vname}' -> {p_toml} + {v_toml} (pool={target_pool!r}).")
+    return 0
+
+
+def _update_vault_branches_for_disk_state(
+    vcfg: VaultConfig,
+    slot: str,
+    target_mode: str,
+    *,
+    backend: SystemBackend,
+) -> None:
+    branch = os.path.join(vcfg.disk_mount_base, f"disk{slot}", vcfg.branch_subdir)
+    u_dir = systemd_unit_dir()
+    unit_path = u_dir / systemd_escape_mount(vcfg.mount)
+    if unit_path.is_file() and (get_share_dir() / "systemd" / "vault.mount.in").is_file():
+        render_vault_mount_unit(vcfg, unit_dir=u_dir)
+    if _is_vault_mounted(vcfg.mount, backend):
+        ctrl = os.path.join(vcfg.mount, ".mergerfs")
+        cur = _get_live_mergerfs_branches(vcfg.mount, backend)
+        cur_paths = {item.split("=", 1)[0].rstrip("/") for item in cur.split(":") if item}
+        if branch.rstrip("/") in cur_paths:
+            try:
+                backend.setxattr(ctrl, "user.mergerfs.branches", f"-{branch}")
+            except OSError:
+                pass
+        backend.setxattr(ctrl, "user.mergerfs.branches", f"+>{branch}={target_mode}")
+
+
+def _finalize_pool_disk_remove(
+    pcfg: PoolConfig,
+    slot: str,
+    *,
+    simulate: bool,
+    backend: SystemBackend,
+) -> int:
+    disk = f"disk{slot}"
+    mount_dir = os.path.join(pcfg.disk_mount_base, disk)
+    if simulate:
+        print(
+            f"[SIMULATE] Would detach {mount_dir}/* from all vaults in pool '{pcfg.name}', "
+            f"disable/remove mount unit for {mount_dir}, and remove slot '{slot}' from {pcfg.conf_path}."
+        )
+        return 0
+
+    for vcfg in _load_pool_vault_configs(pcfg.name):
+        branch = os.path.join(mount_dir, vcfg.branch_subdir)
+        if _is_vault_mounted(vcfg.mount, backend):
+            cur = _get_live_mergerfs_branches(vcfg.mount, backend)
+            cur_paths = {item.split("=", 1)[0].rstrip("/") for item in cur.split(":") if item}
+            if branch.rstrip("/") in cur_paths:
+                try:
+                    backend.setxattr(
+                        os.path.join(vcfg.mount, ".mergerfs"),
+                        "user.mergerfs.branches",
+                        f"-{branch}",
+                    )
+                except OSError:
+                    pass
+
+    if not backend.is_test_mode:
+        d_unit = systemd_escape_mount(mount_dir)
+        res = backend.systemctl(["disable", "--now", d_unit])
+        if res.returncode != 0:
+            backend.run_command(["umount", "-l", mount_dir])
+        u_file = systemd_unit_dir() / d_unit
+        if u_file.is_file():
+            u_file.unlink()
+        _lock_if_empty_unmounted(mount_dir, backend)
+
+    new_disks = tuple(d for d in pcfg.disks if d.slot != slot)
+    new_pcfg = replace(pcfg, disks=new_disks)
+    save_pool_config(new_pcfg)
+
+    u_dir = systemd_unit_dir()
+    for vcfg in _load_pool_vault_configs(pcfg.name):
+        unit_path = u_dir / systemd_escape_mount(vcfg.mount)
+        if unit_path.is_file() and (get_share_dir() / "systemd" / "vault.mount.in").is_file():
+            render_vault_mount_unit(vcfg, unit_dir=u_dir)
+
+    backend.systemctl(["daemon-reload"])
+    print(f"Permanently removed {disk} from pool '{pcfg.name}'.")
+    return 0
+
+
+def _pool_set_disk_state(
+    pool_name: str,
+    raw_disk: str,
+    action: str,
+    *,
+    simulate: bool,
+    backend: SystemBackend,
+) -> int:
+    disk = _validate_disk_arg(raw_disk)
+    if disk is None:
+        return 1
+    slot = disk[4:]
+
+    try:
+        pcfg = load_pool_config(pool_name)
+    except (ConfigError, FileNotFoundError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if not any(d.slot == slot for d in pcfg.disks):
+        print(f"ERROR: Disk slot '{slot}' not found in {pcfg.conf_path}.", file=sys.stderr)
+        return 1
+
+    if not _require_write_access(Path(pcfg.conf_path), simulate=simulate, backend=backend):
+        return 1
+
+    state_map = {
+        "cordon": (DiskState.CORDONED, "NC"),
+        "drain": (DiskState.DRAINED, "RO"),
+        "remove-queue": (DiskState.REMOVING, "RO"),
+        "uncordon": (DiskState.NORMAL, "RW"),
+    }
+    target_state, target_mode = state_map[action]
+    updated_disks = tuple(
+        replace(d, state=target_state) if d.slot == slot else d for d in pcfg.disks
+    )
+    updated_pcfg = replace(pcfg, disks=updated_disks)
+
+    if simulate:
+        print(
+            f"[SIMULATE] Would update {pcfg.conf_path}: {disk} -> {action} "
+            f"(branch mode ={target_mode})"
+        )
+        has_repl_data = False
+        for vcfg in _load_pool_vault_configs(pcfg.name):
+            branch = os.path.join(pcfg.disk_mount_base, disk, vcfg.branch_subdir)
+            print(f"[SIMULATE] Would update vault '{vcfg.name}' ({vcfg.mount}): {branch}={target_mode}")
+            if action == "remove-queue" and vcfg.storage.replication >= 1 and os.path.isdir(branch):
+                for _r, _d, files in os.walk(branch):
+                    if files:
+                        has_repl_data = True
+                        break
+        if action == "remove-queue":
+            if not has_repl_data:
+                print(f"[SIMULATE] No REPLICATION>=1 units on {disk}; would finalize removal immediately:")
+                _finalize_pool_disk_remove(updated_pcfg, slot, simulate=True, backend=backend)
+            else:
+                print(
+                    f"[SIMULATE] Would queue {disk} for non-blocking drain across pool vaults, "
+                    "then finalize removal."
+                )
+        return 0
+
+    save_pool_config(updated_pcfg)
+    has_repl_data = False
+    trigger_reconcile = False
+    for vcfg in _load_pool_vault_configs(pcfg.name):
+        _update_vault_branches_for_disk_state(vcfg, slot, target_mode, backend=backend)
+        branch = os.path.join(pcfg.disk_mount_base, disk, vcfg.branch_subdir)
+        if action == "remove-queue":
+            if vcfg.storage.replication >= 1 and os.path.isdir(branch):
+                for _r, _d, files in os.walk(branch):
+                    if files:
+                        has_repl_data = True
+                        break
+        else:
+            if (action == "drain" and vcfg.storage.replication >= 1) or (
+                action != "drain" and vcfg.storage.replication > 1
+            ):
+                trigger_reconcile = True
+
+    backend.systemctl(["daemon-reload"])
+
+    if action == "remove-queue":
+        if not has_repl_data:
+            print(f"No REPLICATION>=1 units remain on {disk}; finalizing removal immediately.")
+            return _finalize_pool_disk_remove(updated_pcfg, slot, simulate=False, backend=backend)
+        backend.systemctl(["start", "--no-block", f"pelago-pool-reconcile@{pcfg.name}.service"])
+        print(
+            f"Queued {disk} in pool '{pcfg.name}' for non-blocking drain + removal."
+        )
+        print(f"Monitor progress with: pelago pool status {pcfg.name}")
+    else:
+        if trigger_reconcile:
+            backend.systemctl(["start", "--no-block", f"pelago-pool-reconcile@{pcfg.name}.service"])
+        print(f"Pool '{pcfg.name}' {disk} set to {action} (branch mode ={target_mode}).")
+    return 0
+
+
+def _pool_reconcile_cmd(
+    argv: Sequence[str],
+    *,
+    simulate: bool,
+    json_output: bool,
+    backend: SystemBackend,
+) -> int:
+    pool_arg: str | None = None
+    plan_only = False
+    force_prune = False
+    use_json = json_output
+    use_sim = simulate
+    for arg in argv:
+        if arg in ("-h", "--help"):
+            print(
+                "Usage: pelago pool reconcile [<pool>] [--plan] [--simulate|--dry-run] "
+                "[--force-prune] [--json]"
+            )
+            return 0
+        if arg == "--plan":
+            plan_only = True
+        elif arg == "--force-prune":
+            force_prune = True
+        elif arg in ("--simulate", "--dry-run"):
+            use_sim = True
+        elif arg == "--json":
+            use_json = True
+        elif arg.startswith("-"):
+            print(f"Unknown option for pool reconcile: {arg}", file=sys.stderr)
+            return 1
+        elif pool_arg is None:
+            pool_arg = arg
+        else:
+            print(f"Unexpected argument: {arg}", file=sys.stderr)
+            return 1
+
+    try:
+        pcfg = load_pool_config(pool_arg)
+    except (ConfigError, FileNotFoundError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    from pelago.reconcile import reconcile_pool
+
+    rc = reconcile_pool(
+        pcfg.name,
+        backend=backend,
+        simulate=use_sim,
+        plan_only=plan_only,
+        json_output=use_json,
+        force_prune=force_prune,
+    )
+    return int(rc)
+
+
+def run_pool_cli(
+    argv: Sequence[str],
+    *,
+    simulate: bool = False,
+    json_output: bool = False,
+    backend: SystemBackend | None = None,
+) -> int:
+    """CLI entrypoint for `pelago pool`."""
+    active_backend = backend if backend is not None else get_backend(simulate=simulate)
+    is_sim = simulate or active_backend.is_simulate
+
+    sub = argv[0] if argv else "status"
+    rest = list(argv[1:]) if argv else []
+
+    if sub in ("-h", "--help", "help"):
+        _print_pool_usage()
+        return 0
+    if sub == "status":
+        return _pool_status_cmd(rest, json_output=json_output, backend=active_backend)
+    if sub == "init":
+        return _pool_init_cmd(rest, simulate=is_sim)
+    if sub == "setup":
+        return run_pool_setup_cli(rest, simulate=is_sim, backend=active_backend)
+    if sub == "reconcile":
+        return _pool_reconcile_cmd(
+            rest, simulate=is_sim, json_output=json_output, backend=active_backend
+        )
+    if sub == "import":
+        return _pool_import_cmd(rest, simulate=is_sim)
+    if sub == "hot-add":
+        if os.geteuid() != 0 and not is_sim and not active_backend.is_test_mode:
+            print("ERROR: Run with sudo.", file=sys.stderr)
+            return 1
+        if len(rest) < 2:
+            print("Usage: sudo pelago pool hot-add <pool> <diskXX>", file=sys.stderr)
+            return 1
+        disk = _validate_disk_arg(rest[1])
+        if disk is None:
+            return 1
+        try:
+            pcfg = load_pool_config(rest[0])
+        except (ConfigError, FileNotFoundError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        mount_dir = os.path.join(pcfg.disk_mount_base, disk)
+        unit = systemd_escape_mount(mount_dir)
+        if is_sim:
+            print(f"[SIMULATE] Would start {unit} (mount {mount_dir})")
+        else:
+            active_backend.systemctl(["start", unit], check=True)
+            if not active_backend.is_mounted(mount_dir):
+                print(f"ERROR: {mount_dir} failed to mount.", file=sys.stderr)
+                return 1
+            if os.geteuid() == 0:
+                os.chown(mount_dir, 0, 0)
+            os.chmod(mount_dir, 0o755)
+        for vcfg in _load_pool_vault_configs(pcfg.name):
+            rc = _hot_add_vault_disk(vcfg, disk, simulate=is_sim, backend=active_backend)
+            if rc != 0:
+                return rc
+        return 0
+    if sub == "hot-remove":
+        if os.geteuid() != 0 and not is_sim and not active_backend.is_test_mode:
+            print("ERROR: Run with sudo.", file=sys.stderr)
+            return 1
+        if len(rest) < 2:
+            print("Usage: sudo pelago pool hot-remove <pool> <diskXX>", file=sys.stderr)
+            return 1
+        disk = _validate_disk_arg(rest[1])
+        if disk is None:
+            return 1
+        try:
+            pcfg = load_pool_config(rest[0])
+        except (ConfigError, FileNotFoundError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        mount_dir = os.path.join(pcfg.disk_mount_base, disk)
+        for vcfg in _load_pool_vault_configs(pcfg.name):
+            branch = os.path.join(mount_dir, vcfg.branch_subdir)
+            if _is_vault_mounted(vcfg.mount, active_backend):
+                cur = _get_live_mergerfs_branches(vcfg.mount, active_backend)
+                cur_paths = {item.split("=", 1)[0].rstrip("/") for item in cur.split(":") if item}
+                if branch.rstrip("/") in cur_paths:
+                    if is_sim:
+                        print(f"[SIMULATE] Would detach {branch} from vault '{vcfg.name}' ({vcfg.mount})")
+                    else:
+                        print(f"Detaching {branch} from vault '{vcfg.name}' ({vcfg.mount})...")
+                        active_backend.setxattr(
+                            os.path.join(vcfg.mount, ".mergerfs"),
+                            "user.mergerfs.branches",
+                            f"-{branch}",
+                        )
+        unit = systemd_escape_mount(mount_dir)
+        if is_sim:
+            print(f"[SIMULATE] Would stop {unit} / unmount {mount_dir} and mark immutable if empty.")
+        else:
+            res = active_backend.systemctl(["stop", unit])
+            if res.returncode != 0:
+                active_backend.run_command(["umount", "-l", mount_dir])
+            _lock_if_empty_unmounted(mount_dir, active_backend)
+            print(f"Pool '{pcfg.name}' disk {disk} detached from all vaults and unmounted.")
+        return 0
+    if sub in ("cordon", "uncordon", "drain"):
+        if len(rest) < 2:
+            print(f"Usage: sudo pelago pool {sub} <pool> <diskXX>", file=sys.stderr)
+            return 1
+        return _pool_set_disk_state(
+            rest[0], rest[1], sub, simulate=is_sim, backend=active_backend
+        )
+    if sub == "remove-disk":
+        pname = ""
+        disk_raw = ""
+        skip_drain = False
+        for arg in rest:
+            if arg == "--skip-drain":
+                skip_drain = True
+            elif arg.startswith("-"):
+                print(f"Unknown option for remove-disk: {arg}", file=sys.stderr)
+                return 1
+            elif not pname:
+                pname = arg
+            elif not disk_raw:
+                disk_raw = arg
+            else:
+                print(f"Unexpected arg: {arg}", file=sys.stderr)
+                return 1
+        if not pname or not disk_raw:
+            print("Usage: sudo pelago pool remove-disk <pool> <diskXX> [--skip-drain]", file=sys.stderr)
+            return 1
+        if skip_drain:
+            disk = _validate_disk_arg(disk_raw)
+            if disk is None:
+                return 1
+            try:
+                pcfg = load_pool_config(pname)
+            except (ConfigError, FileNotFoundError) as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 1
+            if not _require_write_access(Path(pcfg.conf_path), simulate=is_sim, backend=active_backend):
+                return 1
+            return _finalize_pool_disk_remove(
+                pcfg, disk[4:], simulate=is_sim, backend=active_backend
+            )
+        return _pool_set_disk_state(
+            pname, disk_raw, "remove-queue", simulate=is_sim, backend=active_backend
+        )
+    if sub == "stage-add":
+        return _pool_stage_add_cmd(rest, simulate=is_sim, backend=active_backend)
+    if sub == "stage-remove":
+        return _pool_stage_remove_cmd(rest, simulate=is_sim, backend=active_backend)
+    if sub == "mirror-add":
+        return _pool_mirror_add_cmd(rest, simulate=is_sim, backend=active_backend)
+    if sub == "mirror-remove":
+        return _pool_mirror_remove_cmd(rest, simulate=is_sim, backend=active_backend)
+
+    print(f"ERROR: Unknown pool subcommand '{sub}'.", file=sys.stderr)
+    _print_pool_usage()
+    return 1
+
+
+# --- Seeds, Mirrors, Staging & Stage Evict ---
+
+
+def _parse_vault_and_path(argv: Sequence[str], vault_name: str | None) -> tuple[str, str, list[str]]:
+    """Split optional vault + path positional args flexibly matching 0.5.5."""
+    vault_hint = vault_name or ""
+    bpath = ""
+    extra: list[str] = []
+    for arg in argv:
+        if not bpath and (arg.startswith("/") or os.path.isdir(arg)):
+            bpath = arg
+        elif not vault_hint:
+            vault_hint = arg
+        elif not bpath:
+            bpath = arg
+        else:
+            extra.append(arg)
+    return vault_hint, bpath, extra
+
+
+def _rerender_vault_mount_if_present(vcfg: VaultConfig, backend: SystemBackend) -> None:
+    u_dir = systemd_unit_dir()
+    unit_path = u_dir / systemd_escape_mount(vcfg.mount)
+    if unit_path.is_file() and (get_share_dir() / "systemd" / "vault.mount.in").is_file():
+        render_vault_mount_unit(vcfg, unit_dir=u_dir)
+        backend.systemctl(["daemon-reload"])
+
+
+def run_seed_add_cli(
+    argv: Sequence[str],
+    *,
+    vault_name: str | None = None,
+    simulate: bool = False,
+    backend: SystemBackend | None = None,
+) -> int:
+    """CLI entrypoint for `pelago seed-add` / `pelago branch-add`."""
+    mirror_flag = "--mirror" in argv
+    stage_flag = "--stage" in argv
+    if mirror_flag and stage_flag:
+        print("ERROR: Cannot specify both --mirror and --stage.", file=sys.stderr)
+        return 1
+    filtered = [a for a in argv if a not in ("--mirror", "--stage")]
+    if mirror_flag:
+        return run_mirror_add_cli(filtered, vault_name=vault_name, simulate=simulate, backend=backend)
+    if stage_flag:
+        return run_stage_add_cli(filtered, vault_name=vault_name, simulate=simulate, backend=backend)
+
+    vault_hint = vault_name or ""
+    pos: list[str] = []
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg in ("-h", "--help"):
+            print("Usage: sudo pelago seed-add [<vault>] <path> [--ro | --mirror | --stage]")
+            return 0
+        if arg in ("-v", "--vault"):
+            if idx + 1 >= len(argv) or not argv[idx + 1]:
+                print(f"ERROR: Option '{arg}' requires a vault name.", file=sys.stderr)
+                return 1
+            idx += 1
+            vault_hint = argv[idx]
+        elif arg == "--ro":
+            pass
+        elif arg.startswith("-"):
+            print(f"ERROR: Unknown option '{arg}' for seed-add.", file=sys.stderr)
+            return 1
+        else:
+            pos.append(arg)
+        idx += 1
+
+    vh2, bpath_raw, extra = _parse_vault_and_path(pos, vault_hint)
+    if extra:
+        print(f"ERROR: Unexpected argument '{extra[0]}'.", file=sys.stderr)
+        return 1
+    if not bpath_raw:
+        print("Usage: sudo pelago seed-add [<vault>] <path> [--ro]", file=sys.stderr)
+        return 1
+
+    active_backend = backend if backend is not None else get_backend(simulate=simulate)
+    is_sim = simulate or active_backend.is_simulate
+
+    try:
+        vcfg = load_vault_config(vh2 or None)
+    except (ConfigError, FileNotFoundError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    bpath = os.path.realpath(os.path.abspath(bpath_raw))
+    if not bpath.startswith("/") or ":" in bpath or "=" in bpath or not os.path.isdir(bpath):
+        print(
+            f"ERROR: '{bpath}' must be an existing directory without ':' or '='.",
+            file=sys.stderr,
+        )
+        return 1
+    if _is_under_or_equal(bpath, vcfg.disk_mount_base):
+        print(
+            f"ERROR: '{bpath}' is inside pool disk base '{vcfg.disk_mount_base}'; use pool/hot-add.",
+            file=sys.stderr,
+        )
+        return 1
+    if not _require_write_access(Path(vcfg.conf_path), simulate=is_sim, backend=active_backend):
+        return 1
+
+    if any(s.path == bpath for s in vcfg.mirrors.seeds):
+        print(f"Read-only seed '{bpath}' is already configured on vault '{vcfg.name}'.")
+        return 0
+
+    if is_sim:
+        print(
+            f"[SIMULATE] Would add '{bpath}' to mirrors.seeds in {vcfg.conf_path} "
+            f"and attach +>{bpath}=RO to {vcfg.mount}."
+        )
+        return 0
+
+    new_seeds = (*vcfg.mirrors.seeds, SeedSpec(path=bpath))
+    updated_vcfg = replace(vcfg, mirrors=replace(vcfg.mirrors, seeds=new_seeds))
+    save_vault_config(updated_vcfg)
+    _rerender_vault_mount_if_present(updated_vcfg, active_backend)
+
+    if _is_vault_mounted(updated_vcfg.mount, active_backend):
+        cur = _get_live_mergerfs_branches(updated_vcfg.mount, active_backend)
+        cur_paths = {item.split("=", 1)[0].rstrip("/") for item in cur.split(":") if item}
+        if bpath.rstrip("/") not in cur_paths:
+            active_backend.setxattr(
+                os.path.join(updated_vcfg.mount, ".mergerfs"),
+                "user.mergerfs.branches",
+                f"+>{bpath}=RO",
+            )
+        if updated_vcfg.storage.replication > 1:
+            _, svc_unit = _reconcile_unit_names(updated_vcfg)
+            active_backend.systemctl(["start", "--no-block", svc_unit])
+    print(
+        f"Attached read-only seed '{bpath}=RO' to vault '{updated_vcfg.name}' "
+        "(source will never be modified or deleted from)."
+    )
+    return 0
+
+
+def run_seed_remove_cli(
+    argv: Sequence[str],
+    *,
+    vault_name: str | None = None,
+    simulate: bool = False,
+    backend: SystemBackend | None = None,
+) -> int:
+    """CLI entrypoint for `pelago seed-remove` / `pelago branch-remove`."""
+    mirror_flag = "--mirror" in argv
+    stage_flag = "--stage" in argv
+    if mirror_flag and stage_flag:
+        print("ERROR: Cannot specify both --mirror and --stage.", file=sys.stderr)
+        return 1
+    filtered = [a for a in argv if a not in ("--mirror", "--stage")]
+    if mirror_flag:
+        return run_mirror_remove_cli(filtered, vault_name=vault_name, simulate=simulate, backend=backend)
+    if stage_flag:
+        return run_stage_remove_cli(filtered, vault_name=vault_name, simulate=simulate, backend=backend)
+
+    vault_hint = vault_name or ""
+    pos: list[str] = []
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg in ("-h", "--help"):
+            print("Usage: sudo pelago seed-remove [<vault>] <path> [--mirror | --stage]")
+            return 0
+        if arg in ("-v", "--vault"):
+            if idx + 1 >= len(argv) or not argv[idx + 1]:
+                print(f"ERROR: Option '{arg}' requires a vault name.", file=sys.stderr)
+                return 1
+            idx += 1
+            vault_hint = argv[idx]
+        elif arg.startswith("-"):
+            print(f"ERROR: Unknown option '{arg}' for seed-remove.", file=sys.stderr)
+            return 1
+        else:
+            pos.append(arg)
+        idx += 1
+
+    vh2, bpath_raw, extra = _parse_vault_and_path(pos, vault_hint)
+    if extra:
+        print(f"ERROR: Unexpected argument '{extra[0]}'.", file=sys.stderr)
+        return 1
+    if not bpath_raw:
+        print("Usage: sudo pelago seed-remove [<vault>] <path>", file=sys.stderr)
+        return 1
+
+    active_backend = backend if backend is not None else get_backend(simulate=simulate)
+    is_sim = simulate or active_backend.is_simulate
+
+    try:
+        vcfg = load_vault_config(vh2 or None)
+    except (ConfigError, FileNotFoundError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    bpath = os.path.realpath(os.path.abspath(bpath_raw))
+    if not _require_write_access(Path(vcfg.conf_path), simulate=is_sim, backend=active_backend):
+        return 1
+
+    new_seeds = tuple(s for s in vcfg.mirrors.seeds if s.path != bpath)
+    if len(new_seeds) == len(vcfg.mirrors.seeds):
+        print(f"ERROR: '{bpath}' is not in mirrors.seeds for vault '{vcfg.name}'.", file=sys.stderr)
+        return 1
+
+    if is_sim:
+        print(
+            f"[SIMULATE] Would remove '{bpath}' from mirrors.seeds in {vcfg.conf_path} "
+            f"and detach -{bpath} from {vcfg.mount}."
+        )
+        return 0
+
+    updated_vcfg = replace(vcfg, mirrors=replace(vcfg.mirrors, seeds=new_seeds))
+    save_vault_config(updated_vcfg)
+    _rerender_vault_mount_if_present(updated_vcfg, active_backend)
+
+    if _is_vault_mounted(updated_vcfg.mount, active_backend):
+        cur = _get_live_mergerfs_branches(updated_vcfg.mount, active_backend)
+        cur_paths = {item.split("=", 1)[0].rstrip("/") for item in cur.split(":") if item}
+        if bpath.rstrip("/") in cur_paths:
+            active_backend.setxattr(
+                os.path.join(updated_vcfg.mount, ".mergerfs"),
+                "user.mergerfs.branches",
+                f"-{bpath}",
+            )
+    print(f"Detached read-only seed '{bpath}' from vault '{updated_vcfg.name}' (files untouched).")
+    return 0
+
+
+def run_branch_add_cli(
+    argv: Sequence[str],
+    *,
+    vault_name: str | None = None,
+    simulate: bool = False,
+    backend: SystemBackend | None = None,
+) -> int:
+    """Alias for `pelago seed-add`."""
+    return run_seed_add_cli(argv, vault_name=vault_name, simulate=simulate, backend=backend)
+
+
+def run_branch_remove_cli(
+    argv: Sequence[str],
+    *,
+    vault_name: str | None = None,
+    simulate: bool = False,
+    backend: SystemBackend | None = None,
+) -> int:
+    """Alias for `pelago seed-remove`."""
+    return run_seed_remove_cli(argv, vault_name=vault_name, simulate=simulate, backend=backend)
+
+
+def _parse_mirror_options(
+    argv: Sequence[str], *, allow_vault_flag: bool, usage: str
+) -> tuple[int, list[str], dict[str, Any]]:
+    pos: list[str] = []
+    opts: dict[str, Any] = {
+        "vault_hint": "",
+        "transient": False,
+        "mode": MirrorMode.MIRROR,
+        "min_free": "",
+        "has_min_free": False,
+        "max_del": 0,
+        "has_max_del": False,
+        "stale": "",
+        "has_stale": False,
+        "req_mount": False,
+        "has_mount": False,
+        "includes": [],
+    }
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg in ("-h", "--help"):
+            print(usage)
+            return 2, [], opts
+        if allow_vault_flag and arg in ("-v", "--vault"):
+            if idx + 1 >= len(argv) or not argv[idx + 1]:
+                print(f"ERROR: Option '{arg}' requires a vault name.", file=sys.stderr)
+                return 1, [], opts
+            idx += 1
+            opts["vault_hint"] = argv[idx]
+        elif arg == "--mirror":
+            pass
+        elif arg == "--transient":
+            opts["transient"] = True
+        elif arg == "--mode":
+            if idx + 1 >= len(argv) or not argv[idx + 1]:
+                print("ERROR: --mode requires mirror|additive|archive.", file=sys.stderr)
+                return 1, [], opts
+            idx += 1
+            try:
+                opts["mode"] = MirrorMode(argv[idx])
+            except ValueError:
+                print(f"ERROR: Invalid --mode '{argv[idx]}'.", file=sys.stderr)
+                return 1, [], opts
+        elif arg.startswith("--mode="):
+            val = arg.split("=", 1)[1]
+            try:
+                opts["mode"] = MirrorMode(val)
+            except ValueError:
+                print(f"ERROR: Invalid --mode '{val}'.", file=sys.stderr)
+                return 1, [], opts
+        elif arg == "--min-free":
+            if idx + 1 >= len(argv):
+                print("ERROR: --min-free requires a size.", file=sys.stderr)
+                return 1, [], opts
+            idx += 1
+            opts["min_free"] = argv[idx]
+            opts["has_min_free"] = True
+        elif arg.startswith("--min-free="):
+            opts["min_free"] = arg.split("=", 1)[1]
+            opts["has_min_free"] = True
+        elif arg == "--max-delete-pct":
+            if idx + 1 >= len(argv):
+                print("ERROR: --max-delete-pct requires 0..100.", file=sys.stderr)
+                return 1, [], opts
+            idx += 1
+            try:
+                val_i = int(argv[idx])
+                if not 0 <= val_i <= 100:
+                    raise ValueError
+            except ValueError:
+                print(f"ERROR: Invalid --max-delete-pct '{argv[idx]}'.", file=sys.stderr)
+                return 1, [], opts
+            opts["max_del"] = val_i
+            opts["has_max_del"] = True
+        elif arg.startswith("--max-delete-pct="):
+            raw_v = arg.split("=", 1)[1]
+            try:
+                val_i = int(raw_v)
+                if not 0 <= val_i <= 100:
+                    raise ValueError
+            except ValueError:
+                print(f"ERROR: Invalid --max-delete-pct '{raw_v}'.", file=sys.stderr)
+                return 1, [], opts
+            opts["max_del"] = val_i
+            opts["has_max_del"] = True
+        elif arg == "--stale-after":
+            if idx + 1 >= len(argv):
+                print("ERROR: --stale-after requires a duration.", file=sys.stderr)
+                return 1, [], opts
+            idx += 1
+            opts["stale"] = argv[idx]
+            opts["has_stale"] = True
+        elif arg.startswith("--stale-after="):
+            opts["stale"] = arg.split("=", 1)[1]
+            opts["has_stale"] = True
+        elif arg == "--include":
+            if idx + 1 >= len(argv) or not argv[idx + 1]:
+                print("ERROR: --include requires a relative path prefix.", file=sys.stderr)
+                return 1, [], opts
+            idx += 1
+            opts["includes"].append(argv[idx])
+        elif arg.startswith("--include="):
+            opts["includes"].append(arg.split("=", 1)[1])
+        elif arg == "--require-mount":
+            opts["req_mount"] = True
+            opts["has_mount"] = True
+        elif arg.startswith("-"):
+            print(f"ERROR: Unknown option '{arg}'.", file=sys.stderr)
+            return 1, [], opts
+        else:
+            pos.append(arg)
+        idx += 1
+    return 0, pos, opts
+
+
+def _build_mirror_spec(
+    bpath: str,
+    scope: str,
+    owner: str,
+    opts: dict[str, Any],
+    *,
+    existing_id: str,
+    backend: SystemBackend,
+) -> MirrorSpec:
+    mode: MirrorMode = opts["mode"]
+    transient: bool = bool(opts["transient"])
+    mf_raw: str = opts["min_free"]
+    mf_bytes = 0
+    if mf_raw:
+        mf_bytes = parse_size(mf_raw)
+    max_del = int(opts["max_del"])
+    stale_raw: str = opts["stale"]
+    stale_sec = parse_duration(stale_raw) if stale_raw else 0
+    req_mount: bool = bool(opts["req_mount"])
+
+    if transient:
+        if not opts["has_max_del"] and mode != MirrorMode.ADDITIVE:
+            max_del = 25
+        if not opts["has_min_free"] and not backend.is_test_mode:
+            mf_raw = "5G"
+            mf_bytes = parse_size("5G")
+        if not opts["has_stale"]:
+            stale_raw = "14d"
+            stale_sec = parse_duration("14d")
+        if not opts["has_mount"] and not backend.is_test_mode:
+            mnt_t = backend.mirror_mount_target(bpath)
+            if mnt_t and mnt_t != "/":
+                req_mount = True
+
+    inc_out: list[str] = []
+    for raw_i in opts["includes"]:
+        for sub_i in str(raw_i).split("|"):
+            norm = sub_i.strip().strip("/")
+            if not norm or ".." in norm.split("/"):
+                raise ConfigError(f"Invalid --include prefix {sub_i!r}.")
+            inc_out.append(norm)
+
+    sentinel = read_mirror_sentinel(bpath)
+    if sentinel:
+        ex_scope = sentinel.get("scope", "")
+        ex_owner = sentinel.get("owner", "")
+        ex_id = sentinel.get("id", "")
+        if (ex_scope and ex_scope != scope) or (ex_owner and ex_owner != owner):
+            raise ConfigError(
+                f"'{bpath}' already belongs to {ex_scope or 'another'} mirror "
+                f"'{ex_owner or 'target'}' (sentinel id={ex_id})."
+            )
+        mid = ex_id or existing_id or secrets.token_hex(6)
+    else:
+        mid = existing_id or secrets.token_hex(6)
+
+    return MirrorSpec(
+        path=bpath,
+        mode=mode,
+        transient=transient,
+        mirror_id=mid,
+        min_free_bytes=mf_bytes,
+        max_delete_pct=max_del,
+        stale_after_seconds=stale_sec,
+        require_mount=req_mount,
+        include=tuple(inc_out),
+        root_path=bpath,
+        scope=scope,
+        min_free_raw=mf_raw,
+        stale_after_raw=stale_raw,
+    )
+
+
+def run_mirror_add_cli(
+    argv: Sequence[str],
+    *,
+    vault_name: str | None = None,
+    simulate: bool = False,
+    backend: SystemBackend | None = None,
+) -> int:
+    """CLI entrypoint for `pelago mirror-add`."""
+    usage = (
+        "Usage: sudo pelago mirror-add [<vault>] <path> [--transient] "
+        "[--mode mirror|additive|archive] [--min-free <size>] "
+        "[--max-delete-pct <0-100>] [--stale-after <dur>] [--include <prefix>] [--require-mount]"
+    )
+    rc, pos, opts = _parse_mirror_options(argv, allow_vault_flag=True, usage=usage)
+    if rc == 2:
+        return 0
+    if rc != 0:
+        return rc
+
+    vh2, bpath_raw, extra = _parse_vault_and_path(pos, opts["vault_hint"] or vault_name)
+    if extra:
+        print(f"ERROR: Unexpected argument '{extra[0]}'.", file=sys.stderr)
+        return 1
+    if not bpath_raw:
+        print(usage, file=sys.stderr)
+        return 1
+
+    active_backend = backend if backend is not None else get_backend(simulate=simulate)
+    is_sim = simulate or active_backend.is_simulate
+
+    try:
+        vcfg = load_vault_config(vh2 or None)
+    except (ConfigError, FileNotFoundError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    bpath = os.path.realpath(os.path.abspath(bpath_raw))
+    if not bpath.startswith("/") or ":" in bpath or "=" in bpath or not os.path.isdir(bpath):
+        print(f"ERROR: '{bpath}' must be an existing directory without ':' or '='.", file=sys.stderr)
+        return 1
+    if bpath == vcfg.mount:
+        print(f"ERROR: '{bpath}' cannot equal vault.mount '{vcfg.mount}'.", file=sys.stderr)
+        return 1
+    if _is_under_or_equal(bpath, vcfg.disk_mount_base):
+        print(
+            f"ERROR: '{bpath}' is inside pool disk base '{vcfg.disk_mount_base}'.",
+            file=sys.stderr,
+        )
+        return 1
+    if not _require_write_access(Path(vcfg.conf_path), simulate=is_sim, backend=active_backend):
+        return 1
+
+    existing = next((m for m in vcfg.mirrors.paths if m.path == bpath), None)
+    try:
+        spec = _build_mirror_spec(
+            bpath,
+            "vault",
+            vcfg.name,
+            opts,
+            existing_id=existing.mirror_id if existing is not None else "",
+            backend=active_backend,
+        )
+    except (ConfigError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    new_paths = tuple(m for m in vcfg.mirrors.paths if m.path != bpath) + (spec,)
+    updated_vcfg = replace(vcfg, mirrors=replace(vcfg.mirrors, paths=new_paths))
+    try:
+        from pelago.conf import validate_vault_config
+
+        validate_vault_config(updated_vcfg, check_siblings=False)
+    except ConfigError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if is_sim:
+        print(
+            f"[SIMULATE] Would add '{bpath}' to mirrors.paths in {vcfg.conf_path} "
+            f"and sync vault '{vcfg.name}' into '{bpath}'."
+        )
+        return 0
+
+    write_mirror_sentinel(bpath, spec.mirror_id, "vault", vcfg.name)
+    save_vault_config(updated_vcfg)
+    _, svc_unit = _reconcile_unit_names(updated_vcfg)
+    active_backend.systemctl(["start", "--no-block", svc_unit])
+    verb = "Updated" if existing is not None else "Attached"
+    print(
+        f"{verb} outbound mirror '{bpath}' on vault '{vcfg.name}' "
+        f"(mode={spec.mode.value}, transient={1 if spec.transient else 0})."
+    )
+    return 0
+
+
+def run_mirror_remove_cli(
+    argv: Sequence[str],
+    *,
+    vault_name: str | None = None,
+    simulate: bool = False,
+    backend: SystemBackend | None = None,
+) -> int:
+    """CLI entrypoint for `pelago mirror-remove`."""
+    vault_hint = vault_name or ""
+    pos: list[str] = []
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg in ("-h", "--help"):
+            print("Usage: sudo pelago mirror-remove [<vault>] <path>")
+            return 0
+        if arg in ("-v", "--vault"):
+            if idx + 1 >= len(argv) or not argv[idx + 1]:
+                print(f"ERROR: Option '{arg}' requires a vault name.", file=sys.stderr)
+                return 1
+            idx += 1
+            vault_hint = argv[idx]
+        elif arg == "--mirror":
+            pass
+        elif arg.startswith("-"):
+            print(f"ERROR: Unknown option '{arg}' for mirror-remove.", file=sys.stderr)
+            return 1
+        else:
+            pos.append(arg)
+        idx += 1
+
+    vh2, bpath_raw, extra = _parse_vault_and_path(pos, vault_hint)
+    if extra:
+        print(f"ERROR: Unexpected argument '{extra[0]}'.", file=sys.stderr)
+        return 1
+    if not bpath_raw:
+        print("Usage: sudo pelago mirror-remove [<vault>] <path>", file=sys.stderr)
+        return 1
+
+    active_backend = backend if backend is not None else get_backend(simulate=simulate)
+    is_sim = simulate or active_backend.is_simulate
+
+    try:
+        vcfg = load_vault_config(vh2 or None)
+    except (ConfigError, FileNotFoundError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    bpath = os.path.realpath(os.path.abspath(bpath_raw))
+    if not _require_write_access(Path(vcfg.conf_path), simulate=is_sim, backend=active_backend):
+        return 1
+
+    remaining = tuple(m for m in vcfg.mirrors.paths if m.path != bpath)
+    if len(remaining) == len(vcfg.mirrors.paths):
+        print(f"ERROR: '{bpath}' is not in mirrors.paths for vault '{vcfg.name}'.", file=sys.stderr)
+        return 1
+
+    if is_sim:
+        print(
+            f"[SIMULATE] Would remove '{bpath}' from mirrors.paths in {vcfg.conf_path} "
+            f"(leaving files at '{bpath}' untouched)."
+        )
+        return 0
+
+    save_vault_config(replace(vcfg, mirrors=replace(vcfg.mirrors, paths=remaining)))
+    print(f"Detached outbound mirror '{bpath}' from vault '{vcfg.name}' (files untouched).")
+    return 0
+
+
+def _pool_mirror_add_cmd(
+    argv: Sequence[str], *, simulate: bool, backend: SystemBackend
+) -> int:
+    usage = (
+        "Usage: sudo pelago pool mirror-add <pool> <path> [--transient] "
+        "[--mode mirror|additive|archive] [--min-free <size>] "
+        "[--max-delete-pct <0-100>] [--stale-after <dur>] [--include <prefix>] [--require-mount]"
+    )
+    rc, pos, opts = _parse_mirror_options(argv, allow_vault_flag=False, usage=usage)
+    if rc == 2:
+        return 0
+    if rc != 0:
+        return rc
+    if len(pos) < 2:
+        print(usage, file=sys.stderr)
+        return 1
+    pname, bpath_raw = pos[0], pos[1]
+    try:
+        pcfg = load_pool_config(pname)
+    except (ConfigError, FileNotFoundError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    bpath = os.path.realpath(os.path.abspath(bpath_raw))
+    if not bpath.startswith("/") or ":" in bpath or "=" in bpath or not os.path.isdir(bpath):
+        print(f"ERROR: '{bpath}' must be an existing directory without ':' or '='.", file=sys.stderr)
+        return 1
+    if _is_under_or_equal(bpath, pcfg.disk_mount_base):
+        print(
+            f"ERROR: '{bpath}' cannot be inside pool disk base '{pcfg.disk_mount_base}'.",
+            file=sys.stderr,
+        )
+        return 1
+    if any(s.path == bpath for s in pcfg.staging):
+        print(
+            f"ERROR: '{bpath}' collides with pool staging in pool '{pcfg.name}'.",
+            file=sys.stderr,
+        )
+        return 1
+    if not _require_write_access(Path(pcfg.conf_path), simulate=simulate, backend=backend):
+        return 1
+
+    existing = next((m for m in pcfg.mirrors if m.path == bpath), None)
+    try:
+        spec = _build_mirror_spec(
+            bpath,
+            "pool",
+            pcfg.name,
+            opts,
+            existing_id=existing.mirror_id if existing is not None else "",
+            backend=backend,
+        )
+    except (ConfigError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if simulate:
+        print(f"[SIMULATE] Would add '{bpath}' to pool.mirrors in {pcfg.conf_path}.")
+        for vcfg in _load_pool_vault_configs(pcfg.name):
+            active = vcfg.mirrors.use_pool_mirror.value == "true" or (
+                vcfg.mirrors.use_pool_mirror.value == "auto" and vcfg.storage.replication >= 1
+            )
+            if active:
+                print(
+                    f"[SIMULATE] Would enable pool mirror for '{vcfg.name}' at "
+                    f"'{bpath}/{vcfg.branch_subdir}' (mode={spec.mode.value}, transient={1 if spec.transient else 0})."
+                )
+            else:
+                print(
+                    f"[SIMULATE] Would skip pool mirror for ephemeral vault '{vcfg.name}' "
+                    f"(replication={vcfg.storage.replication})."
+                )
+        return 0
+
+    write_mirror_sentinel(bpath, spec.mirror_id, "pool", pcfg.name)
+    new_mirrors = tuple(m for m in pcfg.mirrors if m.path != bpath) + (spec,)
+    save_pool_config(replace(pcfg, mirrors=new_mirrors))
+
+    for vcfg in _load_pool_vault_configs(pcfg.name):
+        active = vcfg.mirrors.use_pool_mirror.value == "true" or (
+            vcfg.mirrors.use_pool_mirror.value == "auto" and vcfg.storage.replication >= 1
+        )
+        if active:
+            dest = os.path.join(bpath, vcfg.branch_subdir)
+            backend.mkdir(dest, mode=0o775, parents=True, exist_ok=True)
+            print(
+                f"Attached pool mirror '{dest}' (mode={spec.mode.value}, "
+                f"transient={1 if spec.transient else 0}) to vault '{vcfg.name}'."
+            )
+        else:
+            print(
+                f"Skipped pool mirror for ephemeral vault '{vcfg.name}' "
+                f"(replication={vcfg.storage.replication})."
+            )
+    backend.systemctl(["start", "--no-block", f"pelago-pool-reconcile@{pcfg.name}.service"])
+    return 0
+
+
+def _pool_mirror_remove_cmd(
+    argv: Sequence[str], *, simulate: bool, backend: SystemBackend
+) -> int:
+    if any(a in ("-h", "--help") for a in argv):
+        print("Usage: sudo pelago pool mirror-remove <pool> <path>")
+        return 0
+    if len(argv) < 2:
+        print("Usage: sudo pelago pool mirror-remove <pool> <path>", file=sys.stderr)
+        return 1
+    pname, bpath_raw = argv[0], argv[1]
+    try:
+        pcfg = load_pool_config(pname)
+    except (ConfigError, FileNotFoundError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    bpath = os.path.realpath(os.path.abspath(bpath_raw))
+    if not _require_write_access(Path(pcfg.conf_path), simulate=simulate, backend=backend):
+        return 1
+
+    remaining = tuple(m for m in pcfg.mirrors if m.path != bpath)
+    if len(remaining) == len(pcfg.mirrors):
+        print(f"ERROR: '{bpath}' is not in pool.mirrors for pool '{pcfg.name}'.", file=sys.stderr)
+        return 1
+
+    if simulate:
+        print(f"[SIMULATE] Would remove '{bpath}' from pool.mirrors in {pcfg.conf_path}.")
+        return 0
+
+    save_pool_config(replace(pcfg, mirrors=remaining))
+    print(f"Removed pool mirror '{bpath}' from pool '{pcfg.name}' (files untouched).")
+    return 0
+
+
+def _parse_stage_options(
+    argv: Sequence[str], *, allow_vault_flag: bool, usage: str
+) -> tuple[int, list[str], dict[str, Any]]:
+    pos: list[str] = []
+    opts: dict[str, Any] = {
+        "vault_hint": "",
+        "ttl": None,
+        "min_free": None,
+        "high_water": None,
+        "low_water": None,
+        "backfill_age": None,
+        "backfill_max_pct": None,
+    }
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg in ("-h", "--help"):
+            print(usage)
+            return 2, [], opts
+        if allow_vault_flag and arg in ("-v", "--vault"):
+            if idx + 1 >= len(argv) or not argv[idx + 1]:
+                print(f"ERROR: Option '{arg}' requires a vault name.", file=sys.stderr)
+                return 1, [], opts
+            idx += 1
+            opts["vault_hint"] = argv[idx]
+        elif arg == "--stage":
+            pass
+        elif arg == "--ttl":
+            if idx + 1 >= len(argv) or not argv[idx + 1]:
+                print("ERROR: --ttl requires a duration (e.g. 1h, 30m, 0).", file=sys.stderr)
+                return 1, [], opts
+            idx += 1
+            opts["ttl"] = argv[idx]
+        elif arg.startswith("--ttl="):
+            opts["ttl"] = arg.split("=", 1)[1]
+        elif arg == "--min-free":
+            if idx + 1 >= len(argv) or not argv[idx + 1]:
+                print("ERROR: --min-free requires a size (e.g. 50G).", file=sys.stderr)
+                return 1, [], opts
+            idx += 1
+            opts["min_free"] = argv[idx]
+        elif arg.startswith("--min-free="):
+            opts["min_free"] = arg.split("=", 1)[1]
+        elif arg == "--high-water":
+            if idx + 1 >= len(argv) or not argv[idx + 1]:
+                print("ERROR: --high-water requires an integer 1..100.", file=sys.stderr)
+                return 1, [], opts
+            idx += 1
+            try:
+                opts["high_water"] = int(argv[idx])
+            except ValueError:
+                print(f"ERROR: Invalid --high-water '{argv[idx]}'.", file=sys.stderr)
+                return 1, [], opts
+        elif arg.startswith("--high-water="):
+            try:
+                opts["high_water"] = int(arg.split("=", 1)[1])
+            except ValueError:
+                print(f"ERROR: Invalid --high-water '{arg}'.", file=sys.stderr)
+                return 1, [], opts
+        elif arg == "--low-water":
+            if idx + 1 >= len(argv) or not argv[idx + 1]:
+                print("ERROR: --low-water requires an integer 0..100.", file=sys.stderr)
+                return 1, [], opts
+            idx += 1
+            try:
+                opts["low_water"] = int(argv[idx])
+            except ValueError:
+                print(f"ERROR: Invalid --low-water '{argv[idx]}'.", file=sys.stderr)
+                return 1, [], opts
+        elif arg.startswith("--low-water="):
+            try:
+                opts["low_water"] = int(arg.split("=", 1)[1])
+            except ValueError:
+                print(f"ERROR: Invalid --low-water '{arg}'.", file=sys.stderr)
+                return 1, [], opts
+        elif arg == "--backfill-age":
+            if idx + 1 >= len(argv) or not argv[idx + 1]:
+                print("ERROR: --backfill-age requires a duration (e.g. 7d, 0).", file=sys.stderr)
+                return 1, [], opts
+            idx += 1
+            opts["backfill_age"] = argv[idx]
+        elif arg.startswith("--backfill-age="):
+            opts["backfill_age"] = arg.split("=", 1)[1]
+        elif arg == "--backfill-max-pct":
+            if idx + 1 >= len(argv) or not argv[idx + 1]:
+                print("ERROR: --backfill-max-pct requires an integer 0..100.", file=sys.stderr)
+                return 1, [], opts
+            idx += 1
+            try:
+                opts["backfill_max_pct"] = int(argv[idx])
+            except ValueError:
+                print(f"ERROR: Invalid --backfill-max-pct '{argv[idx]}'.", file=sys.stderr)
+                return 1, [], opts
+        elif arg.startswith("--backfill-max-pct="):
+            try:
+                opts["backfill_max_pct"] = int(arg.split("=", 1)[1])
+            except ValueError:
+                print(f"ERROR: Invalid --backfill-max-pct '{arg}'.", file=sys.stderr)
+                return 1, [], opts
+        elif arg.startswith("-"):
+            print(f"ERROR: Unknown option '{arg}'.", file=sys.stderr)
+            return 1, [], opts
+        else:
+            pos.append(arg)
+        idx += 1
+    return 0, pos, opts
+
+
+def _attach_stage_live(vcfg: VaultConfig, s_dir: str, backend: SystemBackend) -> None:
+    backend.mkdir(s_dir, mode=0o775, parents=True, exist_ok=True)
+    if os.geteuid() == 0:
+        try:
+            uid = pwd.getpwnam(vcfg.user).pw_uid
+            gid = grp.getgrnam(vcfg.group).gr_gid
+            os.chown(s_dir, uid, gid)
+        except KeyError:
+            pass
+    try:
+        os.chmod(s_dir, 0o775)
+    except OSError:
+        pass
+    if _is_vault_mounted(vcfg.mount, backend):
+        ctrl = os.path.join(vcfg.mount, ".mergerfs")
+        cur = _get_live_mergerfs_branches(vcfg.mount, backend)
+        cur_paths = {item.split("=", 1)[0].rstrip("/") for item in cur.split(":") if item}
+        if s_dir.rstrip("/") not in cur_paths:
+            backend.setxattr(ctrl, "user.mergerfs.branches", f"+<{s_dir}=RW")
+        for attr, val in (
+            ("user.mergerfs.category.create", "ff"),
+            ("user.mergerfs.parallel-direct-writes", "true"),
+        ):
+            try:
+                backend.setxattr(ctrl, attr, val)
+            except OSError:
+                pass
+
+
+def _has_non_scratch_stage_files(s_dir: str) -> bool:
+    if not os.path.isdir(s_dir):
+        return False
+    for root, dirs, files in os.walk(s_dir):
+        dirs[:] = [
+            d
+            for d in dirs
+            if d not in (".scratch", ".temp") and not d.startswith(".pelago-") and not d.startswith(".rebalance.")
+        ]
+        for fname in files:
+            if not fname.startswith(".pelago-"):
+                return True
+    return False
+
+
+def _flush_and_detach_stage(
+    vcfg: VaultConfig, s_dir: str, *, skip_flush: bool, backend: SystemBackend
+) -> int:
+    if not skip_flush and _has_non_scratch_stage_files(s_dir):
+        from pelago.reconcile import reconcile_vault
+
+        rc = int(reconcile_vault(vcfg.name, backend=backend))
+        if rc != 0:
+            return rc
+        if _has_non_scratch_stage_files(s_dir):
+            _evict_vault_staging_internal(
+                vcfg,
+                mode="all",
+                older_seconds=0,
+                target_free_bytes=0,
+                force=False,
+                simulate=False,
+                backend=backend,
+                target_stage_dir=s_dir,
+            )
+        if _has_non_scratch_stage_files(s_dir):
+            print(
+                f"ERROR: Staging path '{s_dir}' for vault '{vcfg.name}' still has un-flushed files "
+                "(use --skip-flush to detach anyway).",
+                file=sys.stderr,
+            )
+            return 1
+
+    if _is_vault_mounted(vcfg.mount, backend):
+        ctrl = os.path.join(vcfg.mount, ".mergerfs")
+        cur = _get_live_mergerfs_branches(vcfg.mount, backend)
+        cur_paths = {item.split("=", 1)[0].rstrip("/") for item in cur.split(":") if item}
+        if s_dir.rstrip("/") in cur_paths:
+            try:
+                backend.setxattr(ctrl, "user.mergerfs.branches", f"-{s_dir}")
+            except OSError:
+                pass
+    return 0
+
+
+def run_stage_add_cli(
+    argv: Sequence[str],
+    *,
+    vault_name: str | None = None,
+    simulate: bool = False,
+    backend: SystemBackend | None = None,
+) -> int:
+    """CLI entrypoint for `pelago stage-add` with in-place partial option merging."""
+    usage = (
+        "Usage: sudo pelago stage-add [<vault>] <path> [--ttl <duration>] [--min-free <size>] "
+        "[--high-water <pct>] [--low-water <pct>] [--backfill-age <dur>] [--backfill-max-pct <pct>]"
+    )
+    rc, pos, opts = _parse_stage_options(argv, allow_vault_flag=True, usage=usage)
+    if rc == 2:
+        return 0
+    if rc != 0:
+        return rc
+
+    vh2, bpath_raw, extra = _parse_vault_and_path(pos, opts["vault_hint"] or vault_name)
+    if extra:
+        print(f"ERROR: Unexpected argument '{extra[0]}'.", file=sys.stderr)
+        return 1
+    if not bpath_raw:
+        print(usage, file=sys.stderr)
+        return 1
+
+    active_backend = backend if backend is not None else get_backend(simulate=simulate)
+    is_sim = simulate or active_backend.is_simulate
+
+    try:
+        vcfg = load_vault_config(vh2 or None)
+    except (ConfigError, FileNotFoundError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    bpath = os.path.realpath(os.path.abspath(bpath_raw))
+    if not bpath.startswith("/") or ":" in bpath or "=" in bpath or not os.path.isdir(bpath):
+        print(f"ERROR: '{bpath}' must be an existing directory without ':' or '='.", file=sys.stderr)
+        return 1
+    if bpath == vcfg.mount:
+        print(f"ERROR: '{bpath}' cannot equal vault.mount '{vcfg.mount}'.", file=sys.stderr)
+        return 1
+    if _is_under_or_equal(bpath, vcfg.disk_mount_base):
+        print(f"ERROR: '{bpath}' is inside pool disk base '{vcfg.disk_mount_base}'.", file=sys.stderr)
+        return 1
+    if not _require_write_access(Path(vcfg.conf_path), simulate=is_sim, backend=active_backend):
+        return 1
+
+    existing = next((s for s in vcfg.staging.paths if s.path == bpath), None)
+    try:
+        merged = merge_stage_spec(
+            bpath,
+            existing=existing,
+            ttl=opts["ttl"],
+            min_free=opts["min_free"],
+            high_water_pct=opts["high_water"],
+            low_water_pct=opts["low_water"],
+            backfill_age=opts["backfill_age"],
+            backfill_max_pct=opts["backfill_max_pct"],
+            scope="vault",
+        )
+    except ConfigError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    new_paths: list[StageSpec] = []
+    replaced = False
+    for s in vcfg.staging.paths:
+        if s.path == bpath:
+            new_paths.append(merged)
+            replaced = True
+        else:
+            new_paths.append(s)
+    if not replaced:
+        new_paths.append(merged)
+
+    updated_vcfg = replace(vcfg, staging=replace(vcfg.staging, paths=tuple(new_paths)))
+    try:
+        from pelago.conf import resolve_vault_config
+
+        updated_vcfg = resolve_vault_config(
+            updated_vcfg, updated_vcfg.pool_config, check_siblings=False
+        )
+    except ConfigError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if is_sim:
+        print(
+            f"[SIMULATE] Would set '{bpath}' (ttl={merged.ttl_raw}) in staging.paths in "
+            f"{vcfg.conf_path} and prepend +<{bpath}=RW (create=ff) to {vcfg.mount}."
+        )
+        for tip in check_staging_zfs_tuning(bpath, backend=active_backend):
+            print(tip)
+        return 0
+
+    if existing is not None and merged == existing:
+        print(f"Staging path '{bpath}' is already configured on vault '{vcfg.name}'.")
+        for tip in check_staging_zfs_tuning(bpath, backend=active_backend):
+            print(tip)
+        return 0
+
+    save_vault_config(updated_vcfg)
+    _rerender_vault_mount_if_present(updated_vcfg, active_backend)
+    _attach_stage_live(updated_vcfg, bpath, active_backend)
+    if existing is not None:
+        print(f"Updated staging tier '{bpath}' (ttl={merged.ttl_raw}) on vault '{vcfg.name}'.")
+    else:
+        print(
+            f"Attached staging tier '{bpath}=RW' (ttl={merged.ttl_raw}, create=ff) "
+            f"to vault '{vcfg.name}'."
+        )
+    for tip in check_staging_zfs_tuning(bpath, backend=active_backend):
+        print(tip)
+    return 0
+
+
+def run_stage_remove_cli(
+    argv: Sequence[str],
+    *,
+    vault_name: str | None = None,
+    simulate: bool = False,
+    backend: SystemBackend | None = None,
+) -> int:
+    """CLI entrypoint for `pelago stage-remove`."""
+    vault_hint = vault_name or ""
+    skip_flush = False
+    pos: list[str] = []
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg in ("-h", "--help"):
+            print("Usage: sudo pelago stage-remove [<vault>] <path> [--skip-flush]")
+            return 0
+        if arg in ("-v", "--vault"):
+            if idx + 1 >= len(argv) or not argv[idx + 1]:
+                print(f"ERROR: Option '{arg}' requires a vault name.", file=sys.stderr)
+                return 1
+            idx += 1
+            vault_hint = argv[idx]
+        elif arg == "--skip-flush":
+            skip_flush = True
+        elif arg == "--stage":
+            pass
+        elif arg.startswith("-"):
+            print(f"ERROR: Unknown option '{arg}' for stage-remove.", file=sys.stderr)
+            return 1
+        else:
+            pos.append(arg)
+        idx += 1
+
+    vh2, bpath_raw, extra = _parse_vault_and_path(pos, vault_hint)
+    if extra:
+        print(f"ERROR: Unexpected argument '{extra[0]}'.", file=sys.stderr)
+        return 1
+    if not bpath_raw:
+        print("Usage: sudo pelago stage-remove [<vault>] <path> [--skip-flush]", file=sys.stderr)
+        return 1
+
+    active_backend = backend if backend is not None else get_backend(simulate=simulate)
+    is_sim = simulate or active_backend.is_simulate
+
+    try:
+        vcfg = load_vault_config(vh2 or None)
+    except (ConfigError, FileNotFoundError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    bpath = os.path.realpath(os.path.abspath(bpath_raw))
+    if not _require_write_access(Path(vcfg.conf_path), simulate=is_sim, backend=active_backend):
+        return 1
+
+    remaining = tuple(s for s in vcfg.staging.paths if s.path != bpath)
+    if len(remaining) == len(vcfg.staging.paths):
+        print(f"ERROR: '{bpath}' is not in staging.paths for vault '{vcfg.name}'.", file=sys.stderr)
+        return 1
+
+    if is_sim:
+        if not skip_flush:
+            print(
+                f"[SIMULATE] Would flush remaining staged units from '{bpath}' into pool "
+                f"before removing from staging.paths in {vcfg.conf_path}."
+            )
+        print(f"[SIMULATE] Would remove '{bpath}' from staging.paths in {vcfg.conf_path}.")
+        return 0
+
+    rc = _flush_and_detach_stage(vcfg, bpath, skip_flush=skip_flush, backend=active_backend)
+    if rc != 0:
+        return rc
+
+    from pelago.conf import resolve_vault_config
+
+    updated_vcfg = resolve_vault_config(
+        replace(vcfg, staging=replace(vcfg.staging, paths=remaining)),
+        vcfg.pool_config,
+        check_siblings=False,
+    )
+    save_vault_config(updated_vcfg)
+    _rerender_vault_mount_if_present(updated_vcfg, active_backend)
+    if _is_vault_mounted(updated_vcfg.mount, active_backend) and not updated_vcfg.resolved_staging:
+        try:
+            active_backend.setxattr(
+                os.path.join(updated_vcfg.mount, ".mergerfs"),
+                "user.mergerfs.category.create",
+                derive_create_policy(updated_vcfg),
+            )
+        except OSError:
+            pass
+    print(f"Detached staging tier '{bpath}' from vault '{updated_vcfg.name}'.")
+    return 0
+
+
+def _pool_stage_add_cmd(
+    argv: Sequence[str], *, simulate: bool, backend: SystemBackend
+) -> int:
+    usage = (
+        "Usage: sudo pelago pool stage-add <pool> <path> [--ttl <duration>] [--min-free <size>] "
+        "[--high-water <pct>] [--low-water <pct>] [--backfill-age <dur>] [--backfill-max-pct <pct>]"
+    )
+    rc, pos, opts = _parse_stage_options(argv, allow_vault_flag=False, usage=usage)
+    if rc == 2:
+        return 0
+    if rc != 0:
+        return rc
+    if len(pos) < 2:
+        print(usage, file=sys.stderr)
+        return 1
+    pname, bpath_raw = pos[0], pos[1]
+    try:
+        pcfg = load_pool_config(pname)
+    except (ConfigError, FileNotFoundError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    bpath = os.path.realpath(os.path.abspath(bpath_raw))
+    if not bpath.startswith("/") or ":" in bpath or "=" in bpath or not os.path.isdir(bpath):
+        print(f"ERROR: '{bpath}' must be an existing directory without ':' or '='.", file=sys.stderr)
+        return 1
+    if _is_under_or_equal(bpath, pcfg.disk_mount_base):
+        print(
+            f"ERROR: '{bpath}' cannot be inside pool disk base '{pcfg.disk_mount_base}'.",
+            file=sys.stderr,
+        )
+        return 1
+    if any(m.path == bpath for m in pcfg.mirrors):
+        print(
+            f"ERROR: '{bpath}' collides with pool.mirrors in pool '{pcfg.name}'.",
+            file=sys.stderr,
+        )
+        return 1
+    if not _require_write_access(Path(pcfg.conf_path), simulate=simulate, backend=backend):
+        return 1
+
+    existing = next((s for s in pcfg.staging if s.path == bpath), None)
+    try:
+        merged = merge_stage_spec(
+            bpath,
+            existing=existing,
+            ttl=opts["ttl"],
+            min_free=opts["min_free"],
+            high_water_pct=opts["high_water"],
+            low_water_pct=opts["low_water"],
+            backfill_age=opts["backfill_age"],
+            backfill_max_pct=opts["backfill_max_pct"],
+            scope="pool",
+        )
+    except ConfigError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    new_staging: list[StageSpec] = []
+    replaced = False
+    for s in pcfg.staging:
+        if s.path == bpath:
+            new_staging.append(merged)
+            replaced = True
+        else:
+            new_staging.append(s)
+    if not replaced:
+        new_staging.append(merged)
+
+    if simulate:
+        print(f"[SIMULATE] Would set '{bpath}' (ttl={merged.ttl_raw}) in pool.staging in {pcfg.conf_path}.")
+        for vcfg in _load_pool_vault_configs(pcfg.name):
+            active = vcfg.staging.use_pool_staging.value == "true" or (
+                vcfg.staging.use_pool_staging.value == "auto" and vcfg.storage.replication <= 1
+            )
+            if active:
+                print(
+                    f"[SIMULATE] Would enable pool staging for '{vcfg.name}' at "
+                    f"'{bpath}/{vcfg.branch_subdir}' (create=ff)."
+                )
+            else:
+                print(
+                    f"[SIMULATE] Would skip pool staging for replicated vault '{vcfg.name}' "
+                    f"(replication={vcfg.storage.replication})."
+                )
+        for tip in check_staging_zfs_tuning(bpath, backend=backend):
+            print(tip)
+        return 0
+
+    if existing is None or merged != existing:
+        save_pool_config(replace(pcfg, staging=tuple(new_staging)))
+
+    for vcfg in _load_pool_vault_configs(pcfg.name):
+        active = vcfg.staging.use_pool_staging.value == "true" or (
+            vcfg.staging.use_pool_staging.value == "auto" and vcfg.storage.replication <= 1
+        )
+        if active:
+            s_dir = os.path.join(bpath, vcfg.branch_subdir)
+            _attach_stage_live(vcfg, s_dir, backend)
+            _rerender_vault_mount_if_present(vcfg, backend)
+            print(f"Attached pool staging '{s_dir}=RW' (ttl={merged.ttl_raw}) to vault '{vcfg.name}'.")
+        else:
+            print(
+                f"Skipped pool staging for replicated vault '{vcfg.name}' "
+                f"(replication={vcfg.storage.replication})."
+            )
+    if existing is not None and merged != existing:
+        print(f"Updated pool staging entry '{bpath}' (ttl={merged.ttl_raw}).")
+    for tip in check_staging_zfs_tuning(bpath, backend=backend):
+        print(tip)
+    return 0
+
+
+def _pool_stage_remove_cmd(
+    argv: Sequence[str], *, simulate: bool, backend: SystemBackend
+) -> int:
+    pname = ""
+    bpath_raw = ""
+    skip_flush = False
+    for arg in argv:
+        if arg in ("-h", "--help"):
+            print("Usage: sudo pelago pool stage-remove <pool> <path> [--skip-flush]")
+            return 0
+        if arg == "--skip-flush":
+            skip_flush = True
+        elif arg.startswith("-"):
+            print(f"ERROR: Unknown option '{arg}' for pool stage-remove.", file=sys.stderr)
+            return 1
+        elif not pname:
+            pname = arg
+        elif not bpath_raw:
+            bpath_raw = arg
+        else:
+            print(f"ERROR: Unexpected arg '{arg}'.", file=sys.stderr)
+            return 1
+    if not pname or not bpath_raw:
+        print("Usage: sudo pelago pool stage-remove <pool> <path> [--skip-flush]", file=sys.stderr)
+        return 1
+
+    try:
+        pcfg = load_pool_config(pname)
+    except (ConfigError, FileNotFoundError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    bpath = os.path.realpath(os.path.abspath(bpath_raw))
+    if not _require_write_access(Path(pcfg.conf_path), simulate=simulate, backend=backend):
+        return 1
+
+    remaining = tuple(s for s in pcfg.staging if s.path != bpath)
+    if len(remaining) == len(pcfg.staging):
+        print(f"ERROR: '{bpath}' is not in pool.staging for pool '{pcfg.name}'.", file=sys.stderr)
+        return 1
+
+    if simulate:
+        print(f"[SIMULATE] Would remove '{bpath}' from pool.staging in {pcfg.conf_path}.")
+        for vcfg in _load_pool_vault_configs(pcfg.name):
+            active = vcfg.staging.use_pool_staging.value == "true" or (
+                vcfg.staging.use_pool_staging.value == "auto" and vcfg.storage.replication <= 1
+            )
+            if active and not skip_flush:
+                print(
+                    f"[SIMULATE] Would flush remaining units from '{bpath}/{vcfg.branch_subdir}' "
+                    f"before detaching vault '{vcfg.name}'."
+                )
+        return 0
+
+    for vcfg in _load_pool_vault_configs(pcfg.name):
+        active = vcfg.staging.use_pool_staging.value == "true" or (
+            vcfg.staging.use_pool_staging.value == "auto" and vcfg.storage.replication <= 1
+        )
+        if active:
+            rc = _flush_and_detach_stage(
+                vcfg, os.path.join(bpath, vcfg.branch_subdir), skip_flush=skip_flush, backend=backend
+            )
+            if rc != 0:
+                return rc
+
+    save_pool_config(replace(pcfg, staging=remaining))
+    for vcfg in _load_pool_vault_configs(pcfg.name):
+        _rerender_vault_mount_if_present(vcfg, backend)
+        if _is_vault_mounted(vcfg.mount, backend) and not vcfg.resolved_staging:
+            try:
+                backend.setxattr(
+                    os.path.join(vcfg.mount, ".mergerfs"),
+                    "user.mergerfs.category.create",
+                    derive_create_policy(vcfg),
+                )
+            except OSError:
+                pass
+    print(f"Removed pool staging '{bpath}' from pool '{pcfg.name}'.")
+    return 0
+
+
+def _evict_vault_staging_internal(
+    vcfg: VaultConfig,
+    *,
+    mode: str,
+    older_seconds: int,
+    target_free_bytes: int,
+    force: bool,
+    simulate: bool,
+    backend: SystemBackend,
+    target_stage_dir: str | None = None,
+) -> int:
+    specs = resolve_vault_branch_specs(vcfg, backend)
+    stage_set = {s.path.rstrip("/") for s in vcfg.resolved_staging}
+    disks_cfg = vcfg.pool_config.disks if vcfg.pool_config is not None else vcfg.disks
+    drained_or_cordoned = {
+        d.slot for d in disks_cfg if d.state in (DiskState.DRAINED, DiskState.CORDONED, DiskState.REMOVING)
+    }
+
+    hdd_branches: list[str] = []
+    for bpath, bmode in specs:
+        clean = bpath.rstrip("/")
+        if clean in stage_set:
+            continue
+        if bmode not in ("RW", "RO"):
+            continue
+        if not backend.is_dir(clean):
+            continue
+        slot_guess = os.path.basename(os.path.dirname(clean))
+        if slot_guess.startswith("disk") and slot_guess[4:] in drained_or_cordoned:
+            continue
+        hdd_branches.append(clean)
+
+    if not hdd_branches:
+        print(
+            f"ERROR: No active RW or RO pool branches found for vault '{vcfg.name}'; refusing stage-evict.",
+            file=sys.stderr,
+        )
+        return 1
+
+    eff_r = min(max(1, vcfg.storage.replication), len(hdd_branches))
+    now_ep = backend.now_epoch()
+    now_ns = now_ep * 1_000_000_000
+    evicted_cnt = 0
+    evicted_bytes = 0
+    skipped_cnt = 0
+
+    priv_mgr = PrivilegeManager(test_mode=backend.is_test_mode)
+    with (
+        priv_mgr.as_user(vcfg.user, vcfg.group),
+        VaultStateDB(vcfg.name, readonly=simulate, vault_user=vcfg.user) as vdb,
+    ):
+        for st_spec in vcfg.resolved_staging:
+            s_dir = st_spec.path
+            if target_stage_dir is not None and s_dir.rstrip("/") != target_stage_dir.rstrip("/"):
+                continue
+            if not os.path.isdir(s_dir):
+                continue
+            s_root = st_spec.root_path or s_dir
+            s_ttl = st_spec.ttl_seconds
+            eff_mf_b = (
+                st_spec.min_free_bytes
+                if st_spec.min_free_bytes is not None
+                else vcfg.effective_min_free_bytes
+            )
+            eff_hw = (
+                st_spec.high_water_pct
+                if st_spec.high_water_pct is not None
+                else vcfg.staging.high_water_pct
+            )
+            eff_lw = (
+                st_spec.low_water_pct
+                if st_spec.low_water_pct is not None
+                else vcfg.staging.low_water_pct
+            )
+
+            cat_map = {e.rel_path: e for e in vdb.list_catalog_entries(s_dir)}
+            live_files = scan_files_in_root(s_dir, colocate=vcfg.colocate)
+
+            try:
+                dfs = backend.statvfs_info(s_dir, fallback_root=s_root)
+                s_total, s_avail = dfs.total_bytes, dfs.avail_bytes
+            except OSError:
+                s_total, s_avail = 0, 0
+            s_used_pct = ((s_total - s_avail) * 100 // s_total) if s_total > 0 else 0
+            evict_for_space = (
+                mode == "default"
+                and not force
+                and s_total > 0
+                and (s_used_pct >= eff_hw or s_avail < eff_mf_b)
+            )
+
+            cands: list[tuple[int, float, bytes, Any, Any]] = []
+            for fi in live_files:
+                ce = cat_map.get(fi.rel_path)
+                if ce is None and not force:
+                    skipped_cnt += 1
+                    continue
+                cands.append(
+                    (fi.mtime_ns, ce.synced_at if ce is not None else 0.0, fs_key(fi.rel_path), fi, ce)
+                )
+            cands.sort(key=lambda item: (item[0], item[1], item[2]))
+
+            tier_evicted = 0
+            for _mt, _sy, _k, fi, ce in cands:
+                abs_file = os.path.join(s_dir, fi.rel_path)
+                try:
+                    cur_st = os.lstat(abs_file)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(cur_st.st_mode):
+                    continue
+
+                age_sec = max(0, (now_ns - cur_st.st_mtime_ns) // 1_000_000_000)
+                eff_mode = "all" if (force and mode == "default") else mode
+                if eff_mode == "older":
+                    if age_sec < older_seconds:
+                        continue
+                elif eff_mode == "target":
+                    if s_avail >= target_free_bytes:
+                        break
+                elif eff_mode == "default":
+                    if (
+                        evict_for_space
+                        and s_used_pct < eff_hw
+                        and s_used_pct <= eff_lw
+                        and s_avail >= eff_mf_b
+                    ):
+                        evict_for_space = False
+                    if age_sec < s_ttl and not evict_for_space:
+                        continue
+
+                if ce is not None and not force and not ce.matches_file(
+                    cur_st.st_size, cur_st.st_mtime_ns
+                ):
+                    skipped_cnt += 1
+                    continue
+
+                if not simulate and has_open_writer(
+                    abs_file,
+                    staging_root=s_dir,
+                    vault_mount=vcfg.mount,
+                    backend=backend,
+                ):
+                    skipped_cnt += 1
+                    continue
+
+                live_cnt = 0
+                for br in hdd_branches:
+                    h_path = os.path.join(br, fi.rel_path)
+                    try:
+                        hst = os.lstat(h_path)
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(hst.st_mode):
+                        continue
+                    if hst.st_size != cur_st.st_size:
+                        continue
+                    if ce is not None and ce.legacy_sec_only:
+                        if (hst.st_mtime_ns // 1_000_000_000) >= (
+                            cur_st.st_mtime_ns // 1_000_000_000
+                        ):
+                            live_cnt += 1
+                    elif hst.st_mtime_ns >= cur_st.st_mtime_ns:
+                        live_cnt += 1
+
+                if live_cnt < eff_r or live_cnt < 1:
+                    print(
+                        f"WARN: Skipping {safe_display(s_dir)}:{safe_display(fi.rel_path)} "
+                        f"(live HDD copies={live_cnt} < required={eff_r}).",
+                        file=sys.stderr,
+                    )
+                    skipped_cnt += 1
+                    continue
+
+                if simulate:
+                    print(
+                        f"[SIMULATE] Would evict {safe_display(s_dir)}:{safe_display(fi.rel_path)} "
+                        f"({format_human_bytes(cur_st.st_size)}, age={age_sec}s, {live_cnt} live HDD replica(s))"
+                    )
+                else:
+                    try:
+                        os.unlink(abs_file)
+                    except OSError:
+                        skipped_cnt += 1
+                        continue
+                    if ce is not None:
+                        vdb.delete_catalog_entry(s_dir, fi.rel_path)
+                    print(
+                        f"[STAGE-EVICT] Evicted {safe_display(s_dir)}:{safe_display(fi.rel_path)} "
+                        f"({format_human_bytes(cur_st.st_size)}, age={age_sec}s, {live_cnt} live HDD replica(s))"
+                    )
+
+                evicted_cnt += 1
+                evicted_bytes += cur_st.st_size
+                tier_evicted += 1
+                s_avail += cur_st.st_size
+                if s_total > 0:
+                    s_used_pct = max(0, (s_total - s_avail) * 100 // s_total)
+
+            if tier_evicted > 0 and not simulate:
+                for root, _dirs, _files in os.walk(s_dir, topdown=False):
+                    if root == s_dir:
+                        continue
+                    rel_r = os.path.relpath(root, s_dir)
+                    first_seg = rel_r.split(os.sep, 1)[0]
+                    if first_seg in (".scratch", ".temp") or first_seg.startswith(".pelago-"):
+                        continue
+                    try:
+                        os.rmdir(root)
+                    except OSError:
+                        pass
+
+    print(
+        f"Stage evict summary ({vcfg.name}): evicted {evicted_cnt} file(s) "
+        f"({format_human_bytes(evicted_bytes)}), skipped {skipped_cnt} un-backed/busy file(s)."
+    )
+    return 0
+
+
+def run_stage_evict_cli(
+    argv: Sequence[str],
+    *,
+    vault_name: str | None = None,
+    simulate: bool = False,
+    backend: SystemBackend | None = None,
+) -> int:
+    """CLI entrypoint for `pelago stage-evict`."""
+    usage = (
+        "Usage: pelago stage-evict [<vault>] [--all | --older-than <duration> | "
+        "--target-free <size>] [--force] [--simulate|--dry-run]"
+    )
+    vault_hint = vault_name or ""
+    mode = "default"
+    older_raw = ""
+    target_free_raw = ""
+    force = False
+    is_sim = simulate
+
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg in ("-h", "--help"):
+            print(usage)
+            return 0
+        if arg in ("-v", "--vault"):
+            if idx + 1 >= len(argv) or not argv[idx + 1]:
+                print(f"ERROR: Option '{arg}' requires a vault name.", file=sys.stderr)
+                return 1
+            idx += 1
+            vault_hint = argv[idx]
+        elif arg == "--all":
+            if mode != "default":
+                print(
+                    "ERROR: --all, --older-than, and --target-free are mutually exclusive.",
+                    file=sys.stderr,
+                )
+                return 1
+            mode = "all"
+        elif arg == "--older-than":
+            if idx + 1 >= len(argv) or not argv[idx + 1]:
+                print("ERROR: --older-than requires a duration.", file=sys.stderr)
+                return 1
+            if mode != "default":
+                print(
+                    "ERROR: --all, --older-than, and --target-free are mutually exclusive.",
+                    file=sys.stderr,
+                )
+                return 1
+            idx += 1
+            older_raw = argv[idx]
+            mode = "older"
+        elif arg.startswith("--older-than="):
+            if mode != "default":
+                print(
+                    "ERROR: --all, --older-than, and --target-free are mutually exclusive.",
+                    file=sys.stderr,
+                )
+                return 1
+            older_raw = arg.split("=", 1)[1]
+            mode = "older"
+        elif arg == "--target-free":
+            if idx + 1 >= len(argv) or not argv[idx + 1]:
+                print("ERROR: --target-free requires a size (e.g. 100G).", file=sys.stderr)
+                return 1
+            if mode != "default":
+                print(
+                    "ERROR: --all, --older-than, and --target-free are mutually exclusive.",
+                    file=sys.stderr,
+                )
+                return 1
+            idx += 1
+            target_free_raw = argv[idx]
+            mode = "target"
+        elif arg.startswith("--target-free="):
+            if mode != "default":
+                print(
+                    "ERROR: --all, --older-than, and --target-free are mutually exclusive.",
+                    file=sys.stderr,
+                )
+                return 1
+            target_free_raw = arg.split("=", 1)[1]
+            mode = "target"
+        elif arg == "--force":
+            force = True
+        elif arg in ("--simulate", "--dry-run"):
+            is_sim = True
+        elif arg.startswith("-"):
+            print(f"ERROR: Unknown option '{arg}' for stage-evict.", file=sys.stderr)
+            return 1
+        elif not vault_hint:
+            vault_hint = arg
+        else:
+            print(f"ERROR: Unexpected argument '{arg}'.", file=sys.stderr)
+            return 1
+        idx += 1
+
+    older_sec = 0
+    target_free_b = 0
+    if mode == "older":
+        try:
+            older_sec = parse_duration(older_raw)
+        except (ValueError, TypeError):
+            print(f"ERROR: Invalid --older-than '{older_raw}'.", file=sys.stderr)
+            return 1
+    elif mode == "target":
+        try:
+            target_free_b = parse_size(target_free_raw)
+        except (ValueError, TypeError):
+            print(f"ERROR: Invalid --target-free '{target_free_raw}'.", file=sys.stderr)
+            return 1
+
+    active_backend = backend if backend is not None else get_backend(simulate=is_sim)
+    is_sim = is_sim or active_backend.is_simulate
+
+    try:
+        vcfg = load_vault_config(vault_hint or None)
+    except (ConfigError, FileNotFoundError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if not vcfg.resolved_staging:
+        print(f"Vault '{vcfg.name}' has no staging tiers configured.")
+        return 0
+    if vcfg.storage.replication < 1:
+        print(
+            f"ERROR: Cannot evict staging for vault '{vcfg.name}' with "
+            f"REPLICATION={vcfg.storage.replication} (files on staging require flush to HDDs).",
+            file=sys.stderr,
+        )
+        return 1
+
+    v_lock: FileLock | None = None
+    p_lock: FileLock | None = None
+    try:
+        if not is_sim:
+            v_lock = _acquire_lock_with_timeout(vault_lock_path(vcfg.name), timeout_seconds=10.0)
+            if v_lock is None:
+                print(
+                    f"ERROR: Reconciler lock is currently held for vault '{vcfg.name}'.",
+                    file=sys.stderr,
+                )
+                return 1
+            if vcfg.pool and os.environ.get("PELAGO_HOLD_POOL_LOCK") != "1":
+                p_lock = _acquire_lock_with_timeout(pool_lock_path(vcfg.pool), timeout_seconds=10.0)
+                if p_lock is None:
+                    print(f"ERROR: Pool lock '{vcfg.pool}' is currently busy.", file=sys.stderr)
+                    return 1
+
+        return _evict_vault_staging_internal(
+            vcfg,
+            mode=mode,
+            older_seconds=older_sec,
+            target_free_bytes=target_free_b,
+            force=force,
+            simulate=is_sim,
+            backend=active_backend,
+        )
+    finally:
+        if p_lock is not None:
+            p_lock.release()
+        if v_lock is not None:
+            v_lock.release()
+
+
+# --- Config Migrate ---
+
+
+def run_config_cli(
+    argv: Sequence[str],
+    *,
+    simulate: bool = False,
+    json_output: bool = False,
+) -> int:
+    """CLI entrypoint for `pelago config ...`."""
+    sub = argv[0] if argv else "migrate"
+    rest = list(argv[1:]) if argv else []
+    if sub in ("-h", "--help", "help"):
+        print(
+            "Usage: pelago config migrate [--all | <path>...] [--dry-run] "
+            "[--quiet] [--overwrite] [--json]"
+        )
+        return 0
+    if sub != "migrate":
+        print(f"ERROR: Unknown config subcommand '{sub}'.", file=sys.stderr)
+        return 1
+
+    migrate_all = False
+    dry_run = simulate
+    quiet = False
+    overwrite = False
+    use_json = json_output
+    paths: list[str] = []
+
+    for arg in rest:
+        if arg in ("-h", "--help"):
+            print(
+                "Usage: pelago config migrate [--all | <path>...] [--dry-run] "
+                "[--quiet] [--overwrite] [--json]"
+            )
+            return 0
+        if arg == "--all":
+            migrate_all = True
+        elif arg in ("--dry-run", "--simulate"):
+            dry_run = True
+        elif arg in ("--quiet", "-q"):
+            quiet = True
+        elif arg == "--overwrite":
+            overwrite = True
+        elif arg == "--json":
+            use_json = True
+        elif arg.startswith("-"):
+            print(f"ERROR: Unknown option '{arg}' for config migrate.", file=sys.stderr)
+            return 1
+        else:
+            paths.append(arg)
+
+    if migrate_all and paths:
+        print("ERROR: --all cannot be combined with explicit paths.", file=sys.stderr)
+        return 1
+
+    results: list[MigrationResult] = []
+    try:
+        if migrate_all or not paths:
+            results = migrate_all_configs(
+                dry_run=dry_run,
+                quiet=(quiet or use_json),
+                overwrite=overwrite,
+            )
+        else:
+            for p_str in paths:
+                results.append(
+                    migrate_conf_file(
+                        p_str,
+                        dry_run=dry_run,
+                        quiet=(quiet or use_json),
+                        overwrite=overwrite,
+                    )
+                )
+    except (ConfigError, FileNotFoundError, OSError) as exc:
+        if isinstance(exc, FileNotFoundError) and exc.errno == errno.ENOENT:
+            print(f"ERROR: Configuration file not found: {exc.filename}", file=sys.stderr)
+        else:
+            print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if use_json:
+        payload = {
+            "dry_run": dry_run,
+            "results": [
+                {
+                    "kind": r.kind,
+                    "name": r.name,
+                    "source_path": safe_display(str(r.source_path)),
+                    "target_path": safe_display(str(r.target_path)),
+                    "backup_path": safe_display(str(r.backup_path)),
+                    "status": r.status,
+                }
+                for r in results
+            ],
+        }
+        print(json.dumps(payload, indent=2))
+    return 0
