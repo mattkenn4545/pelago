@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -55,9 +56,12 @@ from pelago.state_db import VaultStateDB
 from pelago.sys_ops import (
     FileLock,
     PrivilegeManager,
+    SimulateOverlayBackend,
     SystemBackend,
     get_backend,
+    pool_lock_path,
     safe_display,
+    vault_lock_path,
 )
 
 
@@ -680,6 +684,62 @@ def _select_migrate_destination(
     )
 
 
+def _resolve_migrate_backend(
+    backend: SystemBackend | None,
+    simulate: bool,
+) -> SystemBackend:
+    """Wrap caller-supplied backends in SimulateOverlayBackend when simulate=True."""
+    if backend is None:
+        return get_backend(simulate=simulate)
+    if simulate and not backend.is_simulate:
+        return SimulateOverlayBackend(backend)
+    return backend
+
+
+def _prepare_migrate_user_paths(
+    vault: VaultConfig,
+    backend: SystemBackend,
+    log_path: Path,
+) -> None:
+    """Ensure migrate log, lock, and state DB paths exist with vault_user ownership before priv-drop."""
+    if backend.is_test_mode or os.geteuid() != 0 or vault.user == "root":
+        return
+    uid, gid = _resolve_uid_gid(vault.user, vault.group)
+    if uid == 0 and gid == 0:
+        return
+
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        if not log_path.exists():
+            fd = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_CLOEXEC, 0o644)
+            os.close(fd)
+        os.chown(log_path, uid, gid)
+    except OSError:
+        pass
+
+    vlock = vault_lock_path(vault.name)
+    try:
+        vlock.parent.mkdir(parents=True, exist_ok=True)
+        if not vlock.exists():
+            fd = os.open(vlock, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o644)
+            os.close(fd)
+        os.chown(vlock, uid, gid)
+    except OSError:
+        pass
+
+    with VaultStateDB(
+        vault.name,
+        state_dir=get_state_dir(),
+        readonly=False,
+        vault_user=vault.user,
+    ) as db:
+        for suffix in ("", "-journal"):
+            p = Path(f"{db.db_path}{suffix}")
+            if p.exists():
+                with suppress(OSError):
+                    os.chown(p, uid, gid)
+
+
 def migrate_vault(
     vault: VaultConfig,
     *,
@@ -691,12 +751,13 @@ def migrate_vault(
     json_output: bool = False,
 ) -> tuple[int, dict[str, object]]:
     """Execute zero-downtime parallel migration from legacy source dirs into vault branches."""
-    eff_backend = backend if backend is not None else get_backend(simulate=simulate)
+    eff_backend = _resolve_migrate_backend(backend, simulate)
+    eff_sim = simulate or eff_backend.is_simulate
     log_path = _migrate_log_path(vault.name)
     logger = _MigrateLogger(
         vault.name,
         log_path=log_path,
-        simulate=simulate,
+        simulate=eff_sim,
         json_output=json_output,
     )
 
@@ -706,17 +767,28 @@ def migrate_vault(
         logger.log(f"[MIGRATE] {msg}", error=True)
         return 1, {"vault": vault.name, "status": "error", "error": msg}
 
-    lock_path = _migrate_lock_path(vault.name)
-    lock = FileLock(lock_path, exclusive=True, blocking=False)
-    try:
-        lock.acquire()
-    except BlockingIOError:
-        msg = f"Migration already running for vault {vault.name}"
-        logger.log(f"[MIGRATE] {msg}", error=True)
-        return 1, {"vault": vault.name, "status": "busy", "error": msg}
+    migrate_lock: FileLock | None = None
+    pool_lock: FileLock | None = None
+    vault_lock: FileLock | None = None
+    if not eff_sim:
+        migrate_lock = FileLock(_migrate_lock_path(vault.name), exclusive=True, blocking=False)
+        try:
+            migrate_lock.acquire()
+        except BlockingIOError:
+            msg = f"Migration already running for vault {vault.name}"
+            logger.log(f"[MIGRATE] {msg}", error=True)
+            return 1, {"vault": vault.name, "status": "busy", "error": msg}
 
     priv_mgr = PrivilegeManager(test_mode=eff_backend.is_test_mode)
     try:
+        if not eff_sim:
+            _prepare_migrate_user_paths(vault, eff_backend, log_path)
+            if vault.pool:
+                pool_lock = FileLock(pool_lock_path(vault.pool), exclusive=True, blocking=True)
+                pool_lock.acquire()
+            vault_lock = FileLock(vault_lock_path(vault.name), exclusive=True, blocking=True)
+            vault_lock.acquire()
+
         existing_sources: list[MigrationSource] = []
         missing_sources: list[str] = []
         for src in resolved_sources:
@@ -736,7 +808,7 @@ def migrate_vault(
             summary: dict[str, object] = {
                 "vault": vault.name,
                 "status": "completed",
-                "simulate": simulate,
+                "simulate": eff_sim,
                 "copied_units": 0,
                 "copied_bytes": 0,
                 "failed_units": 0,
@@ -756,7 +828,7 @@ def migrate_vault(
                     "copied_bytes": 0,
                     "log_file": str(log_path),
                 },
-                simulate=simulate,
+                simulate=eff_sim,
             )
             return 0, summary
 
@@ -792,7 +864,7 @@ def migrate_vault(
             if not skip_hooks:
                 with priv_mgr.as_root():
                     hook_results = _run_post_drain_hooks(
-                        vault, drained_paths, log_path, logger, simulate=simulate
+                        vault, drained_paths, log_path, logger, simulate=eff_sim
                     )
             done_payload: dict[str, object] = {
                 "vault": vault.name,
@@ -805,10 +877,10 @@ def migrate_vault(
                 "deferred_units": 0,
                 "log_file": str(log_path),
             }
-            _write_migrate_state(vault.name, done_payload, simulate=simulate)
+            _write_migrate_state(vault.name, done_payload, simulate=eff_sim)
             return 0, {
                 **done_payload,
-                "simulate": simulate,
+                "simulate": eff_sim,
                 "sources": [
                     {
                         "path": q.source.path,
@@ -826,7 +898,7 @@ def migrate_vault(
 
         sim_snapshot = snapshot.clone()
         db: VaultStateDB | None = None
-        if not simulate:
+        if not eff_sim:
             db = VaultStateDB(
                 vault.name,
                 state_dir=get_state_dir(),
@@ -852,14 +924,14 @@ def migrate_vault(
                     for q in source_queues
                 ],
             },
-            simulate=simulate,
+            simulate=eff_sim,
         )
 
         drop_uid, drop_gid = _resolve_uid_gid(vault.user, vault.group)
         can_drop = _sources_accessible_as_user(
             priv_mgr, vault, [q.source.path for q in source_queues]
         )
-        need_chown = (not simulate) and priv_mgr.is_root and (not can_drop) and (
+        need_chown = (not eff_sim) and priv_mgr.is_root and (not can_drop) and (
             drop_uid != 0 or drop_gid != 0
         )
 
@@ -878,7 +950,7 @@ def migrate_vault(
             dst_label: str,
             unit: UnitInfo,
         ) -> None:
-            if simulate or db is None:
+            if eff_sim or db is None:
                 return
             db.upsert_active_transfer(
                 ActiveTransfer(
@@ -945,7 +1017,8 @@ def migrate_vault(
                     src_branch=q.source.path,
                     dst_branch=dst_br.path,
                     verify_checksum=vault.rebalance.verify_checksum,
-                    non_posix=False,
+                    non_posix=eff_backend.is_non_posix(src_path)
+                    or eff_backend.is_non_posix(dst_br.path),
                     atomic_swap=(unit.unit_type == "dir"),
                     update_only=(unit.unit_type == "dir"),
                     remove_source=True,
@@ -965,7 +1038,7 @@ def migrate_vault(
             return None
 
         def _on_progress(job: TransferJob, done: int, _total: int) -> None:
-            if simulate or db is None:
+            if eff_sim or db is None:
                 return
             now_mono = time.monotonic()
             with progress_lock:
@@ -985,7 +1058,7 @@ def migrate_vault(
             q, slot, unit, dst_br = meta
             q.active_slots.discard(slot)
 
-            if not simulate and db is not None:
+            if not eff_sim and db is not None:
                 active_ids.discard(res.job.job_id)
                 db.delete_active_transfer(res.job.job_id)
 
@@ -1050,7 +1123,7 @@ def migrate_vault(
                     )
             cancelled = scheduler.cancel_event.is_set()
         finally:
-            if not simulate and db is not None:
+            if not eff_sim and db is not None:
                 for tid in list(active_ids):
                     try:
                         db.delete_active_transfer(tid)
@@ -1063,7 +1136,7 @@ def migrate_vault(
         if not cancelled:
             for q in source_queues:
                 if q.failed_units == 0 and q.deferred_units == 0:
-                    if not simulate:
+                    if not eff_sim:
                         _prune_empty_source_subdirs(q.source.path, eff_backend)
                     drained_sources.append(q.source.path)
 
@@ -1071,7 +1144,7 @@ def migrate_vault(
         if not skip_hooks and not cancelled and drained_sources:
             with priv_mgr.as_root():
                 hook_results = _run_post_drain_hooks(
-                    vault, drained_sources, log_path, logger, simulate=simulate
+                    vault, drained_sources, log_path, logger, simulate=eff_sim
                 )
 
         total_copied_units = sum(q.copied_units for q in source_queues)
@@ -1089,7 +1162,7 @@ def migrate_vault(
         final_summary: dict[str, object] = {
             "vault": vault.name,
             "status": status_str,
-            "simulate": simulate,
+            "simulate": eff_sim,
             "started_at": started_at,
             "finished_at": time.time(),
             "copied_units": total_copied_units,
@@ -1129,11 +1202,16 @@ def migrate_vault(
                 "deferred_units": total_deferred,
                 "log_file": str(log_path),
             },
-            simulate=simulate,
+            simulate=eff_sim,
         )
         return exit_code, final_summary
     finally:
-        lock.release()
+        if vault_lock is not None:
+            vault_lock.release()
+        if pool_lock is not None:
+            pool_lock.release()
+        if migrate_lock is not None:
+            migrate_lock.release()
 
 
 def _start_background_migration(
@@ -1177,14 +1255,24 @@ def _start_background_migration(
         }
         return 0, payload
 
+    pkg_root = str(Path(__file__).resolve().parent.parent)
+    existing_pp = os.environ.get("PYTHONPATH", "")
+    pp_parts = [p for p in existing_pp.split(os.pathsep) if p and p != pkg_root]
+    eff_pythonpath = os.pathsep.join([pkg_root, *pp_parts])
+
     if _systemd_available(backend):
         unit_name = _systemd_unit_name(vault.name)
+        env_args: list[str] = [f"--setenv=PYTHONPATH={eff_pythonpath}"]
+        for key in sorted(os.environ):
+            if key.startswith("PELAGO_"):
+                env_args.append(f"--setenv={key}={os.environ[key]}")
         cmd = [
             "systemd-run",
             f"--unit={unit_name}",
             "--collect",
             "--property=Nice=19",
             "--property=IOSchedulingClass=idle",
+            *env_args,
             "--",
             *fg_cmd,
         ]
@@ -1211,6 +1299,8 @@ def _start_background_migration(
         _write_migrate_state(vault.name, state_payload, simulate=False)
         return 0, state_payload
 
+    bg_env = dict(os.environ)
+    bg_env["PYTHONPATH"] = eff_pythonpath
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("a", encoding="utf-8", errors="surrogateescape") as log_fh:
         proc = subprocess.Popen(
@@ -1220,7 +1310,7 @@ def _start_background_migration(
             stderr=subprocess.STDOUT,
             start_new_session=True,
             close_fds=True,
-            env=dict(os.environ),
+            env=bg_env,
         )
 
     state_payload = {

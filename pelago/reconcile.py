@@ -83,6 +83,7 @@ from pelago.scanner import (
     find_open_writers,
     has_open_writer,
     is_ignored_entry_name,
+    scan_branch_units,
     scan_files_in_root,
     scan_pool_snapshot,
 )
@@ -525,8 +526,20 @@ def _is_vault_mounted(vault: VaultConfig, backend: SystemBackend) -> bool:
     )
 
 
+def _precreate_user_lock(lock_path: Path, uid: int, gid: int) -> None:
+    """Pre-create and chown a lockfile as root before dropping privileges."""
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        if not lock_path.exists():
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o644)
+            os.close(fd)
+        os.chown(lock_path, uid, gid)
+    except OSError:
+        pass
+
+
 def _prepare_user_paths(vault: VaultConfig, backend: SystemBackend) -> None:
-    """Ensure vault-owned DB/log paths exist with VAULT_USER ownership before priv drop."""
+    """Ensure vault-owned DB/log/lock paths exist with VAULT_USER ownership before priv drop."""
     if backend.is_test_mode or os.geteuid() != 0 or vault.user == "root":
         return
     import grp
@@ -550,15 +563,10 @@ def _prepare_user_paths(vault: VaultConfig, backend: SystemBackend) -> None:
     except OSError:
         pass
 
-    vlock = vault_lock_path(vault.name)
-    try:
-        vlock.parent.mkdir(parents=True, exist_ok=True)
-        if not vlock.exists():
-            fd = os.open(vlock, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o644)
-            os.close(fd)
-        os.chown(vlock, uid, gid)
-    except OSError:
-        pass
+    _precreate_user_lock(vault_lock_path(vault.name), uid, gid)
+    _precreate_user_lock(mirror_lock_path(f"vault:{vault.name}"), uid, gid)
+    for ms in vault.resolved_mirrors:
+        _precreate_user_lock(mirror_lock_path(ms.path), uid, gid)
 
     with VaultStateDB(vault.name, vault_user=vault.user) as db:
         for suffix in ("", "-journal"):
@@ -1862,6 +1870,129 @@ def _sync_replicas(
     return True
 
 
+def _drain_standalone_symlinks(
+    vault: VaultConfig,
+    pool_vaults: Sequence[VaultConfig],
+    snapshot: PoolSnapshot,
+    dbr: BranchInfo,
+    tgt_replicas: int,
+    role: object,
+    backend: SystemBackend,
+    sim_backend: SimulateOverlayBackend | None,
+    logger: _VaultLogger,
+    counters: _SimCounters,
+    *,
+    simulate: bool,
+) -> int:
+    """Drain standalone symlinks from a drained/removing branch onto healthy RW branches."""
+    if not backend.is_dir(dbr.path):
+        return 0
+    rw = active_rw_branches(vault, snapshot)
+    ro = [
+        b
+        for b in snapshot.vault_branches.get(vault.name, ())
+        if b.mode == "RO" and not b.is_staging and not b.is_drained and not b.is_removing
+    ]
+    non_staged_healthy = [*rw, *ro]
+    if not rw:
+        return 0
+
+    drained_root = Path(dbr.path)
+    symlinks: list[tuple[str, Path, str]] = []
+    stack: list[tuple[Path, str]] = [(drained_root, "")]
+    while stack:
+        cur_abs, cur_rel = stack.pop()
+        try:
+            with os.scandir(cur_abs) as it:
+                entries = sorted(it, key=lambda e: os.fsencode(e.name))
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.name in DEFAULT_SYNC_EXCLUDES or entry.name.startswith(".rebalance."):
+                continue
+            rel = f"{cur_rel}/{entry.name}" if cur_rel else entry.name
+            ep = Path(entry.path)
+            if sim_backend is not None and sim_backend._is_under_deleted(sim_backend._norm(ep)):
+                continue
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                try:
+                    target = os.readlink(ep)
+                except OSError:
+                    continue
+                symlinks.append((rel, ep, target))
+            elif stat.S_ISDIR(st.st_mode):
+                stack.append((ep, rel))
+
+    changes = 0
+    for rel, src_p, target in symlinks:
+        existing_healthy: list[BranchInfo] = []
+        for hbr in non_staged_healthy:
+            cand = Path(hbr.path) / rel
+            if cand.is_symlink():
+                with suppress(OSError):
+                    if os.readlink(cand) == target:
+                        existing_healthy.append(hbr)
+
+        needed = max(0, (1 if vault.storage.replication == 1 else tgt_replicas) - len(existing_healthy))
+        if needed > 0:
+            used_paths = {b.path for b in existing_healthy}
+            for _ in range(needed):
+                dst_br = pick_destination_branch_for_size(
+                    vault,
+                    snapshot,
+                    0,
+                    excluded_branches=used_paths,
+                    role=role,  # type: ignore[arg-type]
+                    pool_vaults=pool_vaults,
+                )
+                if dst_br is None:
+                    break
+                used_paths.add(dst_br.path)
+                dst_p = Path(dst_br.path) / rel
+                logger.log(
+                    f"[DRAIN] Copying symlink {dbr.disk_name}:{rel} -> {dst_br.disk_name}"
+                )
+                if simulate:
+                    if sim_backend is not None:
+                        sim_backend.simulate_copy(src_p, dst_p, 0)
+                    counters.copy_count += 1
+                    existing_healthy.append(dst_br)
+                else:
+                    try:
+                        dst_p.parent.mkdir(parents=True, exist_ok=True)
+                        if os.path.lexists(dst_p):
+                            if not (dst_p.is_symlink() and os.readlink(dst_p) == target):
+                                continue
+                        else:
+                            os.symlink(target, dst_p)
+                        existing_healthy.append(dst_br)
+                    except OSError as exc:
+                        logger.log(f"[WARN] Failed copying symlink '{rel}' to {dst_br.disk_name}: {exc}")
+
+        req = 1 if vault.storage.replication == 1 else max(1, tgt_replicas)
+        if len(existing_healthy) >= req:
+            logger.log(f"[DRAIN] Removing drained symlink {dbr.disk_name}:{rel}")
+            if simulate:
+                if sim_backend is not None:
+                    sim_backend.simulate_delete(src_p, 0, root=dbr.disk_root)
+                counters.delete_count += 1
+            else:
+                with suppress(OSError):
+                    os.unlink(src_p)
+            changes += 1
+        else:
+            logger.log_passive(
+                "WARN",
+                f"[WARN] Deferring drain removal of symlink {dbr.disk_name}:{rel}.",
+                key=f"DRAIN-LNK:{rel}",
+            )
+    return changes
+
+
 def _drain_branches(
     vault: VaultConfig,
     pool_vaults: Sequence[VaultConfig],
@@ -1897,15 +2028,125 @@ def _drain_branches(
     min_free = vault.effective_min_free_bytes
     role = resolve_vault_role(vault, pool_vaults)
 
+    def _scan_drained_units(dbr: BranchInfo) -> list[UnitInfo]:
+        scanned = scan_branch_units(
+            dbr.path,
+            vault.colocate,
+            disk_name=dbr.disk_name,
+            include_zero_size=True,
+        )
+        if sim_backend is not None:
+            scanned = [
+                u
+                for u in scanned
+                if not sim_backend._is_under_deleted(sim_backend._norm(Path(dbr.path) / u.rel_path))
+            ]
+        return scanned
+
     if vault.storage.replication > 1:
         rep_summary = analyze_replicas(vault, snapshot)
         tgt_r = rep_summary.target_replicas
+        rw_all = active_rw_branches(vault, snapshot)
+        ro_all = [
+            b
+            for b in snapshot.vault_branches.get(vault.name, ())
+            if b.mode == "RO" and not b.is_staging and not b.is_drained and not b.is_removing
+        ]
+        healthy_all = [*rw_all, *ro_all]
+
         for dbr in drained:
-            units = list(snapshot.branch_units.get((vault.name, dbr.path), {}).values())
-            units.sort(key=lambda u: fs_key(u.rel_path))
+            units = _scan_drained_units(dbr)
             for unit in units:
                 if unit.has_excluded:
                     continue
+                if unit.size_bytes == 0:
+                    existing_h: list[BranchInfo] = []
+                    for hbr in healthy_all:
+                        hp = Path(hbr.path) / unit.rel_path
+                        if (unit.unit_type == "file" and backend.is_file(hp)) or (
+                            unit.unit_type == "dir" and backend.is_dir(hp)
+                        ):
+                            existing_h.append(hbr)
+                    need_cnt = max(0, tgt_r - len(existing_h))
+                    if need_cnt > 0:
+                        used_p = {b.path for b in existing_h}
+                        for _ in range(need_cnt):
+                            dst_br = pick_destination_branch_for_size(
+                                vault,
+                                snapshot,
+                                0,
+                                excluded_branches=used_p,
+                                role=role,
+                                pool_vaults=pool_vaults,
+                            )
+                            if dst_br is None:
+                                break
+                            used_p.add(dst_br.path)
+                            src_ep = os.path.join(dbr.path, unit.rel_path)
+                            dst_ep = os.path.join(dst_br.path, unit.rel_path)
+                            logger.log(
+                                f"[REPLICATE] Copying zero-size {unit.unit_type} {dbr.disk_name}:{unit.rel_path} "
+                                f"-> {dst_br.disk_name}"
+                            )
+                            job = TransferJob(
+                                job_id=f"drain0-{vault.name}-{uuid.uuid4().hex[:8]}",
+                                kind=TransferKind.REPLICATE,
+                                vault=vault.name,
+                                src_path=src_ep,
+                                dst_path=dst_ep,
+                                rel_path=unit.rel_path,
+                                unit_type=unit.unit_type,
+                                size_bytes=0,
+                                src_disk=dbr.disk_root,
+                                dst_disk=dst_br.disk_root,
+                                src_branch=dbr.path,
+                                dst_branch=dst_br.path,
+                                verify_checksum=vault.rebalance.verify_checksum,
+                                non_posix=backend.is_non_posix(dbr.path) or backend.is_non_posix(dst_br.path),
+                                atomic_swap=True,
+                            )
+                            res = execute_transfer_job(job, backend=backend)
+                            if res.success:
+                                existing_h.append(dst_br)
+                                snapshot.apply_copy(vault.name, dst_br.path, unit, dst_br.disk_root)
+                                if simulate:
+                                    counters.copy_count += 1
+                    if len(existing_h) >= tgt_r >= 1:
+                        auth_br = existing_h[0]
+                        logger.log(
+                            f"[DRAIN] Removing drained {unit.unit_type} {dbr.disk_name}:{unit.rel_path} "
+                            f"({len(existing_h)} healthy replica(s) verified)"
+                        )
+                        src_p = Path(dbr.path) / unit.rel_path
+                        if simulate:
+                            if sim_backend is not None:
+                                sim_backend.simulate_delete(src_p, 0, root=dbr.disk_root)
+                            counters.delete_count += 1
+                        elif unit.unit_type == "dir":
+                            safe_remove_copied_tree(
+                                src_p,
+                                Path(auth_br.path) / unit.rel_path,
+                                non_posix=backend.is_non_posix(dbr.path),
+                                backend=backend,
+                            )
+                        else:
+                            safe_remove_copied_file(
+                                src_p,
+                                Path(auth_br.path) / unit.rel_path,
+                                non_posix=backend.is_non_posix(dbr.path),
+                                backend=backend,
+                            )
+                        snapshot.apply_delete(vault.name, dbr.path, unit.rel_path, 0, dbr.disk_root)
+                        drain_changes += 1
+                    else:
+                        logger.log_passive(
+                            "WARN",
+                            f"[WARN] Deferring drain removal of {dbr.disk_name}:{unit.rel_path} "
+                            f"(healthy={len(existing_h)} < target={tgt_r}).",
+                            key=f"DRAIN-DEFER:{unit.rel_path}",
+                        )
+                    continue
+
                 ctx = _collect_unit_replica_ctx(vault, snapshot, unit.rel_path)
                 healthy_cnt = len(ctx[1]) + len(ctx[2]) if ctx is not None else 0
                 if healthy_cnt >= tgt_r >= 1:
@@ -1947,14 +2188,25 @@ def _drain_branches(
                         f"(healthy={healthy_cnt} < target={tgt_r}).",
                         key=f"DRAIN-DEFER:{unit.rel_path}",
                     )
+            drain_changes += _drain_standalone_symlinks(
+                vault,
+                pool_vaults,
+                snapshot,
+                dbr,
+                tgt_r,
+                role,
+                backend,
+                sim_backend,
+                logger,
+                counters,
+                simulate=simulate,
+            )
     else:
         # REPLICATION == 1: parallel disjoint-spindle move from drained branches to healthy RW
         pending: list[tuple[BranchInfo, UnitInfo]] = []
         for dbr in drained:
-            units = list(snapshot.branch_units.get((vault.name, dbr.path), {}).values())
-            units.sort(key=lambda u: fs_key(u.rel_path))
-            for unit in units:
-                if not unit.has_excluded and unit.size_bytes > 0:
+            for unit in _scan_drained_units(dbr):
+                if not unit.has_excluded:
                     pending.append((dbr, unit))
 
         while pending:
@@ -2079,6 +2331,21 @@ def _drain_branches(
                 drain_changes += 1
 
             pending = next_pending
+
+        for dbr in drained:
+            drain_changes += _drain_standalone_symlinks(
+                vault,
+                pool_vaults,
+                snapshot,
+                dbr,
+                1,
+                role,
+                backend,
+                sim_backend,
+                logger,
+                counters,
+                simulate=simulate,
+            )
 
     if drain_changes > 0 and not simulate:
         _prune_empty_unit_shadows(vault, snapshot, simulate=False)
@@ -5527,33 +5794,33 @@ def reconcile_vault(
                     f"[PREEMPT] Yielding pool '{vault.pool}' ({phase}) "
                     f"to higher-priority vault '{sib.name}' ({dec.reason})."
                 )
-                if not eff_sim:
-                    _prepare_user_paths(sib, active_backend)
-                with (
-                    priv_mgr.as_root(),
-                    priv_mgr.as_user(sib.user, sib.group),
-                    FileLock(vault_lock_path(sib.name), blocking=True),
-                    VaultStateDB(sib.name, vault_user=sib.user) as sdb,
-                ):
-                    s_logger = _VaultLogger(sib, active_backend, sdb, simulate=False)
-                    s_counters = _SimCounters()
-                    _run_vault_core_stages(
-                        sib,
-                        pool_vaults,
-                        snapshot,
-                        active_backend,
-                        priv_mgr,
-                        sdb,
-                        s_logger,
-                        s_counters,
-                        simulate=False,
-                        sync_dirs_only=False,
-                        force_prune=force_prune,
-                        incoming_size=0,
-                        once=False,
-                        is_pool_pass=False,
-                    )
-                    s_logger.finalize()
+                with priv_mgr.as_root():
+                    if not eff_sim:
+                        _prepare_user_paths(sib, active_backend)
+                    with (
+                        priv_mgr.as_user(sib.user, sib.group),
+                        FileLock(vault_lock_path(sib.name), blocking=True),
+                        VaultStateDB(sib.name, vault_user=sib.user) as sdb,
+                    ):
+                        s_logger = _VaultLogger(sib, active_backend, sdb, simulate=False)
+                        s_counters = _SimCounters()
+                        _run_vault_core_stages(
+                            sib,
+                            pool_vaults,
+                            snapshot,
+                            active_backend,
+                            priv_mgr,
+                            sdb,
+                            s_logger,
+                            s_counters,
+                            simulate=False,
+                            sync_dirs_only=False,
+                            force_prune=force_prune,
+                            incoming_size=0,
+                            once=False,
+                            is_pool_pass=False,
+                        )
+                        s_logger.finalize()
                 rem_dec = check_preemption(
                     vault, [sib], snapshot, now_epoch=active_backend.now()
                 )
@@ -5639,10 +5906,11 @@ def reconcile_vault(
                     now_epoch=active_backend.now(),
                 )
                 if dec.preempt and dec.target_vault == sib.name:
-                    with priv_mgr.as_root(), priv_mgr.as_user(sib.user, sib.group):
+                    with priv_mgr.as_root():
                         if not eff_sim:
                             _prepare_user_paths(sib, active_backend)
                         with (
+                            priv_mgr.as_user(sib.user, sib.group),
                             FileLock(vault_lock_path(sib.name), blocking=True),
                             VaultStateDB(sib.name, vault_user=sib.user) as sdb,
                         ):

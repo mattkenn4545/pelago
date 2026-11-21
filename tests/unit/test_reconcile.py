@@ -9,12 +9,18 @@ import os
 import subprocess
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
 from pelago import get_state_dir
-from pelago.conf import load_pool_config, save_pool_config, save_vault_config
-from pelago.migrate import run_migrate_cli
+from pelago.conf import (
+    load_pool_config,
+    load_vault_config,
+    save_pool_config,
+    save_vault_config,
+)
+from pelago.migrate import migrate_vault, run_migrate_cli
 from pelago.models import (
     BalanceStrategy,
     ColocateConfig,
@@ -29,13 +35,20 @@ from pelago.models import (
     StageSpec,
     StagingConfig,
     StorageConfig,
+    TransferJob,
     TransferKind,
     TriState,
     VaultConfig,
 )
 from pelago.reconcile import reconcile_pool, reconcile_vault, run_rebalance_cli
 from pelago.state_db import PoolStateDB, VaultStateDB
-from pelago.sys_ops import FileLock, get_backend, pool_lock_path
+from pelago.sys_ops import (
+    FileLock,
+    get_backend,
+    mirror_lock_path,
+    pool_lock_path,
+    vault_lock_path,
+)
 
 
 class _ReconcileTestBase(unittest.TestCase):
@@ -848,6 +861,144 @@ class TestRemovingDisksFinalization(_ReconcileTestBase):
         self.assertIn("01", slots)
         self.assertIn("03", slots)
 
+    def test_removing_disk_drains_zero_byte_files_and_symlinks_across_replications(self) -> None:
+        # Defect 3 regression (REPLICATION=1): 0-byte regular file, 0-byte dir unit, and standalone symlink
+        disks = (
+            self._make_disk("01", total_bytes=10_000),
+            self._make_disk("02", total_bytes=10_000, state=DiskState.REMOVING),
+        )
+        self._make_pool("main", disks=disks)
+        self._make_vault("media", min_free_bytes=100, threshold_bytes=5000)
+
+        self._write_file(self.disks_base / "disk01" / "media" / "Keep" / "ok.mkv", b"K" * 100)
+        self._write_file(self.disks_base / "disk02" / "media" / "zero.bin", b"")
+        self._write_file(self.disks_base / "disk02" / "media" / "ZeroShow" / "empty.mkv", b"")
+        symlink_src = self.disks_base / "disk02" / "media" / "alias.lnk"
+        os.symlink("/target/referenced", symlink_src)
+
+        self.assertEqual(reconcile_vault("media"), 0)
+        self.assertTrue((self.disks_base / "disk01" / "media" / "zero.bin").is_file())
+        self.assertTrue((self.disks_base / "disk01" / "media" / "ZeroShow" / "empty.mkv").is_file())
+        dst_link = self.disks_base / "disk01" / "media" / "alias.lnk"
+        self.assertTrue(dst_link.is_symlink())
+        self.assertEqual(os.readlink(dst_link), "/target/referenced")
+        reloaded = load_pool_config("main")
+        self.assertEqual([d.slot for d in reloaded.disks], ["01"])
+
+    def test_removing_disk_drains_zero_byte_files_replication_2(self) -> None:
+        # Defect 3 regression (REPLICATION=2): 0-byte file on REMOVING disk replicated & finalized
+        disks = (
+            self._make_disk("01", total_bytes=10_000),
+            self._make_disk("02", total_bytes=10_000),
+            self._make_disk("03", total_bytes=10_000, state=DiskState.REMOVING),
+        )
+        self._make_pool("main2", disks=disks)
+        self._make_vault("docs", pool="main2", replication=2, colocate=ColocateConfig(depth=0))
+
+        self._write_file(self.disks_base / "disk03" / "docs" / "empty.txt", b"")
+        self.assertEqual(reconcile_vault("docs"), 0)
+        self.assertTrue((self.disks_base / "disk01" / "docs" / "empty.txt").is_file())
+        self.assertTrue((self.disks_base / "disk02" / "docs" / "empty.txt").is_file())
+        self.assertFalse((self.disks_base / "disk03" / "docs" / "empty.txt").exists())
+        self.assertEqual([d.slot for d in load_pool_config("main2").disks], ["01", "02"])
+
+    def test_prepare_user_paths_precreates_mirror_locks_and_preempt_calls_under_as_root(
+        self,
+    ) -> None:
+        # Defect 1 & 2 regression: _prepare_user_paths precreates mirror locks and runs inside as_root()
+        import pelago.reconcile as rec_mod
+
+        disks = (self._make_disk("01", total_bytes=20_000),)
+        mir_dst = self.root / "mir_target"
+        mir_dst.mkdir(parents=True, exist_ok=True)
+        (mir_dst / ".pelago-mirror-id").write_text("id=m1\n", encoding="utf-8")
+        self._make_pool("main", disks=disks)
+        self._make_vault(
+            "low",
+            priority=10,
+            mirrors=MirrorsConfig(
+                paths=(MirrorSpec(path=str(mir_dst), mirror_id="m1", require_mount=False),)
+            ),
+        )
+        self._make_vault("high", priority=90)
+        save_vault_config(replace(load_vault_config("low"), user="nobody", group="nogroup"))
+        save_vault_config(replace(load_vault_config("high"), user="daemon", group="daemon"))
+
+        # Verify Defect 2: _prepare_user_paths precreates & chowns vault + mirror lock paths
+        low_cfg = load_vault_config("low")
+        fake_backend = mock.MagicMock()
+        fake_backend.is_test_mode = False
+        chown_paths: list[Path] = []
+        fake_pw = mock.MagicMock(pw_uid=1001, pw_gid=1001)
+        fake_grp = mock.MagicMock(gr_gid=1002)
+        with (
+            mock.patch("pelago.reconcile.os.geteuid", return_value=0),
+            mock.patch("pwd.getpwnam", return_value=fake_pw),
+            mock.patch("grp.getgrnam", return_value=fake_grp),
+            mock.patch(
+                "pelago.reconcile.os.chown",
+                side_effect=lambda p, _u, _g: chown_paths.append(Path(p)),
+            ),
+        ):
+            rec_mod._prepare_user_paths(low_cfg, fake_backend)
+
+        expected_mir_vault_lock = mirror_lock_path("vault:low")
+        expected_mir_tgt_lock = mirror_lock_path(low_cfg.resolved_mirrors[0].path)
+        self.assertIn(vault_lock_path("low"), chown_paths)
+        self.assertIn(expected_mir_vault_lock, chown_paths)
+        self.assertIn(expected_mir_tgt_lock, chown_paths)
+        self.assertTrue(expected_mir_vault_lock.is_file())
+        self.assertTrue(expected_mir_tgt_lock.is_file())
+
+        # Verify Defect 1: preemption sibling _prepare_user_paths runs inside as_root() BEFORE as_user()
+        events: list[str] = []
+
+        @contextlib.contextmanager
+        def _rec_as_root(_self: object) -> object:
+            events.append("as_root:enter")
+            yield
+            events.append("as_root:exit")
+
+        @contextlib.contextmanager
+        def _rec_as_user(_self: object, user: str, _group: str | None = None) -> object:
+            events.append(f"as_user:{user}:enter")
+            yield
+            events.append(f"as_user:{user}:exit")
+
+        def _rec_prepare(v: VaultConfig, _b: object) -> None:
+            events.append(f"prepare:{v.name}")
+
+        def _fake_check_preempt(
+            cur: VaultConfig, _sibs: object, _snap: object, **_kwargs: object
+        ) -> object:
+            res = mock.MagicMock()
+            if cur.name == "low" and "prepare:high" not in events:
+                res.preempt = True
+                res.target_vault = "high"
+                res.reason = "priority"
+            else:
+                res.preempt = False
+                res.target_vault = ""
+                res.reason = ""
+            return res
+
+        with (
+            mock.patch("pelago.reconcile.PrivilegeManager.as_root", _rec_as_root),
+            mock.patch("pelago.reconcile.PrivilegeManager.as_user", _rec_as_user),
+            mock.patch("pelago.reconcile._prepare_user_paths", side_effect=_rec_prepare),
+            mock.patch("pelago.reconcile.check_preemption", side_effect=_fake_check_preempt),
+            mock.patch("pelago.reconcile._can_preempt", return_value=True),
+        ):
+            self.assertEqual(reconcile_vault("low"), 0)
+
+        idx_prep = events.index("prepare:high")
+        idx_root = max(i for i, e in enumerate(events[:idx_prep]) if e == "as_root:enter")
+        idx_root_exit = events.index("as_root:exit", idx_root)
+        idx_user = events.index("as_user:daemon:enter", idx_root)
+        self.assertGreater(idx_prep, idx_root)
+        self.assertLess(idx_prep, idx_user)
+        self.assertLess(idx_prep, idx_root_exit)
+
 
 class TestOutboundMirrorsAndLogSilence(_ReconcileTestBase):
     """Incremental outbound mirror sync (.pelago-archive, max_delete_pct, sentinel) & log silence."""
@@ -1120,6 +1271,107 @@ class TestMigrateEngine(_ReconcileTestBase):
             self.assertIn("--unit=pelago-migrate-media", cmd)
             self.assertIn("--property=Nice=19", cmd)
             self.assertIn("--property=IOSchedulingClass=idle", cmd)
+            # Defect 4 regression: passes PYTHONPATH=<pkg_root> and active PELAGO_* env vars
+            self.assertTrue(any(arg.startswith("--setenv=PYTHONPATH=") for arg in cmd))
+            self.assertIn(f"--setenv=PELAGO_CONF_DIR={self.conf_dir}", cmd)
+            self.assertIn(f"--setenv=PELAGO_STATE_DIR={self.state_dir}", cmd)
+
+    def test_migrate_locks_simulate_wrapper_user_paths_and_non_posix(self) -> None:
+        # Defect 5 & 6 regressions: simulate wraps caller backend, pool+vault locks acquired,
+        # migrate log/vault lock chowned before as_user(), and non_posix propagated.
+        import pelago.migrate as mig_mod
+
+        disks = (
+            self._make_disk("01", total_bytes=20_000, fstype="exfat"),
+            self._make_disk("02", total_bytes=20_000, fstype="ext4"),
+        )
+        self._make_pool("main", disks=disks)
+        legacy_src = self.root / "legacy_locks"
+        self._write_file(legacy_src / "clip.mp4", b"DATA" * 30)
+        self._make_vault(
+            "media",
+            migration_sources=(MigrationSource(path=str(legacy_src), streams=1),),
+        )
+        v_cfg = load_vault_config("media")
+
+        # 5b: Passing non-simulate backend with simulate=True must wrap in SimulateOverlayBackend
+        plain_backend = get_backend(simulate=False)
+        rc_sim, payload_sim = migrate_vault(v_cfg, backend=plain_backend, simulate=True)
+        self.assertEqual(rc_sim, 0)
+        self.assertTrue(payload_sim["simulate"])
+        self.assertTrue((legacy_src / "clip.mp4").is_file())
+        self.assertFalse((self.disks_base / "disk01" / "media" / "clip.mp4").exists())
+        self.assertFalse((self.disks_base / "disk02" / "media" / "clip.mp4").exists())
+
+        # 5a & 6b: Track lock acquisition order (migrate -> pool -> vault) and TransferJob.non_posix
+        lock_events: list[tuple[str, bool]] = []
+        orig_filelock = mig_mod.FileLock
+
+        class _SpyLock:
+            def __init__(self, path: Path, *, exclusive: bool = True, blocking: bool = True) -> None:
+                self._inner = orig_filelock(path, exclusive=exclusive, blocking=blocking)
+                self._path = Path(path)
+                self._blocking = blocking
+
+            def acquire(self) -> _SpyLock:
+                lock_events.append(("acquire:" + self._path.name, self._blocking))
+                self._inner.acquire()
+                return self
+
+            def release(self) -> None:
+                if self._inner.is_held:
+                    lock_events.append(("release:" + self._path.name, self._blocking))
+                    self._inner.release()
+
+        observed_jobs: list[TransferJob] = []
+        orig_run = mig_mod.SpindleScheduler.run
+
+        def _spy_run(
+            sched_self: object, jobs: list[TransferJob], *args: object, **kwargs: object
+        ) -> object:
+            observed_jobs.extend(jobs)
+            return orig_run(sched_self, jobs, *args, **kwargs)  # type: ignore[arg-type]
+
+        with (
+            mock.patch.dict(os.environ, {"PELAGO_TEST_MIRROR_FSTYPE": "vfat"}),
+            mock.patch.object(mig_mod, "FileLock", _SpyLock),
+            mock.patch.object(mig_mod.SpindleScheduler, "run", autospec=True, side_effect=_spy_run),
+        ):
+            rc_live, _ = migrate_vault(v_cfg, backend=plain_backend, simulate=False)
+
+        self.assertEqual(rc_live, 0)
+        self.assertEqual(
+            lock_events,
+            [
+                ("acquire:pelago-migrate-media.lock", False),
+                ("acquire:pelago-pool-main.lock", True),
+                ("acquire:pelago-vault-media.lock", True),
+                ("release:pelago-vault-media.lock", True),
+                ("release:pelago-pool-main.lock", True),
+                ("release:pelago-migrate-media.lock", False),
+            ],
+        )
+        self.assertEqual(len(observed_jobs), 1)
+        self.assertTrue(observed_jobs[0].non_posix)
+
+        # 6a: _prepare_migrate_user_paths chowns migrate log & vault lock while euid==0 before as_user()
+        v_nonroot = replace(v_cfg, user="nobody", group="nogroup")
+        log_file = self.log_dir / "media-migrate.log"
+        chowned: list[Path] = []
+        with (
+            mock.patch("pelago.migrate.os.geteuid", return_value=0),
+            mock.patch("pelago.migrate._resolve_uid_gid", return_value=(65534, 65534)),
+            mock.patch(
+                "pelago.migrate.os.chown",
+                side_effect=lambda p, _u, _g: chowned.append(Path(p)),
+            ),
+        ):
+            fake_prod = mock.MagicMock()
+            fake_prod.is_test_mode = False
+            mig_mod._prepare_migrate_user_paths(v_nonroot, fake_prod, log_file)
+        self.assertIn(log_file, chowned)
+        self.assertIn(vault_lock_path("media"), chowned)
+        self.assertTrue(log_file.is_file())
 
 
 if __name__ == "__main__":
