@@ -23,6 +23,8 @@ from pelago.conf import (
     save_vault_config,
 )
 from pelago.ctl import (
+    collect_pool_status,
+    collect_vault_status,
     run_config_cli,
     run_init_cli,
     run_pool_cli,
@@ -784,3 +786,69 @@ class SetupCommandsTests(unittest.TestCase):
                     rc = run_setup_cli(["media"], simulate=True, backend=fake_b)
                 self.assertEqual(rc, 0)
                 self.assertIn("[SIMULATE]", out.getvalue())
+
+    def test_status_isolates_pelago_test_branches_for_pool_reapable(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            d1 = root / "disks" / "disk01"
+            d2 = root / "disks" / "disk02"
+            for d in (d1, d2):
+                (d / "media").mkdir(parents=True)
+                (d / "plots").mkdir(parents=True)
+                (d / "media" / ".pelago-test-df").write_text("1000 500\n", encoding="utf-8")
+                (d / "plots" / ".pelago-test-df").write_text("1000 500\n", encoding="utf-8")
+            (d1 / "plots" / "new.plot").write_bytes(b"P" * 80)
+
+            env = {
+                "PELAGO_CONF_DIR": str(root / "etc" / "vaults.d"),
+                "PELAGO_POOL_DIR": str(root / "etc" / "pools.d"),
+                "PELAGO_STATE_DIR": str(root / "state"),
+                "PELAGO_TEST_MODE": "1",
+                "PELAGO_TEST_BRANCHES": f"{d1 / 'media'}=RW:{d2 / 'media'}=RW",
+            }
+            with mock.patch.dict(os.environ, env):
+                pcfg = PoolConfig(
+                    name="prpool",
+                    disk_mount_base=str(root / "disks"),
+                    disk_label_prefix="pr-",
+                    disks=(
+                        DiskSpec(slot="01", device="ata-1"),
+                        DiskSpec(slot="02", device="ata-2"),
+                    ),
+                    conf_path=str(Path(env["PELAGO_POOL_DIR"]) / "prpool.toml"),
+                )
+                save_pool_config(pcfg)
+                save_vault_config(
+                    VaultConfig(
+                        name="pr_media",
+                        pool="prpool",
+                        pool_config=pcfg,
+                        mount=str(root / "mnt" / "pr_media"),
+                        branch_subdir="media",
+                        storage=StorageConfig(replication=1, min_free_bytes=100),
+                        conf_path=str(Path(env["PELAGO_CONF_DIR"]) / "pr_media.toml"),
+                    )
+                )
+                save_vault_config(
+                    VaultConfig(
+                        name="pr_plots",
+                        pool="prpool",
+                        pool_config=pcfg,
+                        mount=str(root / "mnt" / "pr_plots"),
+                        branch_subdir="plots",
+                        storage=StorageConfig(replication=-1, min_free_bytes=100),
+                        conf_path=str(Path(env["PELAGO_CONF_DIR"]) / "pr_plots.toml"),
+                    )
+                )
+
+                pool_st = collect_pool_status("prpool")
+                self.assertEqual(pool_st["reapable"]["total_bytes"], 80)
+                self.assertEqual(pool_st["reapable"]["total_files"], 1)
+
+                media_st = collect_vault_status("pr_media")
+                self.assertEqual(media_st["reapable"]["total_bytes"], 80)
+                self.assertGreater(media_st["effective_free_bytes"], media_st["raw_free_bytes"])
+
+                plots_st = collect_vault_status("pr_plots")
+                self.assertEqual(plots_st["reapable"]["total_bytes"], 80)
+                self.assertEqual(plots_st["reapable"]["total_files"], 1)

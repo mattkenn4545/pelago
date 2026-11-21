@@ -1374,5 +1374,262 @@ class TestMigrateEngine(_ReconcileTestBase):
         self.assertTrue(log_file.is_file())
 
 
+class TestSmokeRegressionFixes(_ReconcileTestBase):
+    """Regression tests for end-to-end defects surfaced during smoke-test sweep."""
+
+    def test_consolidate_split_unit_supersedes_older_duplicate_and_preserves_concurrent(
+        self,
+    ) -> None:
+        disks = (
+            self._make_disk("01", total_bytes=10_000, base_used=4_000),
+            self._make_disk("02", total_bytes=10_000, base_used=0),
+        )
+        self._make_pool("main", disks=disks)
+        self._make_vault(
+            "media",
+            colocate=ColocateConfig(depth=2),
+            min_free_bytes=100,
+            threshold_bytes=10_000_000,
+        )
+        d1 = self.disks_base / "disk01" / "media"
+        d2 = self.disks_base / "disk02" / "media"
+
+        ep1 = self._write_file(
+            d1 / "series" / "What's [2024]" / "Season 01" / "S01E01.mkv", b"E1" * 500
+        )
+        self._write_file(
+            d1 / "series" / "What's [2024]" / "tvshow.nfo",
+            b"OLD" * 30,
+            mtime_sec=1_700_000_000,
+        )
+        self._write_file(
+            d2 / "series" / "What's [2024]" / "Season 02" / "S02E01.mkv", b"E2" * 500
+        )
+        self._write_file(
+            d2 / "series" / "What's [2024]" / "tvshow.nfo",
+            b"NEWNFO" * 40,
+            mtime_sec=1_800_000_000,
+        )
+
+        with mock.patch.dict(os.environ, {"PELAGO_TEST_BRANCHES": f"{d1}=RW:{d2}=RW"}):
+            rc = reconcile_vault("media", once=True)
+
+        self.assertEqual(rc, 0)
+        self.assertFalse((d1 / "series" / "What's [2024]").exists())
+        self.assertTrue((d2 / "series" / "What's [2024]" / "Season 01" / "S01E01.mkv").is_file())
+        self.assertTrue((d2 / "series" / "What's [2024]" / "Season 02" / "S02E01.mkv").is_file())
+        self.assertEqual(
+            (d2 / "series" / "What's [2024]" / "tvshow.nfo").read_bytes(),
+            b"NEWNFO" * 40,
+        )
+        self.assertFalse(ep1.exists())
+
+        # Concurrent modification of older source file mid-consolidation must be preserved.
+        src_old = self._write_file(
+            d1 / "series" / "LiveShow" / "tvshow.nfo",
+            b"OLD_PRE",
+            mtime_sec=1_700_000_000,
+        )
+        self._write_file(
+            d2 / "series" / "LiveShow" / "tvshow.nfo",
+            b"MID_DST_250" * 10,
+            mtime_sec=1_800_000_000,
+        )
+        import pelago.reconcile as rec_mod
+
+        orig_swap = rec_mod._atomic_swap_dirs
+
+        def _mutating_swap(stage_dir: Path, dst_path: Path, backend: object) -> None:
+            orig_swap(stage_dir, dst_path, backend)  # type: ignore[arg-type]
+            # Simulate a live writer updating src_old right before fragment deletion.
+            src_old.write_bytes(b"CONCURRENT_NEW_WRITE")
+            os.utime(src_old, (1_900_000_000, 1_900_000_000))
+
+        with (
+            mock.patch.dict(os.environ, {"PELAGO_TEST_BRANCHES": f"{d1}=RW:{d2}=RW"}),
+            mock.patch.object(rec_mod, "_atomic_swap_dirs", side_effect=_mutating_swap),
+        ):
+            self.assertEqual(reconcile_vault("media", once=True), 0)
+
+        self.assertTrue(src_old.is_file())
+        self.assertEqual(src_old.read_bytes(), b"CONCURRENT_NEW_WRITE")
+
+    def test_reclaim_pool_staging_evicts_oldest_sibling_first(self) -> None:
+        stage_root = self.root / "pool_stage"
+        stage_root.mkdir(parents=True)
+        (stage_root / ".pelago-test-df").write_text(f"{100 * 1024} 0\n", encoding="utf-8")
+        disks = (
+            self._make_disk("01", total_bytes=500 * 1024),
+            self._make_disk("02", total_bytes=500 * 1024),
+        )
+        self._make_pool(
+            "main",
+            disks=disks,
+            staging=(
+                StageSpec(
+                    path=str(stage_root),
+                    ttl_seconds=86400,
+                    high_water_pct=75,
+                    low_water_pct=60,
+                    min_free_bytes=10 * 1024,
+                    ttl_raw="24h",
+                    min_free_raw="10K",
+                ),
+            ),
+        )
+        self._make_vault(
+            "va",
+            branch_subdir="va",
+            priority=60,
+            threshold_bytes=10 * 1024,
+            min_free_bytes=5 * 1024,
+            replication=1,
+        )
+        self._make_vault(
+            "vb",
+            branch_subdir="vb",
+            priority=40,
+            threshold_bytes=10 * 1024,
+            min_free_bytes=5 * 1024,
+            replication=1,
+        )
+
+        t0 = 1_700_000_000
+        old1 = self._write_file(
+            stage_root / "vb" / "vb_old1.bin", b"1" * (40 * 1024), mtime_sec=t0
+        )
+        old2 = self._write_file(
+            stage_root / "vb" / "vb_old2.bin", b"2" * (30 * 1024), mtime_sec=t0 + 20
+        )
+
+        with mock.patch.dict(os.environ, {"PELAGO_TEST_NOW": str(t0 + 30)}):
+            self.assertEqual(reconcile_vault("vb", once=True), 0)
+        self.assertTrue(old1.is_file())
+        self.assertTrue(old2.is_file())
+
+        vanew = self._write_file(
+            stage_root / "va" / "va_new.bin", b"N" * (20 * 1024), mtime_sec=t0 + 40
+        )
+        with mock.patch.dict(os.environ, {"PELAGO_TEST_NOW": str(t0 + 50)}):
+            self.assertEqual(reconcile_vault("va", once=True), 0)
+
+        self.assertFalse(old1.exists())
+        self.assertTrue(old2.is_file())
+        self.assertTrue(vanew.is_file())
+
+    def test_preempt_unbacked_warm_post_pass_chaining_and_hold_pool_lock(self) -> None:
+        stage_root = self.root / "preempt_stage"
+        stage_root.mkdir(parents=True)
+        (stage_root / ".pelago-test-df").write_text(f"{100 * 1024} 0\n", encoding="utf-8")
+        mirror_dir = self.root / "usb_mir"
+        mirror_dir.mkdir(parents=True)
+
+        disks = (
+            self._make_disk("01", total_bytes=50_000, base_used=1_000),
+            self._make_disk("02", total_bytes=50_000, base_used=1_000),
+        )
+        self._make_pool(
+            "main",
+            disks=disks,
+            staging=(StageSpec(path=str(stage_root), ttl_seconds=0, ttl_raw="0s"),),
+        )
+        self._make_vault(
+            "img",
+            branch_subdir="img",
+            replication=2,
+            min_free_bytes=100,
+            priority=50,
+            threshold_bytes=10,
+            staging=StagingConfig(use_pool_staging=TriState.AUTO),
+            mirrors=MirrorsConfig(paths=(MirrorSpec(path=str(mirror_dir)),)),
+        )
+        self._make_vault(
+            "plt",
+            branch_subdir="plt",
+            replication=-1,
+            min_free_bytes=100,
+            priority=20,
+            threshold_bytes=10,
+        )
+
+        # 1. Post-pass sibling chaining: repl=2 img pass chains repl=-1 plt staging flush
+        p2 = self._write_file(stage_root / "plt" / "p2.plot", b"P2" * 50)
+        with mock.patch.dict(os.environ, {"PELAGO_TEST_PREEMPT": "1"}):
+            self.assertEqual(reconcile_vault("img"), 0)
+        self.assertFalse(p2.exists())
+        self.assertEqual(len(list(self.disks_base.glob("disk*/plt/p2.plot"))), 1)
+
+        # 2. PELAGO_HOLD_POOL_LOCK=1 skips pool lock and mirror sync
+        f_mir = self._write_file(self.disks_base / "disk01" / "img" / "a.jpg", b"IMG")
+        self._write_file(self.disks_base / "disk02" / "img" / "a.jpg", b"IMG")
+        with (
+            FileLock(pool_lock_path("main"), exclusive=True),
+            mock.patch.dict(os.environ, {"PELAGO_HOLD_POOL_LOCK": "1"}),
+        ):
+            self.assertEqual(reconcile_vault("img", once=True), 0)
+        self.assertFalse((mirror_dir / "a.jpg").exists())
+        self.assertTrue(f_mir.is_file())
+
+        # 3. Un-backed warm staging file triggers preemption from lower-priority sibling
+        warm_stage = self.root / "warm_stage"
+        warm_stage.mkdir(parents=True)
+        (warm_stage / ".pelago-test-df").write_text(f"{100 * 1024} 0\n", encoding="utf-8")
+        wdisks_base = self.root / "wdisks"
+        for slot in ("01", "02"):
+            d = wdisks_base / f"disk{slot}"
+            (d / "va").mkdir(parents=True, exist_ok=True)
+            (d / "vb").mkdir(parents=True, exist_ok=True)
+            (d / ".pelago-test-df").write_text(f"{500 * 1024} 0\n", encoding="utf-8")
+        save_pool_config(
+            PoolConfig(
+                name="warmpool",
+                disk_mount_base=str(wdisks_base),
+                disk_label_prefix="w-",
+                disks=(
+                    DiskSpec(slot="01", device="/dev/disk/by-id/ata-W1"),
+                    DiskSpec(slot="02", device="/dev/disk/by-id/ata-W2"),
+                ),
+                staging=(StageSpec(path=str(warm_stage), ttl_seconds=86400, ttl_raw="24h"),),
+                conf_path=str(self.pool_dir / "warmpool.toml"),
+            )
+        )
+        w_pool = load_pool_config("warmpool")
+        save_vault_config(
+            VaultConfig(
+                name="w_va",
+                pool="warmpool",
+                pool_config=w_pool,
+                mount=str(self.mounts_base / "w_va"),
+                branch_subdir="va",
+                storage=StorageConfig(replication=1, min_free_bytes=1024),
+                rebalance=RebalanceConfig(priority=60, threshold_bytes=1024),
+                conf_path=str(self.conf_dir / "w_va.toml"),
+            )
+        )
+        save_vault_config(
+            VaultConfig(
+                name="w_vb",
+                pool="warmpool",
+                pool_config=w_pool,
+                mount=str(self.mounts_base / "w_vb"),
+                branch_subdir="vb",
+                storage=StorageConfig(replication=1, min_free_bytes=1024),
+                rebalance=RebalanceConfig(priority=40, threshold_bytes=1024),
+                conf_path=str(self.conf_dir / "w_vb.toml"),
+            )
+        )
+        t0 = 1_700_000_000
+        unbacked = self._write_file(
+            warm_stage / "va" / "va_unbacked.bin", b"U" * 4096, mtime_sec=t0 + 75
+        )
+        with mock.patch.dict(
+            os.environ,
+            {"PELAGO_TEST_PREEMPT": "1", "PELAGO_TEST_NOW": str(t0 + 80)},
+        ):
+            self.assertEqual(reconcile_vault("w_vb"), 0)
+        self.assertTrue(unbacked.is_file())
+        self.assertEqual(len(list(wdisks_base.glob("disk*/va/va_unbacked.bin"))), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

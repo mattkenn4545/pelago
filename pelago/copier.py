@@ -1723,6 +1723,7 @@ def promote_backfill_file(
 
         os.makedirs(dst_path.parent, exist_ok=True)
         _commit_temp_file(bf_payload, dst_path, active_backend, noreplace=True)
+        shutil.rmtree(bf_dir, ignore_errors=True)
         sync_parent_dir_mtime(src_path, dst_path, non_posix=non_posix)
         return FileCopyResult(
             src_path=src_disp,
@@ -1734,7 +1735,8 @@ def promote_backfill_file(
             sparse_hole_bytes=res.sparse_hole_bytes,
         )
     finally:
-        shutil.rmtree(bf_dir, ignore_errors=True)
+        if os.path.lexists(bf_dir):
+            shutil.rmtree(bf_dir, ignore_errors=True)
 
 
 def _stats_match_for_remove(
@@ -2091,6 +2093,7 @@ def execute_transfer_job(
             fres = promote_backfill_file(
                 job.src_path,
                 job.dst_path,
+                staging_root=job.dst_branch or None,
                 backend=active_backend,
                 verify_checksum=job.verify_checksum,
                 non_posix=job.non_posix,

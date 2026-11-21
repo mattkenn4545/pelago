@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -794,7 +794,11 @@ def _sibling_staging_urgent(
     sib: VaultConfig,
     snapshot: PoolSnapshot,
     now_epoch: float,
+    *,
+    unbacked_warm_vaults: Collection[str] | None = None,
 ) -> bool:
+    if unbacked_warm_vaults is not None and sib.name in unbacked_warm_vaults:
+        return True
     for br in snapshot.vault_branches.get(sib.name, ()):
         if not br.is_staging:
             continue
@@ -852,6 +856,7 @@ def check_preemption(
     *,
     now_epoch: float | None = None,
     check_rebalance: bool = True,
+    unbacked_warm_vaults: Collection[str] | None = None,
 ) -> PreemptionDecision:
     """Check whether any higher-priority sibling in the pool needs rebalance or space."""
     if not current_vault.pool:
@@ -906,7 +911,12 @@ def check_preemption(
                     target_priority=sib_prio,
                 )
 
-        if sib.resolved_staging and _sibling_staging_urgent(sib, snapshot, now_ts):
+        if sib.resolved_staging and _sibling_staging_urgent(
+            sib,
+            snapshot,
+            now_ts,
+            unbacked_warm_vaults=unbacked_warm_vaults,
+        ):
             return PreemptionDecision(
                 preempt=True,
                 target_vault=sib.name,

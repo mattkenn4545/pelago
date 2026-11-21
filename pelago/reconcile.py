@@ -670,6 +670,86 @@ def _can_preempt(vault: VaultConfig, backend: SystemBackend, *, simulate: bool) 
     return not (backend.is_test_mode and os.environ.get("PELAGO_TEST_PREEMPT") != "1")
 
 
+def _find_unbacked_warm_vaults(
+    vaults: Sequence[VaultConfig],
+    snapshot: PoolSnapshot,
+    backend: SystemBackend,
+    priv_mgr: PrivilegeManager | None = None,
+) -> set[str]:
+    """Return vault names that have un-backed warm staging files ready for sync."""
+    urgent: set[str] = set()
+    now_epoch = backend.now_epoch()
+
+    def _scan_one(sib: VaultConfig) -> bool:
+        warm_specs = [
+            sp
+            for sp in sib.resolved_staging
+            if sp.ttl_seconds > 0 and backend.is_dir(sp.path)
+        ]
+        if not warm_specs:
+            return False
+        branches = snapshot.vault_branches.get(sib.name, ())
+        hdd_count = sum(
+            1
+            for b in branches
+            if not b.is_staging
+            and not b.is_cordoned
+            and not b.is_removing
+            and b.mode in ("RW", "RO")
+        )
+        eff_r = min(max(1, sib.storage.replication), max(1, hdd_count))
+        sync_delay = sib.staging.sync_delay_seconds
+
+        try:
+            with VaultStateDB(sib.name, readonly=True, vault_user=sib.user) as sdb:
+                for sp in warm_specs:
+                    s_dir = sp.path.rstrip("/")
+                    try:
+                        files = scan_files_in_root(s_dir, colocate=sib.colocate)
+                    except OSError:
+                        continue
+                    for fi in files:
+                        idle_sec = max(0, now_epoch - (fi.mtime_ns // _NS_PER_SEC))
+                        if idle_sec < sync_delay:
+                            continue
+                        if (
+                            sdb.verify_catalog_entry_matches(
+                                s_dir,
+                                fi.rel_path,
+                                fi.size_bytes,
+                                fi.mtime_ns,
+                                required_replicas=eff_r,
+                            )
+                            is None
+                        ):
+                            return True
+        except OSError:
+            return False
+        return False
+
+    candidates = [
+        sib
+        for sib in vaults
+        if sib.rebalance.enabled
+        and sib.warm_retention_active
+        and sib.storage.replication >= 1
+        and sib.resolved_staging
+    ]
+    if not candidates:
+        return urgent
+
+    if priv_mgr is not None and priv_mgr.active_worker_threads == 0:
+        with priv_mgr.as_root():
+            for sib in candidates:
+                if _scan_one(sib):
+                    urgent.add(sib.name)
+    else:
+        for sib in candidates:
+            if _scan_one(sib):
+                urgent.add(sib.name)
+    return urgent
+
+
 def _adjust_test_df_after_reap(
     target_branch: str, reap_branch: str, freed_bytes: int, backend: SystemBackend
 ) -> None:
@@ -1128,6 +1208,57 @@ def _atomic_swap_dirs(stage_dir: Path, dst_path: Path, backend: SystemBackend) -
         os.replace(stage_dir, dst_path)
 
 
+def _collect_tree_fileinfo_manifest(root_dir: Path) -> dict[str, FileInfo]:
+    """Capture regular file and symlink metadata manifest under root_dir."""
+    manifest: dict[str, FileInfo] = {}
+    if not os.path.isdir(root_dir) or os.path.islink(root_dir):
+        return manifest
+    stack: list[tuple[Path, str]] = [(root_dir, "")]
+    while stack:
+        cur_dir, rel_prefix = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.name == ".pelago-meta" or entry.name.startswith(".rebalance."):
+                continue
+            rel = f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                stack.append((Path(entry.path), rel))
+            elif stat.S_ISLNK(st.st_mode):
+                try:
+                    target = os.readlink(entry.path)
+                except OSError:
+                    continue
+                manifest[rel] = FileInfo(
+                    rel_path=rel,
+                    size_bytes=0,
+                    mtime_ns=st.st_mtime_ns,
+                    ctime_ns=st.st_ctime_ns,
+                    ino=st.st_ino,
+                    dev=st.st_dev,
+                    is_symlink=True,
+                    symlink_target=target,
+                )
+            elif stat.S_ISREG(st.st_mode):
+                manifest[rel] = FileInfo(
+                    rel_path=rel,
+                    size_bytes=st.st_size,
+                    mtime_ns=st.st_mtime_ns,
+                    ctime_ns=st.st_ctime_ns,
+                    ino=st.st_ino,
+                    dev=st.st_dev,
+                    is_symlink=False,
+                )
+    return manifest
+
+
 def _consolidate_split_units(
     vault: VaultConfig,
     pool_vaults: Sequence[VaultConfig],
@@ -1290,6 +1421,11 @@ def _consolidate_split_units(
                     )
                 )
         try:
+            frag_pre_manifests = {
+                f_br.path: _collect_tree_fileinfo_manifest(Path(f_br.path) / rel)
+                for f_br, _ in src_frags
+            }
+
             if dst_unit_path.is_dir():
                 _hardlink_or_copy_tree(
                     dst_unit_path,
@@ -1317,31 +1453,54 @@ def _consolidate_split_units(
                         db.update_transfer_progress(transfer_id, copied_so_far)
 
             _atomic_swap_dirs(stage_dir, dst_unit_path, backend)
+            dst_manifest = _collect_tree_fileinfo_manifest(dst_unit_path)
 
             for f_br, f_u in src_frags:
                 src_np = backend.is_non_posix(f_br.path)
-                safe_remove_copied_tree(
+                frag_manifest = dict(dst_manifest)
+                for rpath, pre_fi in frag_pre_manifests.get(f_br.path, {}).items():
+                    d_fi = dst_manifest.get(rpath)
+                    if d_fi is None:
+                        continue
+                    if (
+                        not pre_fi.is_symlink
+                        and not d_fi.is_symlink
+                        and d_fi.mtime_ns > pre_fi.mtime_ns
+                    ) or (
+                        pre_fi.is_symlink
+                        and d_fi.is_symlink
+                        and d_fi.mtime_ns > pre_fi.mtime_ns
+                    ):
+                        # update_only intentionally retained a newer file/symlink on dst;
+                        # permit removal iff source fragment matches pre-copy metadata.
+                        frag_manifest[rpath] = pre_fi
+
+                rem_res = safe_remove_copied_tree(
                     Path(f_br.path) / rel,
-                    dst_unit_path,
+                    manifest=frag_manifest,
                     non_posix=src_np or dst_np,
                     backend=backend,
                 )
-                snapshot.apply_delete(
-                    vault.name, f_br.path, rel, f_u.size_bytes, f_br.disk_root
-                )
-                cur_dst_u = snapshot.branch_units.get((vault.name, best_dst.path), {}).get(rel)
-                merged_u = UnitInfo(
-                    unit_type="dir",
-                    rel_path=rel,
-                    size_bytes=(cur_dst_u.size_bytes if cur_dst_u else 0) + f_u.size_bytes,
-                    file_count=(cur_dst_u.file_count if cur_dst_u else 0) + f_u.file_count,
-                    max_mtime_ns=max(
-                        cur_dst_u.max_mtime_ns if cur_dst_u else 0, f_u.max_mtime_ns
-                    ),
-                    branch_path=best_dst.path,
-                    disk_name=best_dst.disk_name,
-                )
-                snapshot.apply_copy(vault.name, best_dst.path, merged_u, best_dst.disk_root)
+                if rem_res.files_preserved == 0:
+                    snapshot.apply_delete(
+                        vault.name, f_br.path, rel, f_u.size_bytes, f_br.disk_root
+                    )
+
+            dst_total_bytes = sum(
+                fi.size_bytes for fi in dst_manifest.values() if not fi.is_symlink
+            )
+            dst_file_count = sum(1 for fi in dst_manifest.values() if not fi.is_symlink)
+            dst_max_mtime = max((fi.mtime_ns for fi in dst_manifest.values()), default=0)
+            merged_u = UnitInfo(
+                unit_type="dir",
+                rel_path=rel,
+                size_bytes=dst_total_bytes,
+                file_count=dst_file_count,
+                max_mtime_ns=dst_max_mtime,
+                branch_path=best_dst.path,
+                disk_name=best_dst.disk_name,
+            )
+            snapshot.apply_copy(vault.name, best_dst.path, merged_u, best_dst.disk_root)
             logger.log(f"[CONSOLIDATE] Unified '{rel}' onto {best_dst.disk_name}.")
         except OSError as exc:
             logger.log(f"[ERROR] Failed consolidating '{rel}' onto {best_dst.disk_name}: {exc}")
@@ -2587,16 +2746,16 @@ def _reclaim_pool_staging_space(
         for entry in entries:
             if entry.stage_root.rstrip("/") != sib_sdir:
                 continue
-            fpath = Path(sib_sdir) / entry.rel_path
+            probe_fpath = Path(sib_sdir) / entry.rel_path
             if _sim_overlay(backend) is not None:
                 sim_b = _sim_overlay(backend)
                 assert sim_b is not None
-                if sim_b._is_under_deleted(sim_b._norm(fpath)):
+                if sim_b._is_under_deleted(sim_b._norm(probe_fpath)):
                     continue
-            if not fpath.is_file():
+            if not probe_fpath.is_file():
                 continue
             try:
-                st = os.lstat(fpath)
+                st = os.lstat(probe_fpath)
             except OSError:
                 continue
             if not entry.matches_file(st.st_size, st.st_mtime_ns):
@@ -2653,7 +2812,7 @@ def _reclaim_pool_staging_space(
         age = max(0, now_epoch - (fi.mtime_ns // _NS_PER_SEC))
         if simulate:
             if sim_backend is not None:
-                sim_backend.simulate_delete(fpath, fi.size_bytes, root=s_root)
+                sim_backend.simulate_delete(cand_fpath, fi.size_bytes, root=s_root)
                 _adjust_sim_stage_avail(sim_backend, sib_sdir, s_root, fi.size_bytes)
                 if s_dir != sib_sdir:
                     sim_backend.adjust_avail_delta(s_dir, fi.size_bytes)
@@ -2664,7 +2823,7 @@ def _reclaim_pool_staging_space(
         else:
             with priv_mgr.as_root(), priv_mgr.as_user(sib.user, sib.group):
                 removed = safe_remove_copied_file(
-                    fpath,
+                    cand_fpath,
                     expected_size=fi.size_bytes,
                     expected_mtime_ns=fi.mtime_ns,
                     non_posix=backend.is_non_posix(sib_sdir),
@@ -5267,7 +5426,23 @@ def _run_vault_core_stages(
         eligible_sibs = [
             s for s in pool_vaults if preempt_deferred is None or s.name not in preempt_deferred
         ]
-        dec = check_preemption(vault, eligible_sibs, snapshot, now_epoch=backend.now())
+        cur_prio = effective_priority(vault)
+        higher_sibs = [
+            s
+            for s in eligible_sibs
+            if s.name != vault.name
+            and s.pool == vault.pool
+            and s.rebalance.enabled
+            and effective_priority(s) > cur_prio
+        ]
+        unbacked = _find_unbacked_warm_vaults(higher_sibs, snapshot, backend, priv_mgr=None)
+        dec = check_preemption(
+            vault,
+            eligible_sibs,
+            snapshot,
+            now_epoch=backend.now(),
+            unbacked_warm_vaults=unbacked,
+        )
         return dec.preempt
 
     if vault.storage.replication > 1 and not _sync_replicas(
@@ -5470,11 +5645,16 @@ def reconcile_pool(
                             _ordered: Sequence[VaultConfig] = ordered_vaults,
                             _pool_name: str = pool_cfg.name,
                         ) -> None:
+                            elig = [s for s in _ordered if s.name not in preempt_seen]
+                            unbacked = _find_unbacked_warm_vaults(
+                                elig, snapshot, active_backend, priv_mgr=priv_mgr
+                            )
                             dec = check_preemption(
                                 _v,
-                                [s for s in _ordered if s.name not in preempt_seen],
+                                elig,
                                 snapshot,
                                 now_epoch=active_backend.now(),
+                                unbacked_warm_vaults=unbacked,
                             )
                             if dec.preempt and dec.target_vault:
                                 preempt_seen.add(dec.target_vault)
@@ -5711,6 +5891,7 @@ def reconcile_vault(
         return 0
 
     priv_mgr = PrivilegeManager(test_mode=active_backend.is_test_mode)
+    hold_pool_lock = os.environ.get("PELAGO_HOLD_POOL_LOCK") == "1"
     pool_lock: FileLock | None = None
     vault_lock: FileLock | None = None
     db: VaultStateDB | None = None
@@ -5722,7 +5903,7 @@ def reconcile_vault(
         priv_mgr.drop_to(vault.user, vault.group)
 
         if not eff_sim and not mirrors_only:
-            vault_lock = FileLock(vault_lock_path(vault.name), blocking=False)
+            vault_lock = FileLock(vault_lock_path(vault.name), blocking=hold_pool_lock)
             try:
                 vault_lock.acquire()
             except (BlockingIOError, OSError) as exc:
@@ -5741,7 +5922,7 @@ def reconcile_vault(
             with VaultStateDB(vault.name, vault_user=vault.user) as bdb:
                 bdb.clear_log_silence("busy")
 
-            if vault.pool and not sync_dirs_only:
+            if vault.pool and not sync_dirs_only and not hold_pool_lock:
                 with priv_mgr.as_root():
                     pool_lock = FileLock(pool_lock_path(vault.pool), blocking=False)
                     try:
@@ -5782,8 +5963,15 @@ def reconcile_vault(
                     for s in pool_vaults
                     if s.name != vault.name and s.name not in preempt_deferred
                 ]
+                unbacked = _find_unbacked_warm_vaults(
+                    eligible, snapshot, active_backend, priv_mgr=priv_mgr
+                )
                 dec = check_preemption(
-                    vault, eligible, snapshot, now_epoch=active_backend.now()
+                    vault,
+                    eligible,
+                    snapshot,
+                    now_epoch=active_backend.now(),
+                    unbacked_warm_vaults=unbacked,
                 )
                 if not dec.preempt or not dec.target_vault:
                     break
@@ -5821,8 +6009,15 @@ def reconcile_vault(
                             is_pool_pass=False,
                         )
                         s_logger.finalize()
+                sib_unbacked = _find_unbacked_warm_vaults(
+                    [sib], snapshot, active_backend, priv_mgr=priv_mgr
+                )
                 rem_dec = check_preemption(
-                    vault, [sib], snapshot, now_epoch=active_backend.now()
+                    vault,
+                    [sib],
+                    snapshot,
+                    now_epoch=active_backend.now(),
+                    unbacked_warm_vaults=sib_unbacked,
                 )
                 if rem_dec.preempt:
                     preempt_deferred.add(sib.name)
@@ -5865,16 +6060,17 @@ def reconcile_vault(
             pool_lock.release()
             pool_lock = None
 
-        _sync_mirrors(
-            vault,
-            snapshot,
-            active_backend,
-            db,
-            logger,
-            counters,
-            simulate=eff_sim,
-            force_prune=force_prune,
-        )
+        if mirrors_only or not hold_pool_lock:
+            _sync_mirrors(
+                vault,
+                snapshot,
+                active_backend,
+                db,
+                logger,
+                counters,
+                simulate=eff_sim,
+                force_prune=force_prune,
+            )
 
         if eff_sim:
             _print_sim_summary(vault, pool_vaults, snapshot, counters, incoming_size=incoming_size)
@@ -5888,52 +6084,82 @@ def reconcile_vault(
             not mirrors_only
             and not eff_sim
             and not once
+            and not hold_pool_lock
+            and os.environ.get("PELAGO_CHAINED_PASS") != "1"
             and vault.pool
             and (
                 not active_backend.is_test_mode
                 or os.environ.get("PELAGO_TEST_PREEMPT") == "1"
             )
         ):
+            sentinel_vault = replace(
+                vault,
+                storage=replace(vault.storage, replication=-1),
+                rebalance=replace(vault.rebalance, priority=-1),
+            )
             siblings_desc = sorted(
                 (s for s in pool_vaults if s.name != vault.name and s.rebalance.enabled),
                 key=lambda s: (-effective_priority(s), s.name),
             )
+            sib_unbacked_all = _find_unbacked_warm_vaults(
+                siblings_desc, snapshot, active_backend, priv_mgr=priv_mgr
+            )
             for sib in siblings_desc:
                 dec = check_preemption(
-                    replace(vault, rebalance=replace(vault.rebalance, priority=-1)),
+                    sentinel_vault,
                     [sib],
                     snapshot,
                     now_epoch=active_backend.now(),
+                    check_rebalance=False,
+                    unbacked_warm_vaults=sib_unbacked_all,
                 )
                 if dec.preempt and dec.target_vault == sib.name:
                     with priv_mgr.as_root():
                         if not eff_sim:
                             _prepare_user_paths(sib, active_backend)
-                        with (
-                            priv_mgr.as_user(sib.user, sib.group),
-                            FileLock(vault_lock_path(sib.name), blocking=True),
-                            VaultStateDB(sib.name, vault_user=sib.user) as sdb,
-                        ):
-                            s_logger = _VaultLogger(
-                                sib, active_backend, sdb, simulate=False
+                        chain_pool_lock: FileLock | None = None
+                        try:
+                            chain_pool_lock = FileLock(
+                                pool_lock_path(vault.pool), blocking=False
                             )
-                            _run_vault_core_stages(
-                                sib,
-                                pool_vaults,
-                                snapshot,
-                                active_backend,
-                                priv_mgr,
-                                sdb,
-                                s_logger,
-                                _SimCounters(),
-                                simulate=False,
-                                sync_dirs_only=False,
-                                force_prune=force_prune,
-                                incoming_size=0,
-                                once=False,
-                                is_pool_pass=False,
-                            )
-                            s_logger.finalize()
+                            chain_pool_lock.acquire()
+                        except (BlockingIOError, OSError) as exc:
+                            if isinstance(exc, BlockingIOError) or exc.errno in (
+                                errno.EAGAIN,
+                                errno.EWOULDBLOCK,
+                            ):
+                                chain_pool_lock = None
+                                break
+                            raise
+                        try:
+                            with (
+                                priv_mgr.as_user(sib.user, sib.group),
+                                FileLock(vault_lock_path(sib.name), blocking=True),
+                                VaultStateDB(sib.name, vault_user=sib.user) as sdb,
+                            ):
+                                s_logger = _VaultLogger(
+                                    sib, active_backend, sdb, simulate=False
+                                )
+                                _run_vault_core_stages(
+                                    sib,
+                                    pool_vaults,
+                                    snapshot,
+                                    active_backend,
+                                    priv_mgr,
+                                    sdb,
+                                    s_logger,
+                                    _SimCounters(),
+                                    simulate=False,
+                                    sync_dirs_only=False,
+                                    force_prune=force_prune,
+                                    incoming_size=0,
+                                    once=False,
+                                    is_pool_pass=False,
+                                )
+                                s_logger.finalize()
+                        finally:
+                            if chain_pool_lock is not None:
+                                chain_pool_lock.release()
         return 0
     finally:
         if db is not None:

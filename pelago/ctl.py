@@ -385,6 +385,88 @@ def check_staging_zfs_tuning(
     ]
 
 
+def _test_branches_apply_to_vault(vault: VaultConfig, raw_branches: str) -> bool:
+    if not raw_branches or not vault.pool:
+        return True
+    sub_suffix = f"/{vault.branch_subdir.strip('/')}"
+    stage_roots = {s.path.rstrip("/") for s in vault.resolved_staging}
+    for item in raw_branches.split(":"):
+        if not item:
+            continue
+        bp = item.rsplit("=", 1)[0] if "=" in item else item
+        clean = bp.rstrip("/")
+        if clean.endswith(sub_suffix) or clean in stage_roots:
+            return True
+    return False
+
+
+def _scan_pool_snapshot_isolated(
+    target_cfg: PoolConfig | Sequence[VaultConfig],
+    pool_vaults: Sequence[VaultConfig],
+    backend: SystemBackend,
+    *,
+    pool_name: str,
+    primary_vault: VaultConfig | None = None,
+) -> PoolSnapshot:
+    """Scan pool snapshot while isolating PELAGO_TEST_BRANCHES per matching vault."""
+    raw_tb = os.environ.get("PELAGO_TEST_BRANCHES", "")
+    if not backend.is_test_mode or not raw_tb:
+        return scan_pool_snapshot(
+            target_cfg,
+            backend,
+            vaults=pool_vaults,
+            pool_name=pool_name,
+            scan_units=True,
+        )
+
+    matched_vault = (
+        primary_vault
+        if primary_vault is not None and _test_branches_apply_to_vault(primary_vault, raw_tb)
+        else None
+    )
+    saved = os.environ.pop("PELAGO_TEST_BRANCHES", None)
+    try:
+        other_vaults = [v for v in pool_vaults if matched_vault is None or v.name != matched_vault.name]
+        other_snap = scan_pool_snapshot(
+            target_cfg if isinstance(target_cfg, PoolConfig) else other_vaults,
+            backend,
+            vaults=other_vaults,
+            pool_name=pool_name,
+            scan_units=True,
+        )
+    finally:
+        if saved is not None:
+            os.environ["PELAGO_TEST_BRANCHES"] = saved
+
+    if matched_vault is None:
+        return other_snap
+
+    prim_snap = scan_pool_snapshot(
+        [matched_vault], backend, pool_name=pool_name, scan_units=True
+    )
+    disk_stats = dict(other_snap.disk_stats)
+    disk_stats.update(prim_snap.disk_stats)
+    vault_branches = dict(other_snap.vault_branches)
+    vault_branches.update(prim_snap.vault_branches)
+    branch_units = dict(other_snap.branch_units)
+    branch_units.update(prim_snap.branch_units)
+    reapable_by_disk = dict(other_snap.reapable_by_disk)
+    for k, v in prim_snap.reapable_by_disk.items():
+        reapable_by_disk[k] = reapable_by_disk.get(k, 0) + v
+    reapable_units = {k: list(v) for k, v in other_snap.reapable_units_by_disk.items()}
+    for k, units in prim_snap.reapable_units_by_disk.items():
+        reapable_units.setdefault(k, []).extend(units)
+    return PoolSnapshot(
+        pool_name=other_snap.pool_name,
+        captured_at=other_snap.captured_at,
+        disk_stats=disk_stats,
+        vault_branches=vault_branches,
+        branch_units=branch_units,
+        reapable_by_disk=reapable_by_disk,
+        reapable_units_by_disk=reapable_units,
+    )
+
+
 def _pool_reap_stats_summary(
     pool_name: str,
     pool_vaults: Sequence[VaultConfig],
@@ -497,12 +579,12 @@ def collect_vault_status(
             "conflict_reason": role.conflict_reason,
         }
         if any(v.storage.replication < 0 for v in pool_vaults):
-            reap_snap = scan_pool_snapshot(
+            reap_snap = _scan_pool_snapshot_isolated(
                 vcfg.pool_config if vcfg.pool_config is not None else pool_vaults,
+                pool_vaults,
                 active_backend,
-                vaults=pool_vaults,
                 pool_name=vcfg.pool,
-                scan_units=True,
+                primary_vault=vcfg,
             )
             reap_info, _ = _pool_reap_stats_summary(vcfg.pool, pool_vaults, reap_snap)
         with PoolStateDB(vcfg.pool, state_dir=sdir, readonly=True) as pdb:
@@ -609,7 +691,20 @@ def collect_vault_status(
         and not vcfg.resolved_mirrors
     )
 
-    specs = resolve_vault_branch_specs(vcfg, active_backend)
+    raw_tb = os.environ.get("PELAGO_TEST_BRANCHES", "")
+    if (
+        active_backend.is_test_mode
+        and raw_tb
+        and not _test_branches_apply_to_vault(vcfg, raw_tb)
+    ):
+        saved_tb = os.environ.pop("PELAGO_TEST_BRANCHES", None)
+        try:
+            specs = resolve_vault_branch_specs(vcfg, active_backend)
+        finally:
+            if saved_tb is not None:
+                os.environ["PELAGO_TEST_BRANCHES"] = saved_tb
+    else:
+        specs = resolve_vault_branch_specs(vcfg, active_backend)
     stage_set = {s.path.rstrip("/") for s in vcfg.resolved_staging}
     rw_cnt = sum(1 for bp, md in specs if md == "RW" and bp.rstrip("/") not in stage_set)
     ro_cnt = sum(1 for bp, md in specs if md == "RO" and bp.rstrip("/") not in stage_set)
@@ -1757,8 +1852,8 @@ def collect_pool_status(
         "total_files": 0,
     }
     if any(v.storage.replication < 0 for v in pool_vaults):
-        snap = scan_pool_snapshot(
-            pcfg, active_backend, vaults=pool_vaults, pool_name=pcfg.name, scan_units=True
+        snap = _scan_pool_snapshot_isolated(
+            pcfg, pool_vaults, active_backend, pool_name=pcfg.name, primary_vault=None
         )
         reap_info, _ = _pool_reap_stats_summary(pcfg.name, pool_vaults, snap)
 

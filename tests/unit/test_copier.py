@@ -557,6 +557,68 @@ class TestSyncBackfillAndSafeRemove(unittest.TestCase):
             self.assertTrue(sim2.path_exists(f_mod))
             self.assertTrue(sim2.path_exists(f_keep))
 
+    def test_execute_transfer_job_backfill_preserves_parent_dir_mtime(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_br = root / "hdd"
+            stage_root = root / "stage"
+            (src_br / "sub").mkdir(parents=True)
+            stage_root.mkdir(parents=True)
+
+            sub_file = src_br / "sub" / "recent1.mkv"
+            sub_file.write_bytes(b"payload-sub")
+            root_file = src_br / "recent2.mkv"
+            root_file.write_bytes(b"payload-root")
+
+            sub_mtime_ns = 1_700_009_600_000_000_000
+            root_mtime_ns = 1_700_009_500_000_000_000
+            os.utime(sub_file, ns=(1_700_009_700_000_000_000, 1_700_009_700_000_000_000))
+            os.utime(src_br / "sub", ns=(sub_mtime_ns, sub_mtime_ns))
+            os.utime(root_file, ns=(1_700_009_400_000_000_000, 1_700_009_400_000_000_000))
+
+            sub_job = TransferJob(
+                job_id="bf-sub",
+                kind=TransferKind.STAGE_BACKFILL,
+                vault="media",
+                src_path=str(sub_file),
+                dst_path=str(stage_root / "sub" / "recent1.mkv"),
+                rel_path="sub/recent1.mkv",
+                unit_type="file",
+                size_bytes=sub_file.stat().st_size,
+                src_branch=str(src_br),
+                dst_branch=str(stage_root),
+                noreplace=True,
+            )
+            res_sub = execute_transfer_job(sub_job)
+            self.assertTrue(res_sub.success)
+            self.assertEqual((stage_root / "sub").stat().st_mtime_ns, sub_mtime_ns)
+            self.assertEqual(
+                [p.name for p in (stage_root / "sub").iterdir()],
+                ["recent1.mkv"],
+            )
+
+            os.utime(src_br, ns=(root_mtime_ns, root_mtime_ns))
+            root_job = TransferJob(
+                job_id="bf-root",
+                kind=TransferKind.STAGE_BACKFILL,
+                vault="media",
+                src_path=str(root_file),
+                dst_path=str(stage_root / "recent2.mkv"),
+                rel_path="recent2.mkv",
+                unit_type="file",
+                size_bytes=root_file.stat().st_size,
+                src_branch=str(src_br),
+                dst_branch=str(stage_root),
+                noreplace=True,
+            )
+            res_root = execute_transfer_job(root_job)
+            self.assertTrue(res_root.success)
+            self.assertEqual(stage_root.stat().st_mtime_ns, root_mtime_ns)
+            self.assertEqual(
+                sorted(p.name for p in stage_root.iterdir()),
+                ["recent2.mkv", "sub"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

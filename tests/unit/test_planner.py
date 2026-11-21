@@ -611,6 +611,82 @@ class TestSpindleScheduler(unittest.TestCase):
             if dst1.parent.exists():
                 self.assertEqual(list(dst1.parent.iterdir()), [])
 
+    def test_check_preemption_unbacked_warm_vaults(self) -> None:
+        va = _make_vault(
+            "wq_va",
+            priority=60,
+            replication=1,
+            resolved_staging=(StageSpec(path="/st/va", ttl_seconds=86400),),
+        )
+        vb = _make_vault("wq_vb", priority=40, replication=1)
+        snap = PoolSnapshot(
+            pool_name="main",
+            captured_at=1000.0,
+            disk_stats={
+                "/d1": FsStats(1000, 900, 900),
+                "/st": FsStats(1000, 900, 900),
+            },
+            vault_branches={
+                "wq_va": [
+                    BranchInfo(
+                        path="/st/va",
+                        disk_root="/st",
+                        disk_name="stage",
+                        total_bytes=1000,
+                        avail_bytes=900,
+                        free_bytes=900,
+                        vault_file_bytes=10,
+                        vault_file_count=1,
+                        is_staging=True,
+                    ),
+                    BranchInfo(
+                        path="/d1/va",
+                        disk_root="/d1",
+                        disk_name="disk01",
+                        total_bytes=1000,
+                        avail_bytes=900,
+                        free_bytes=900,
+                    ),
+                ],
+                "wq_vb": [
+                    BranchInfo(
+                        path="/d1/vb",
+                        disk_root="/d1",
+                        disk_name="disk01",
+                        total_bytes=1000,
+                        avail_bytes=900,
+                        free_bytes=900,
+                    ),
+                ],
+            },
+            branch_units={
+                ("wq_va", "/st/va"): {
+                    "va_unbacked.bin": UnitInfo(
+                        unit_type="file",
+                        rel_path="va_unbacked.bin",
+                        size_bytes=10,
+                        max_mtime_ns=995_000_000_000,
+                    )
+                }
+            },
+        )
+        # Without unbacked_warm_vaults, clean non-expired warm staging does not preempt.
+        dec_clean = check_preemption(vb, [va, vb], snap, now_epoch=1000.0, check_rebalance=False)
+        self.assertFalse(dec_clean.preempt)
+
+        # With unbacked_warm_vaults={"wq_va"}, preemption triggers stage-flush immediately.
+        dec_unbacked = check_preemption(
+            vb,
+            [va, vb],
+            snap,
+            now_epoch=1000.0,
+            check_rebalance=False,
+            unbacked_warm_vaults={"wq_va"},
+        )
+        self.assertTrue(dec_unbacked.preempt)
+        self.assertEqual(dec_unbacked.target_vault, "wq_va")
+        self.assertEqual(dec_unbacked.reason, "stage-flush")
+
 
 if __name__ == "__main__":
     unittest.main()
