@@ -28,11 +28,13 @@ from pelago.ctl import (
     run_pool_cli,
     run_stage_add_cli,
     run_stage_evict_cli,
+    run_stage_remove_cli,
     run_status_cli,
 )
 from pelago.models import (
     BalanceStrategy,
     DiskSpec,
+    DiskState,
     MirrorMode,
     MirrorsConfig,
     MirrorSpec,
@@ -561,6 +563,132 @@ class CtlCommandsTests(unittest.TestCase):
         with contextlib.redirect_stderr(err):
             self.assertEqual(run_config_cli(["migrate"]), 1)
         self.assertIn("Unknown config subcommand", err.getvalue())
+    def test_stage_evict_excludes_drained_with_multi_segment_branch_subdir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = _setup_env(tmp)
+            root = Path(tmp)
+            dbase = root / "mnt" / "disks"
+            br1 = dbase / "disk01" / "team" / "media"
+            br2 = dbase / "disk02" / "team" / "media"
+            sdir = root / "mnt" / "nvme"
+            br1.mkdir(parents=True, exist_ok=True)
+            br2.mkdir(parents=True, exist_ok=True)
+            sdir.mkdir(parents=True, exist_ok=True)
+
+            sf = sdir / "clip.mkv"
+            sf.write_bytes(b"z" * 256)
+            (br1 / "clip.mkv").write_bytes(b"z" * 256)
+
+            with mock.patch.dict(os.environ, env, clear=False):
+                save_vault_config(
+                    VaultConfig(
+                        name="v1",
+                        mount=str(root / "mnt" / "v1"),
+                        disk_mount_base=str(dbase),
+                        branch_subdir="team/media",
+                        disks=(
+                            DiskSpec(slot="01", device="d1", state=DiskState.DRAINED),
+                            DiskSpec(slot="02", device="d2", state=DiskState.NORMAL),
+                        ),
+                        storage=StorageConfig(replication=1),
+                        staging=StagingConfig(paths=(StageSpec(path=str(sdir), ttl_seconds=60),)),
+                        conf_path=str(Path(env["PELAGO_CONF_DIR"]) / "v1.toml"),
+                    )
+                )
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    rc = run_stage_evict_cli(["v1", "--all", "--force"], backend=TestBackend())
+                self.assertEqual(rc, 0)
+                self.assertIn("live HDD copies=0 < required=1", err.getvalue())
+                self.assertTrue(sf.exists())
+
+    def test_stage_remove_sets_and_restores_force_flush_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = _setup_env(tmp)
+            root = Path(tmp)
+            dbase = root / "mnt" / "disks"
+            br1 = dbase / "disk01" / "v1"
+            sdir = root / "mnt" / "nvme"
+            br1.mkdir(parents=True, exist_ok=True)
+            sdir.mkdir(parents=True, exist_ok=True)
+            sf = sdir / "fresh.mkv"
+            sf.write_bytes(b"k" * 128)
+
+            observed_env: list[str | None] = []
+
+            def _fake_reconcile(vault_name: str, **_kw: object) -> int:
+                observed_env.append(os.environ.get("PELAGO_FORCE_FLUSH_STAGE"))
+                (br1 / "fresh.mkv").write_bytes(b"k" * 128)
+                sf.unlink()
+                return 0
+
+            fake_rec = types.SimpleNamespace(reconcile_vault=_fake_reconcile)
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch.dict(sys.modules, {"pelago.reconcile": fake_rec}),
+            ):
+                os.environ.pop("PELAGO_FORCE_FLUSH_STAGE", None)
+                save_vault_config(
+                    VaultConfig(
+                        name="v1",
+                        mount=str(root / "mnt" / "v1"),
+                        disk_mount_base=str(dbase),
+                        branch_subdir="v1",
+                        disks=(DiskSpec(slot="01", device="d1"),),
+                        staging=StagingConfig(paths=(StageSpec(path=str(sdir), ttl_seconds=86400),)),
+                        conf_path=str(Path(env["PELAGO_CONF_DIR"]) / "v1.toml"),
+                    )
+                )
+                rc = run_stage_remove_cli(["v1", str(sdir)], backend=TestBackend())
+                self.assertEqual(rc, 0)
+                self.assertEqual(observed_env, [str(sdir).rstrip("/")])
+                self.assertNotIn("PELAGO_FORCE_FLUSH_STAGE", os.environ)
+
+    def test_pool_mirror_add_chowns_and_chmods_vault_subdir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = _setup_env(tmp)
+            root = Path(tmp)
+            mir_root = root / "mnt" / "mirror"
+            mir_root.mkdir(parents=True, exist_ok=True)
+            with mock.patch.dict(os.environ, env, clear=False):
+                pcfg = PoolConfig(
+                    name="p1",
+                    disk_mount_base=str(root / "mnt" / "disks"),
+                    disk_label_prefix="PELAGO",
+                    disks=(DiskSpec(slot="01", device="d1"),),
+                    conf_path=str(Path(env["PELAGO_POOL_DIR"]) / "p1.toml"),
+                )
+                save_pool_config(pcfg)
+                save_vault_config(
+                    VaultConfig(
+                        name="teammedia",
+                        mount=str(root / "mnt" / "teammedia"),
+                        pool="p1",
+                        branch_subdir="team/media",
+                        user="alice",
+                        group="media",
+                        storage=StorageConfig(replication=1),
+                        conf_path=str(Path(env["PELAGO_CONF_DIR"]) / "teammedia.toml"),
+                    )
+                )
+                dest = str(mir_root / "team" / "media")
+                pw_entry = types.SimpleNamespace(pw_uid=1001)
+                gr_entry = types.SimpleNamespace(gr_gid=1002)
+                with (
+                    mock.patch("pelago.ctl.os.geteuid", return_value=0),
+                    mock.patch("pelago.ctl.pwd.getpwnam", return_value=pw_entry),
+                    mock.patch("pelago.ctl.grp.getgrnam", return_value=gr_entry),
+                    mock.patch("pelago.ctl.os.chown") as chown_mock,
+                    mock.patch("pelago.ctl.os.chmod") as chmod_mock,
+                ):
+                    rc = run_pool_cli(
+                        ["mirror-add", "p1", str(mir_root), "--mode=mirror"],
+                        backend=TestBackend(),
+                    )
+                self.assertEqual(rc, 0)
+                chown_mock.assert_called_with(dest, 1001, 1002)
+                chmod_mock.assert_called_with(dest, 0o775)
+
 
 class SetupCommandsTests(unittest.TestCase):
     def test_render_units_live_xattrs_and_timer_selection(self) -> None:

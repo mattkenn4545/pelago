@@ -330,3 +330,74 @@ class TopSnapshotAndRenderTests(unittest.TestCase):
                 self.assertIn("\033[?2026l", all_out)
                 self.assertIn("BAR COLOR LEGEND", all_out)
                 self.assertTrue(all_out.endswith("\033[?7h\033[?25h\033[?1049l"))
+
+    def test_interactive_tty_handles_stdin_eof_and_restores_before_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = _setup_test_env(tmp)
+            with mock.patch.dict(os.environ, env, clear=False):
+                from pelago.top import run_top_cli
+
+                fake_stdout = mock.MagicMock()
+                fake_stdout.isatty.return_value = True
+                written: list[str] = []
+                fake_stdout.write.side_effect = written.append
+
+                fake_stdin = mock.MagicMock()
+                fake_stdin.isatty.return_value = True
+                fake_stdin.fileno.return_value = 99
+
+                select_calls: list[list[int]] = []
+
+                def fake_select(rlist, _w, _x, _timeout):
+                    select_calls.append(list(rlist))
+                    if len(select_calls) == 1 and 99 in rlist:
+                        return ([99], [], [])
+                    return ([], [], [])
+
+                collect_calls = 0
+
+                def fake_collect(**_kw: object) -> dict[str, object]:
+                    nonlocal collect_calls
+                    collect_calls += 1
+                    if collect_calls >= 3:
+                        raise FileNotFoundError("vault missing")
+                    return {
+                        "version": "1.0.0",
+                        "hostname": "host",
+                        "timestamp": 1.0,
+                        "timestamp_human": "2026-11-20 16:00:00",
+                        "pools": [],
+                        "vaults": [],
+                        "active_transfers": [],
+                        "recent_logs": [],
+                        "has_log_files": False,
+                    }
+
+                orig_attrs = [0, 0, 0, 0, 0, 0, []]
+                err = io.StringIO()
+                with (
+                    mock.patch("pelago.top.sys.stdout", fake_stdout),
+                    mock.patch("pelago.top.sys.stdin", fake_stdin),
+                    mock.patch("pelago.top.termios.tcgetattr", return_value=orig_attrs),
+                    mock.patch("pelago.top.termios.tcsetattr") as tcset_mock,
+                    mock.patch("pelago.top.tty.setcbreak"),
+                    mock.patch("pelago.top.select.select", side_effect=fake_select),
+                    mock.patch("pelago.top.os.read", return_value=b""),
+                    mock.patch("pelago.top.collect_top_snapshot", side_effect=fake_collect),
+                    mock.patch("pelago.top._resolve_term_size", return_value=(30, 100)),
+                    mock.patch("pelago.top.signal.signal"),
+                    mock.patch("pelago.top.signal.getsignal", return_value=None),
+                    mock.patch("pelago.top.signal.set_wakeup_fd", return_value=-1),
+                    contextlib.redirect_stderr(err),
+                ):
+                    rc = run_top_cli([], backend=TestBackend())
+
+                self.assertEqual(rc, 1)
+                self.assertIn(99, select_calls[0])
+                # Second select call after EOF must drop stdin_fd (99) so it cannot spin at 100% CPU
+                self.assertEqual(len(select_calls), 2)
+                self.assertNotIn(99, select_calls[1])
+                tcset_mock.assert_called_once()
+                all_out = "".join(written)
+                self.assertTrue(all_out.endswith("\033[?7h\033[?25h\033[?1049l"))
+                self.assertIn("ERROR: vault missing", err.getvalue())

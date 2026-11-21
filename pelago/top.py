@@ -1624,6 +1624,8 @@ def run_top_cli(
     signal.signal(signal.SIGWINCH, _on_winch)
     show_help = False
     tty_active = False
+    stdin_watch = stdin_tty
+    pending_err: str | None = None
 
     try:
         if stdin_tty:
@@ -1646,8 +1648,8 @@ def run_top_cli(
                         state=tracker,
                     )
                 except FileNotFoundError as exc:
-                    print(f"ERROR: {exc}", file=sys.stderr)
-                    return 1
+                    pending_err = f"ERROR: {exc}"
+                    break
                 lines = render_top_lines(
                     snap,
                     rows=rows,
@@ -1659,7 +1661,7 @@ def run_top_cli(
                 )
             _flush_frame(lines, rows=rows, cols=cols, live_tty=True, reset_seq=reset_seq)
 
-            watch_fds = [wakeup_r] + ([stdin_fd] if stdin_tty else [])
+            watch_fds = [wakeup_r] + ([stdin_fd] if stdin_watch else [])
             try:
                 readable, _, _ = select.select(watch_fds, [], [], interval)
             except InterruptedError:
@@ -1673,8 +1675,12 @@ def run_top_cli(
                 if resized:
                     continue
 
-            if stdin_tty and stdin_fd in readable:
-                ch = os.read(stdin_fd, 1).decode("utf-8", errors="ignore")
+            if stdin_watch and stdin_fd in readable:
+                raw_bytes = os.read(stdin_fd, 1)
+                if not raw_bytes:
+                    stdin_watch = False
+                    continue
+                ch = raw_bytes.decode("utf-8", errors="ignore")
                 if ch in ("q", "Q"):
                     break
                 if ch in ("h", "H", "?"):
@@ -1702,4 +1708,7 @@ def run_top_cli(
         signal.set_wakeup_fd(old_wakeup_fd)
         os.close(wakeup_r)
         os.close(wakeup_w)
+    if pending_err is not None:
+        print(pending_err, file=sys.stderr)
+        return 1
     return 0

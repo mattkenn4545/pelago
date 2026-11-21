@@ -58,6 +58,7 @@ from pelago.models import (
 )
 from pelago.planner import compute_reapable_headroom, resolve_vault_role
 from pelago.scanner import (
+    branch_disk_name,
     branch_file_stats,
     has_open_writer,
     resolve_vault_branch_specs,
@@ -3192,6 +3193,21 @@ def run_mirror_remove_cli(
     return 0
 
 
+def _chown_chmod_vault_dir(path: str, vcfg: VaultConfig) -> None:
+    """Apply vault user/group ownership (when root) and mode 0775 on a writable directory."""
+    if os.geteuid() == 0:
+        try:
+            uid = pwd.getpwnam(vcfg.user).pw_uid
+            gid = grp.getgrnam(vcfg.group).gr_gid
+            os.chown(path, uid, gid)
+        except KeyError:
+            pass
+    try:
+        os.chmod(path, 0o775)
+    except OSError:
+        pass
+
+
 def _pool_mirror_add_cmd(
     argv: Sequence[str], *, simulate: bool, backend: SystemBackend
 ) -> int:
@@ -3277,6 +3293,7 @@ def _pool_mirror_add_cmd(
         if active:
             dest = os.path.join(bpath, vcfg.branch_subdir)
             backend.mkdir(dest, mode=0o775, parents=True, exist_ok=True)
+            _chown_chmod_vault_dir(dest, vcfg)
             print(
                 f"Attached pool mirror '{dest}' (mode={spec.mode.value}, "
                 f"transient={1 if spec.transient else 0}) to vault '{vcfg.name}'."
@@ -3434,17 +3451,7 @@ def _parse_stage_options(
 
 def _attach_stage_live(vcfg: VaultConfig, s_dir: str, backend: SystemBackend) -> None:
     backend.mkdir(s_dir, mode=0o775, parents=True, exist_ok=True)
-    if os.geteuid() == 0:
-        try:
-            uid = pwd.getpwnam(vcfg.user).pw_uid
-            gid = grp.getgrnam(vcfg.group).gr_gid
-            os.chown(s_dir, uid, gid)
-        except KeyError:
-            pass
-    try:
-        os.chmod(s_dir, 0o775)
-    except OSError:
-        pass
+    _chown_chmod_vault_dir(s_dir, vcfg)
     if _is_vault_mounted(vcfg.mount, backend):
         ctrl = os.path.join(vcfg.mount, ".mergerfs")
         cur = _get_live_mergerfs_branches(vcfg.mount, backend)
@@ -3482,7 +3489,15 @@ def _flush_and_detach_stage(
     if not skip_flush and _has_non_scratch_stage_files(s_dir):
         from pelago.reconcile import reconcile_vault
 
-        rc = int(reconcile_vault(vcfg.name, backend=backend))
+        prev_force = os.environ.get("PELAGO_FORCE_FLUSH_STAGE")
+        os.environ["PELAGO_FORCE_FLUSH_STAGE"] = s_dir.rstrip("/")
+        try:
+            rc = int(reconcile_vault(vcfg.name, backend=backend))
+        finally:
+            if prev_force is None:
+                os.environ.pop("PELAGO_FORCE_FLUSH_STAGE", None)
+            else:
+                os.environ["PELAGO_FORCE_FLUSH_STAGE"] = prev_force
         if rc != 0:
             return rc
         if _has_non_scratch_stage_files(s_dir):
@@ -3948,7 +3963,7 @@ def _evict_vault_staging_internal(
             continue
         if not backend.is_dir(clean):
             continue
-        slot_guess = os.path.basename(os.path.dirname(clean))
+        slot_guess = branch_disk_name(clean, vcfg.branch_subdir)
         if slot_guess.startswith("disk") and slot_guess[4:] in drained_or_cordoned:
             continue
         hdd_branches.append(clean)
