@@ -22,10 +22,16 @@ from pelago.conf import (
     save_pool_config,
     save_vault_config,
 )
+from pelago.copier import (
+    archive_to_conflicts,
+    compute_file_blake2b,
+    replicate_conflict_archive,
+)
 from pelago.ctl import (
     collect_pool_status,
     collect_vault_status,
     run_config_cli,
+    run_conflicts_cli,
     run_init_cli,
     run_pool_cli,
     run_stage_add_cli,
@@ -42,6 +48,8 @@ from pelago.models import (
     MirrorSpec,
     PoolConfig,
     RebalanceConfig,
+    ReplicaConflict,
+    ReplicaManifestEntry,
     StageSpec,
     StagingConfig,
     StorageConfig,
@@ -240,6 +248,60 @@ class CliRoutingTests(unittest.TestCase):
         )
         self.assertEqual(res_top.returncode, 0)
         self.assertIn("Interactive keys", res_top.stdout)
+
+    def test_cli_routing_for_conflicts_and_scrub(self) -> None:
+        calls: list[tuple[str, object]] = []
+
+        def _fake_scrub(
+            argv: list[str],
+            *,
+            vault_name: str | None = None,
+            simulate: bool = False,
+            json_output: bool = False,
+        ) -> int:
+            calls.append(("scrub", (argv, vault_name, simulate, json_output)))
+            return 0 if "--help" in argv else 2
+
+        fake_rec = types.SimpleNamespace(run_scrub_cli=_fake_scrub)
+
+        def _fake_conflicts(
+            argv: list[str],
+            *,
+            vault_name: str | None = None,
+            simulate: bool = False,
+            json_output: bool = False,
+        ) -> int:
+            calls.append(("conflicts", (argv, vault_name, simulate, json_output)))
+            return 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = _setup_env(tmp)
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch.dict(sys.modules, {"pelago.reconcile": fake_rec}),
+                mock.patch("pelago.cli.run_conflicts_cli", side_effect=_fake_conflicts),
+            ):
+                rc_scrub = cli_main(
+                    ["--simulate", "-v", "media", "scrub", "--repair", "--seed-missing", "--json"]
+                )
+                rc_conf = cli_main(["conflicts", "list", "--vault", "media", "--status", "open", "--json"])
+                rc_help_s = cli_main(["help", "scrub"])
+                rc_help_c = cli_main(["help", "conflicts"])
+
+                usage_buf = io.StringIO()
+                with contextlib.redirect_stdout(usage_buf):
+                    self.assertEqual(cli_main(["--help"]), 0)
+
+        self.assertEqual(rc_scrub, 2)
+        self.assertEqual(rc_conf, 0)
+        self.assertEqual(rc_help_s, 0)
+        self.assertEqual(rc_help_c, 0)
+        self.assertEqual(calls[0], ("scrub", (["--repair", "--seed-missing"], "media", True, True)))
+        self.assertEqual(calls[1], ("conflicts", (["list", "--status", "open"], "media", False, True)))
+        self.assertEqual(calls[2], ("scrub", (["--help"], None, False, False)))
+        self.assertEqual(calls[3], ("conflicts", (["--help"], None, False, False)))
+        self.assertIn("conflicts", usage_buf.getvalue())
+        self.assertIn("scrub", usage_buf.getvalue())
 
 
 class CtlCommandsTests(unittest.TestCase):
@@ -868,3 +930,505 @@ class SetupCommandsTests(unittest.TestCase):
                     collect_pool_status("prpool")
                     collect_vault_status("pr_media")
                 self.assertEqual(seen_vault_sets, [["pr_plots"], ["pr_plots"]])
+
+
+class ConflictsCliTests(unittest.TestCase):
+    def _build_replicated_vault_with_conflict(
+        self, root: Path, env: dict[str, str]
+    ) -> tuple[VaultConfig, Path, Path, Path, str]:
+        dbase = root / "mnt" / "disks"
+        br1 = dbase / "disk01" / "images"
+        br2 = dbase / "disk02" / "images"
+        br1.mkdir(parents=True, exist_ok=True)
+        br2.mkdir(parents=True, exist_ok=True)
+
+        pcfg = PoolConfig(
+            name="mainpool",
+            disk_mount_base=str(dbase),
+            disk_label_prefix="PELAGO",
+            disks=(
+                DiskSpec(slot="01", device="d1"),
+                DiskSpec(slot="02", device="d2"),
+            ),
+            conf_path=str(Path(env["PELAGO_POOL_DIR"]) / "mainpool.toml"),
+        )
+        save_pool_config(pcfg)
+        vcfg = VaultConfig(
+            name="images",
+            mount=str(root / "mnt" / "images"),
+            pool="mainpool",
+            pool_config=pcfg,
+            branch_subdir="images",
+            storage=StorageConfig(replication=2),
+            conf_path=str(Path(env["PELAGO_CONF_DIR"]) / "images.toml"),
+        )
+        save_vault_config(vcfg)
+
+        # Canonical winner content on disk01 & disk02
+        canon1 = br1 / "Album" / "pic.jpg"
+        canon2 = br2 / "Album" / "pic.jpg"
+        canon1.parent.mkdir(parents=True, exist_ok=True)
+        canon2.parent.mkdir(parents=True, exist_ok=True)
+        canon1.write_bytes(b"WINNER-NEW-DATA")
+        canon2.write_bytes(b"WINNER-NEW-DATA")
+        os.utime(canon1, ns=(2_000_000_000, 2_000_000_000))
+        os.utime(canon2, ns=(2_000_000_000, 2_000_000_000))
+
+        # Archive loser version to .pelago-conflicts/ and replicate across disk01 + disk02
+        loser_tmp = root / "tmp_loser" / "pic.jpg"
+        loser_tmp.parent.mkdir(parents=True, exist_ok=True)
+        loser_tmp.write_bytes(b"LOSER-OLD-VERSION")
+        os.utime(loser_tmp, ns=(1_500_000_000, 1_500_000_000))
+        loser_hash = compute_file_blake2b(loser_tmp)
+        winner_hash = compute_file_blake2b(canon1)
+
+        abs_arch, rel_arch = archive_to_conflicts(
+            loser_tmp,
+            br2,
+            "Album/pic.jpg",
+            disk_label="disk02",
+            timestamp_label="20261123-120000",
+            token="abcd",
+        )
+        arch_disks = replicate_conflict_archive(abs_arch, rel_arch, [br1, br2])
+        self.assertEqual(set(arch_disks), {str(br1), str(br2)})
+
+        cid = "conf-0001abcd"
+        with VaultStateDB("images") as vdb:
+            vdb.upsert_replica_manifest(
+                ReplicaManifestEntry(
+                    unit_rel="Album",
+                    file_rel="pic.jpg",
+                    entry_type="file",
+                    size_bytes=len(b"WINNER-NEW-DATA"),
+                    mtime_ns=2_000_000_000,
+                    blake2b=winner_hash,
+                    disks_csv="disk01,disk02",
+                    synced_at=1000.0,
+                )
+            )
+            vdb.record_replica_conflict(
+                ReplicaConflict(
+                    conflict_id=cid,
+                    unit_rel="Album",
+                    file_rel="pic.jpg",
+                    reason="content-conflict",
+                    winner_disk="disk01",
+                    winner_size=len(b"WINNER-NEW-DATA"),
+                    winner_mtime_ns=2_000_000_000,
+                    winner_blake2b=winner_hash,
+                    loser_disk="disk02",
+                    loser_size=len(b"LOSER-OLD-VERSION"),
+                    loser_mtime_ns=1_500_000_000,
+                    loser_blake2b=loser_hash,
+                    archive_rel=rel_arch,
+                    archive_disks_csv="disk01,disk02",
+                    detected_at=1000.0,
+                    status="open",
+                )
+            )
+        return vcfg, br1, br2, abs_arch, cid
+
+    def test_status_surfaces_open_conflicts_and_list_show(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = _setup_env(tmp)
+            root = Path(tmp)
+            with mock.patch.dict(os.environ, env, clear=False):
+                _vcfg, _br1, _br2, _arch, cid = self._build_replicated_vault_with_conflict(root, env)
+                backend = TestBackend()
+
+                st_vault = collect_vault_status("images", backend=backend)
+                self.assertEqual(st_vault["open_conflicts"], 1)
+
+                out_st = io.StringIO()
+                with contextlib.redirect_stdout(out_st):
+                    self.assertEqual(run_status_cli(["images"], backend=backend), 0)
+                self.assertIn("[CONFLICTS]", out_st.getvalue())
+                self.assertIn("1 open conflict(s) in .pelago-conflicts/", out_st.getvalue())
+                self.assertIn("pelago conflicts list images", out_st.getvalue())
+
+                st_pool = collect_pool_status("mainpool", backend=backend)
+                self.assertEqual(st_pool["open_conflicts"], 1)
+                self.assertEqual(st_pool["open_conflicts_by_vault"], {"images": 1})
+
+                out_pool = io.StringIO()
+                with contextlib.redirect_stdout(out_pool):
+                    self.assertEqual(run_pool_cli(["status", "mainpool"], backend=backend), 0)
+                self.assertIn("[CONFLICTS] 1 open conflict(s)", out_pool.getvalue())
+
+                # List shorthand & JSON
+                out_list = io.StringIO()
+                with contextlib.redirect_stdout(out_list):
+                    self.assertEqual(run_conflicts_cli(["images", "--json"], backend=backend), 0)
+                list_payload = json.loads(out_list.getvalue())
+                self.assertEqual(list_payload["open_conflicts"], 1)
+                self.assertEqual(list_payload["total"], 1)
+                self.assertEqual(list_payload["conflicts"][0]["conflict_id"], cid)
+                self.assertEqual(list_payload["conflicts"][0]["canonical_rel"], "Album/pic.jpg")
+
+                # Show human and JSON
+                out_show = io.StringIO()
+                with contextlib.redirect_stdout(out_show):
+                    self.assertEqual(run_conflicts_cli(["show", cid, "--json"], backend=backend), 0)
+                show_payload = json.loads(out_show.getvalue())
+                self.assertEqual(set(show_payload["archive_present_branches"]), {"disk01", "disk02"})
+                self.assertEqual(set(show_payload["canonical_present_branches"]), {"disk01", "disk02"})
+                self.assertIsNotNone(show_payload["canonical_manifest"])
+
+                out_show_txt = io.StringIO()
+                with contextlib.redirect_stdout(out_show_txt):
+                    self.assertEqual(run_conflicts_cli(["show", cid], backend=backend), 0)
+                self.assertIn("Conflict ID      : conf-0001abcd", out_show_txt.getvalue())
+                self.assertIn("Album/pic.jpg", out_show_txt.getvalue())
+
+    def test_restore_to_canonical_and_path_and_simulate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = _setup_env(tmp)
+            root = Path(tmp)
+            with mock.patch.dict(os.environ, env, clear=False):
+                _vcfg, br1, br2, _arch, cid = self._build_replicated_vault_with_conflict(root, env)
+                backend = TestBackend()
+
+                # Simulate first: must not touch canonical files or DB status
+                out_sim = io.StringIO()
+                with contextlib.redirect_stdout(out_sim):
+                    rc_sim = run_conflicts_cli(
+                        ["restore", cid, "--to-canonical", "--simulate", "--json"], backend=backend
+                    )
+                self.assertEqual(rc_sim, 0)
+                sim_payload = json.loads(out_sim.getvalue())
+                self.assertTrue(sim_payload["simulate"])
+                self.assertEqual((br1 / "Album" / "pic.jpg").read_bytes(), b"WINNER-NEW-DATA")
+                with VaultStateDB("images", readonly=True) as vdb:
+                    c_sim = vdb.get_replica_conflict(cid)
+                    assert c_sim is not None
+                    self.assertEqual(c_sim.status, "open")
+
+                # Restore to custom --path refuses overwrite if target already exists
+                existing_dest = root / "recovered_existing.jpg"
+                existing_dest.write_bytes(b"KEEP-ME")
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    rc_exist = run_conflicts_cli(
+                        ["restore", cid, "--path", str(existing_dest)], backend=backend
+                    )
+                self.assertEqual(rc_exist, 1)
+                self.assertEqual(existing_dest.read_bytes(), b"KEEP-ME")
+
+                # Restore to custom --path succeeds cleanly without touching canonical replicas
+                custom_dest = root / "recovered_pic.jpg"
+                out_path = io.StringIO()
+                with contextlib.redirect_stdout(out_path):
+                    rc_path = run_conflicts_cli(
+                        ["restore", cid, "--path", str(custom_dest), "--json"], backend=backend
+                    )
+                self.assertEqual(rc_path, 0)
+                self.assertEqual(custom_dest.read_bytes(), b"LOSER-OLD-VERSION")
+                self.assertEqual((br1 / "Album" / "pic.jpg").read_bytes(), b"WINNER-NEW-DATA")
+
+                # Reset conflict back to open and test default --to-canonical restore
+                with VaultStateDB("images") as vdb:
+                    vdb.update_conflict_status(cid, "open", note="")
+
+                out_canon = io.StringIO()
+                with contextlib.redirect_stdout(out_canon):
+                    rc_canon = run_conflicts_cli(
+                        ["restore", cid, "--to-canonical", "--json"], backend=backend
+                    )
+                self.assertEqual(rc_canon, 0)
+                canon_payload = json.loads(out_canon.getvalue())
+                self.assertEqual(canon_payload["status"], "resolved")
+                self.assertEqual(set(canon_payload["restored_to"]), {"disk01", "disk02"})
+                self.assertEqual(len(canon_payload["archived_canonical"]), 1)
+
+                # Both branches now hold restored content, old canonical backed up & replicated on both!
+                self.assertEqual((br1 / "Album" / "pic.jpg").read_bytes(), b"LOSER-OLD-VERSION")
+                self.assertEqual((br2 / "Album" / "pic.jpg").read_bytes(), b"LOSER-OLD-VERSION")
+                backup_rel = canon_payload["archived_canonical"][0]
+                self.assertEqual((br1 / backup_rel).read_bytes(), b"WINNER-NEW-DATA")
+                self.assertEqual((br2 / backup_rel).read_bytes(), b"WINNER-NEW-DATA")
+
+                # Manifest and conflict DB updated cleanly
+                expected_hash = compute_file_blake2b(br1 / "Album" / "pic.jpg")
+                with VaultStateDB("images", readonly=True) as vdb:
+                    mf = vdb.get_replica_manifest("Album", "pic.jpg")
+                    assert mf is not None
+                    self.assertEqual(mf.blake2b, expected_hash)
+                    self.assertEqual(set(mf.disks), {"disk01", "disk02"})
+                    c_after = vdb.get_replica_conflict(cid)
+                    assert c_after is not None
+                    self.assertEqual(c_after.status, "resolved")
+                    self.assertEqual(vdb.count_open_conflicts(), 0)
+
+    def test_dismiss_shared_archive_guard_and_prune_policies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = _setup_env(tmp)
+            root = Path(tmp)
+            with mock.patch.dict(os.environ, env, clear=False):
+                _vcfg, br1, br2, _arch, cid1 = self._build_replicated_vault_with_conflict(root, env)
+                backend = TestBackend()
+
+                # Create second open conflict sharing same archive_rel + third old resolved conflict
+                with VaultStateDB("images") as vdb:
+                    c1 = vdb.get_replica_conflict(cid1)
+                    assert c1 is not None
+                    cid2 = "conf-0002shared"
+                    vdb.record_replica_conflict(
+                        ReplicaConflict(
+                            conflict_id=cid2,
+                            unit_rel="Album",
+                            file_rel="pic.jpg",
+                            reason="content-conflict",
+                            winner_disk="disk01",
+                            loser_disk="disk02",
+                            archive_rel=c1.archive_rel,
+                            archive_disks_csv="disk01,disk02",
+                            detected_at=1000.0,
+                            status="open",
+                        )
+                    )
+                    # Also add a separate archived file for a resolved conflict
+                    old_tmp = root / "tmp_old.bin"
+                    old_tmp.write_bytes(b"OLD-RESOLVED")
+                    abs_old, rel_old = archive_to_conflicts(
+                        old_tmp,
+                        br1,
+                        "Movies/old.bin",
+                        disk_label="disk01",
+                        timestamp_label="20261101-010000",
+                        token="old1",
+                    )
+                    replicate_conflict_archive(abs_old, rel_old, [br1, br2])
+                    cid_old = "conf-0003old"
+                    vdb.record_replica_conflict(
+                        ReplicaConflict(
+                            conflict_id=cid_old,
+                            unit_rel="Movies/old.bin",
+                            file_rel=".",
+                            reason="content-conflict",
+                            winner_disk="disk01",
+                            loser_disk="disk02",
+                            archive_rel=rel_old,
+                            archive_disks_csv="disk01,disk02",
+                            detected_at=100.0,
+                            status="resolved",
+                            resolved_at=200.0,
+                        )
+                    )
+
+                # Dismiss cid1 --delete-archive: MUST keep archive because cid2 is still open!
+                out_d1 = io.StringIO()
+                with contextlib.redirect_stdout(out_d1):
+                    rc_d1 = run_conflicts_cli(
+                        ["dismiss", cid1, "--delete-archive", "--json"], backend=backend
+                    )
+                self.assertEqual(rc_d1, 0)
+                d1_payload = json.loads(out_d1.getvalue())
+                self.assertTrue(d1_payload["dismissed"][0]["skipped_shared"])
+                self.assertEqual(d1_payload["deleted_archive_files"], 0)
+                self.assertTrue((br1 / c1.archive_rel).exists())
+                self.assertTrue((br2 / c1.archive_rel).exists())
+
+                # Dismiss cid2 --delete-archive: now no other open conflict references it -> deleted!
+                out_d2 = io.StringIO()
+                with contextlib.redirect_stdout(out_d2):
+                    rc_d2 = run_conflicts_cli(
+                        ["dismiss", cid2, "--delete-archive", "--json"], backend=backend
+                    )
+                self.assertEqual(rc_d2, 0)
+                d2_payload = json.loads(out_d2.getvalue())
+                self.assertFalse(d2_payload["dismissed"][0]["skipped_shared"])
+                self.assertEqual(d2_payload["deleted_archive_files"], 2)
+                self.assertFalse((br1 / c1.archive_rel).exists())
+                self.assertFalse((br2 / c1.archive_rel).exists())
+
+                # Re-open cid1 (with its own new archive) to verify prune --resolved-only protects open conflicts
+                open_tmp = root / "tmp_open.bin"
+                open_tmp.write_bytes(b"STILL-OPEN")
+                abs_open, rel_open = archive_to_conflicts(
+                    open_tmp,
+                    br1,
+                    "Album/open.bin",
+                    disk_label="disk01",
+                    timestamp_label="20261101-020000",
+                    token="opn1",
+                )
+                replicate_conflict_archive(abs_open, rel_open, [br1, br2])
+                with VaultStateDB("images") as vdb:
+                    vdb.record_replica_conflict(
+                        ReplicaConflict(
+                            conflict_id="conf-open-keep",
+                            unit_rel="Album/open.bin",
+                            file_rel=".",
+                            reason="content-conflict",
+                            winner_disk="disk01",
+                            loser_disk="disk02",
+                            archive_rel=rel_open,
+                            archive_disks_csv="disk01,disk02",
+                            detected_at=500.0,
+                            status="open",
+                        )
+                    )
+
+                # Test --older-than 7d under PELAGO_TEST_NOW=1000000:
+                # cid_old (resolved_at=200 -> age=999800 > 7d) is pruned,
+                # cid1/cid2 (dismissed at real time.time() > 1000000 -> age=0 < 7d) kept,
+                # conf-open-keep (open, age=999500 > 7d) NEVER pruned without --all!
+                with mock.patch.dict(os.environ, {"PELAGO_TEST_NOW": "1000000"}, clear=False):
+                    # Simulate first
+                    out_psim = io.StringIO()
+                    with contextlib.redirect_stdout(out_psim):
+                        self.assertEqual(
+                            run_conflicts_cli(
+                                ["prune", "--resolved-only", "--older-than", "7d", "--simulate", "--json"],
+                                backend=backend,
+                            ),
+                            0,
+                        )
+                    self.assertEqual(json.loads(out_psim.getvalue())["pruned_count"], 1)
+                    self.assertTrue((br1 / rel_old).exists())
+
+                    # Real prune --resolved-only --older-than 7d
+                    out_p1 = io.StringIO()
+                    with contextlib.redirect_stdout(out_p1):
+                        self.assertEqual(
+                            run_conflicts_cli(
+                                ["prune", "--older-than", "7d", "--json"], backend=backend
+                            ),
+                            0,
+                        )
+                    p1_payload = json.loads(out_p1.getvalue())
+                    self.assertEqual(p1_payload["pruned_count"], 1)
+                    self.assertEqual(p1_payload["pruned"][0]["conflict_id"], cid_old)
+                    self.assertFalse((br1 / rel_old).exists())
+                    self.assertFalse((br2 / rel_old).exists())
+                    self.assertTrue((br1 / rel_open).exists())
+
+                    # Prune with explicit --all --older-than 7d removes even open conflict + empties .pelago-conflicts/
+                    out_p2 = io.StringIO()
+                    with contextlib.redirect_stdout(out_p2):
+                        self.assertEqual(
+                            run_conflicts_cli(
+                                ["prune", "--all", "--older-than", "7d", "--json"], backend=backend
+                            ),
+                            0,
+                        )
+                    p2_payload = json.loads(out_p2.getvalue())
+                    self.assertEqual(p2_payload["pruned_count"], 1)
+                    self.assertEqual(p2_payload["pruned"][0]["conflict_id"], "conf-open-keep")
+                    self.assertFalse((br1 / ".pelago-conflicts").exists())
+                    self.assertFalse((br2 / ".pelago-conflicts").exists())
+
+                    # Dismiss --all on remaining dismissed vs open conflicts
+                    with VaultStateDB("images") as vdb:
+                        vdb.update_conflict_status(cid1, "open")
+                    out_dall = io.StringIO()
+                    with contextlib.redirect_stdout(out_dall):
+                        self.assertEqual(
+                            run_conflicts_cli(["dismiss", "--all", "--json"], backend=backend),
+                            0,
+                        )
+                    self.assertEqual(json.loads(out_dall.getvalue())["dismissed_count"], 1)
+                    with VaultStateDB("images", readonly=True) as vdb:
+                        self.assertEqual(vdb.count_open_conflicts(), 0)
+
+    def test_restore_divergent_canonical_dir_type_and_cli_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = _setup_env(tmp)
+            root = Path(tmp)
+            with mock.patch.dict(os.environ, env, clear=False):
+                _vcfg, br1, br2, _arch, cid = self._build_replicated_vault_with_conflict(root, env)
+                backend = TestBackend()
+
+                # Divergent current canonical files on disk01 vs disk02: both preserved on restore!
+                (br2 / "Album" / "pic.jpg").write_bytes(b"DISK2-DIVERGENT-CANON")
+                out_res = io.StringIO()
+                with contextlib.redirect_stdout(out_res):
+                    self.assertEqual(
+                        run_conflicts_cli(["restore", cid, "--json"], backend=backend), 0
+                    )
+                res_payload = json.loads(out_res.getvalue())
+                self.assertEqual(len(res_payload["archived_canonical"]), 2)
+                archived_contents = {(br1 / rel).read_bytes() for rel in res_payload["archived_canonical"]}
+                self.assertEqual(archived_contents, {b"WINNER-NEW-DATA", b"DISK2-DIVERGENT-CANON"})
+                self.assertEqual((br1 / "Album" / "pic.jpg").read_bytes(), b"LOSER-OLD-VERSION")
+                self.assertEqual((br2 / "Album" / "pic.jpg").read_bytes(), b"LOSER-OLD-VERSION")
+
+                # Type-collision directory archive restore (file at Docs/sub replaced by archived dir Docs/sub/)
+                (br1 / "Docs").mkdir(parents=True, exist_ok=True)
+                (br2 / "Docs").mkdir(parents=True, exist_ok=True)
+                (br1 / "Docs" / "sub").write_bytes(b"FILE-WINNER")
+                (br2 / "Docs" / "sub").write_bytes(b"FILE-WINNER")
+                loser_dir = root / "tmp_dir_loser" / "sub"
+                loser_dir.mkdir(parents=True, exist_ok=True)
+                (loser_dir / "nested.txt").write_bytes(b"DIR-LOSER-PAYLOAD")
+                abs_darch, rel_darch = archive_to_conflicts(
+                    loser_dir,
+                    br2,
+                    "Docs/sub",
+                    disk_label="disk02",
+                    timestamp_label="20261123-130000",
+                    token="dir1",
+                )
+                replicate_conflict_archive(abs_darch, rel_darch, [br1, br2])
+                with VaultStateDB("images") as vdb:
+                    vdb.upsert_replica_manifest(
+                        ReplicaManifestEntry(
+                            unit_rel="Docs",
+                            file_rel="sub",
+                            entry_type="file",
+                            size_bytes=len(b"FILE-WINNER"),
+                            mtime_ns=1000,
+                            blake2b="old",
+                            disks_csv="disk01,disk02",
+                            synced_at=100.0,
+                        )
+                    )
+                    vdb.record_replica_conflict(
+                        ReplicaConflict(
+                            conflict_id="conf-dir-type",
+                            unit_rel="Docs",
+                            file_rel="sub",
+                            reason="type-collision",
+                            winner_disk="disk01",
+                            loser_disk="disk02",
+                            archive_rel=rel_darch,
+                            archive_disks_csv="disk01,disk02",
+                            detected_at=1200.0,
+                            status="open",
+                        )
+                    )
+
+                out_dir = io.StringIO()
+                with contextlib.redirect_stdout(out_dir):
+                    self.assertEqual(
+                        run_conflicts_cli(["restore", "conf-dir-type", "--json"], backend=backend), 0
+                    )
+                self.assertTrue((br1 / "Docs" / "sub" / "nested.txt").is_file())
+                self.assertEqual(
+                    (br2 / "Docs" / "sub" / "nested.txt").read_bytes(), b"DIR-LOSER-PAYLOAD"
+                )
+                with VaultStateDB("images", readonly=True) as vdb:
+                    self.assertIsNone(vdb.get_replica_manifest("Docs", "sub"))
+                    nested_mf = vdb.get_replica_manifest("Docs", "sub/nested.txt")
+                    assert nested_mf is not None
+                    self.assertEqual(set(nested_mf.disks), {"disk01", "disk02"})
+
+                # Error handling & help checks
+                help_out = io.StringIO()
+                with contextlib.redirect_stdout(help_out):
+                    self.assertEqual(run_conflicts_cli(["--help"], backend=backend), 0)
+                self.assertIn("pelago conflicts restore", help_out.getvalue())
+
+                for bad_args in (
+                    ["boguscmd"],
+                    ["show", "missing-id"],
+                    ["list", "--status", "bogus"],
+                    ["restore", cid, "--to-canonical", "--path", "/tmp/x"],
+                    ["prune", "--resolved-only", "--all"],
+                    ["dismiss", "--all", cid],
+                ):
+                    err = io.StringIO()
+                    with contextlib.redirect_stderr(err):
+                        rc_bad = run_conflicts_cli(bad_args, backend=backend)
+                    self.assertEqual(rc_bad, 1, f"expected rc=1 for {bad_args}")

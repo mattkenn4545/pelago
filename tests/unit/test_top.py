@@ -18,6 +18,7 @@ from pelago.models import (
     DiskState,
     PoolConfig,
     RebalanceConfig,
+    ReplicaConflict,
     StageSpec,
     StagingConfig,
     StorageConfig,
@@ -280,6 +281,47 @@ class TopSnapshotAndRenderTests(unittest.TestCase):
                     rc_txt = run_top_cli(["--once"], backend=backend)
                 self.assertEqual(rc_txt, 0)
                 self.assertIn("Pelago", buf_txt.getvalue())
+                self.assertEqual(parsed_json["open_conflicts"], 0)
+                self.assertEqual(parsed_json["pools"][0]["open_conflicts"], 0)
+                self.assertNotIn("[CONFLICTS]", buf_txt.getvalue())
+
+                # Record open conflicts in vault DB and verify JSON + warning badges
+                with VaultStateDB("main") as vdb:
+                    for idx in range(2):
+                        vdb.record_replica_conflict(
+                            ReplicaConflict(
+                                conflict_id=f"conf-top-{idx}",
+                                unit_rel="Shows",
+                                file_rel=f"ep0{idx + 1}.mkv",
+                                reason="content-conflict",
+                                winner_disk="disk01",
+                                loser_disk="disk02",
+                                archive_rel=f".pelago-conflicts/20261123/disk02/Shows/ep0{idx + 1}.mkv",
+                                archive_disks_csv="disk01,disk02",
+                                detected_at=1000.0 + idx,
+                                status="open",
+                            )
+                        )
+
+                snap_conf = collect_top_snapshot(backend=backend, state=TopTrackerState())
+                self.assertEqual(snap_conf["open_conflicts"], 2)
+                self.assertEqual(snap_conf["pools"][0]["open_conflicts"], 2)
+                main_conf_row = next(v for v in snap_conf["vaults"] if v["vault"] == "main")
+                self.assertEqual(main_conf_row["open_conflicts"], 2)
+
+                lines_conf = render_top_lines(
+                    snap_conf, rows=35, cols=140, once=True, use_color=False, use_ascii=True
+                )
+                joined_conf = "\n".join(lines_conf)
+                self.assertIn("[CONFLICTS] 2 open conflict(s)", joined_conf)
+                self.assertIn("[2 conflicts]", joined_conf)
+
+                buf_cjson = io.StringIO()
+                with contextlib.redirect_stdout(buf_cjson):
+                    self.assertEqual(run_top_cli(["--once", "--json"], backend=backend), 0)
+                cjson = json.loads(buf_cjson.getvalue())
+                self.assertEqual(cjson["open_conflicts"], 2)
+                self.assertEqual(cjson["pools"][0]["open_conflicts"], 2)
 
     def test_interactive_tty_restores_termios_and_handles_keys(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

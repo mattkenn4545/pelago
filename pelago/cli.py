@@ -14,6 +14,7 @@ from pelago.ctl import (
     run_branch_add_cli,
     run_branch_remove_cli,
     run_config_cli,
+    run_conflicts_cli,
     run_hot_add_cli,
     run_hot_remove_cli,
     run_init_cli,
@@ -39,6 +40,8 @@ _SUBCOMMANDS: frozenset[str] = frozenset(
         "setup",
         "rebalance",
         "reconcile",
+        "scrub",
+        "conflicts",
         "migrate",
         "pool",
         "hot-add",
@@ -104,6 +107,8 @@ def print_usage(prog: str = "pelago") -> None:
     print("  setup [<vault>]       Prepare disks, mount units, directories, and timers")
     print("  reconcile [<vault>]   Run full vault (or --pool) reconciliation pass")
     print("  rebalance             Run parity-safe disk rebalance / equalizer pass")
+    print("  scrub [<vault>]       Verify BLAKE2b replica integrity and optionally repair bit-rot")
+    print("  conflicts <subcmd>    Inspect, restore, dismiss, or prune replica conflicts")
     print("  migrate               Import legacy data sources into a vault")
     print("  pool <subcmd>         Manage shared physical disk pools")
     print("  hot-add <disk>        Format/mount and attach a hot-added disk branch")
@@ -370,6 +375,18 @@ def dispatch_command(
             cmd_args, vault_name=vault_name, simulate=simulate, json_output=json_output
         )
         return int(rc)
+    if cmd == "scrub":
+        from pelago.reconcile import run_scrub_cli
+
+        return int(
+            run_scrub_cli(
+                cmd_args, vault_name=vault_name, simulate=simulate, json_output=json_output
+            )
+        )
+    if cmd == "conflicts":
+        return run_conflicts_cli(
+            cmd_args, vault_name=vault_name, simulate=simulate, json_output=json_output
+        )
     if cmd == "migrate":
         from pelago.migrate import run_migrate_cli
 

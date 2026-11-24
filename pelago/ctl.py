@@ -9,12 +9,15 @@ import os
 import pwd
 import secrets
 import shutil
+import sqlite3
 import stat
 import sys
 import time
 import tomllib
-from collections.abc import Sequence
-from dataclasses import replace
+import uuid
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -37,6 +40,17 @@ from pelago.conf import (
     save_vault_config,
     vaults_in_pool,
 )
+from pelago.copier import (
+    CONFLICT_DIR_NAME,
+    CopyError,
+    archive_to_conflicts,
+    compute_file_blake2b,
+    copy_file_verified,
+    copy_tree_verified,
+    replicate_conflict_archive,
+    safe_remove_copied_file,
+    safe_remove_copied_tree,
+)
 from pelago.models import (
     BalanceStrategy,
     DiskSpec,
@@ -46,6 +60,8 @@ from pelago.models import (
     PoolConfig,
     PoolSnapshot,
     RebalanceScope,
+    ReplicaConflict,
+    ReplicaManifestEntry,
     SeedSpec,
     StageSpec,
     VaultConfig,
@@ -59,12 +75,15 @@ from pelago.models import (
 from pelago.planner import compute_reapable_headroom, resolve_vault_role
 from pelago.scanner import (
     branch_disk_name,
+    branch_disk_root,
     branch_file_stats,
     has_open_writer,
+    normalize_relpath,
     resolve_vault_branch_specs,
     scan_branch_units,
     scan_files_in_root,
     scan_pool_snapshot,
+    scan_unit_entries,
 )
 from pelago.setup import (
     render_vault_mount_unit,
@@ -74,8 +93,10 @@ from pelago.setup import (
 )
 from pelago.state_db import PoolStateDB, VaultStateDB
 from pelago.sys_ops import (
+    RENAME_NOREPLACE,
     FileLock,
     PrivilegeManager,
+    SimulateOverlayBackend,
     SystemBackend,
     fs_key,
     get_backend,
@@ -94,6 +115,7 @@ __all__ = [
     "run_branch_add_cli",
     "run_branch_remove_cli",
     "run_config_cli",
+    "run_conflicts_cli",
     "run_hot_add_cli",
     "run_hot_remove_cli",
     "run_init_cli",
@@ -646,6 +668,7 @@ def collect_vault_status(
         cat_entries = vdb.list_catalog_entries()
         log_sil = vdb.get_log_silence("reconcile")
         xfers = vdb.get_active_transfers(include_stale=False)
+        open_conflicts = vdb.count_open_conflicts()
 
     mirrors_out: list[dict[str, Any]] = []
     for ms in vcfg.resolved_mirrors:
@@ -882,6 +905,7 @@ def collect_vault_status(
         "effective_free_bytes": eff_free_bytes,
         "reapable": reap_info,
         "reap_warning": reap_warning,
+        "open_conflicts": open_conflicts,
         "seeds": [safe_display(s.path) for s in vcfg.mirrors.seeds],
         "mirrors": mirrors_out,
         "pool_mirrors_skipped": pool_mirrors_skipped,
@@ -973,6 +997,12 @@ def _format_vault_status_text(st: dict[str, Any]) -> str:
         )
     if st["reap_warning"]:
         lines.append(f"WARNING    : {st['reap_warning']}")
+    open_conflicts = int(st.get("open_conflicts", 0))
+    if open_conflicts > 0:
+        lines.append(
+            f"Conflicts  : [CONFLICTS] {open_conflicts} open conflict(s) in {CONFLICT_DIR_NAME}/ "
+            f"(run 'pelago conflicts list {st['vault']}')"
+        )
 
     if st["seeds"]:
         lines.append(f"Seed Paths : {' '.join(st['seeds'])}")
@@ -1962,6 +1992,15 @@ def collect_pool_status(
                 pass
         mirrors_out.append(m_entry)
 
+    open_conflicts_total = 0
+    open_conflicts_by_vault: dict[str, int] = {}
+    for pv in pool_vaults:
+        with VaultStateDB(pv.name, state_dir=sdir, readonly=True) as vdb:
+            vcnt = vdb.count_open_conflicts()
+        if vcnt > 0:
+            open_conflicts_by_vault[pv.name] = vcnt
+            open_conflicts_total += vcnt
+
     return {
         "pool": pcfg.name,
         "disk_mount_base": safe_display(pcfg.disk_mount_base),
@@ -1972,6 +2011,8 @@ def collect_pool_status(
         "effective_free_bytes": raw_free_total + int(reap_info["total_bytes"]),
         "reapable": reap_info,
         "reap_warning": reap_warning,
+        "open_conflicts": open_conflicts_total,
+        "open_conflicts_by_vault": open_conflicts_by_vault,
         "staging": staging_out,
         "zfs_tips": zfs_tips,
         "mirrors": mirrors_out,
@@ -2027,6 +2068,20 @@ def _format_pool_status_text(st: dict[str, Any]) -> str:
 
     if st["reap_warning"]:
         lines.append(f"WARNING    : {st['reap_warning']}")
+    open_conflicts = int(st.get("open_conflicts", 0))
+    if open_conflicts > 0:
+        by_v: dict[str, int] = st.get("open_conflicts_by_vault", {})
+        if len(by_v) == 1:
+            v_only = next(iter(by_v))
+            hint = f"pelago conflicts list {v_only}"
+        else:
+            hint = "pelago conflicts list --all"
+        detail = ", ".join(f"{vn}:{cnt}" for vn, cnt in sorted(by_v.items()))
+        detail_str = f"{detail}; " if detail else ""
+        lines.append(
+            f"Conflicts  : [CONFLICTS] {open_conflicts} open conflict(s) "
+            f"({detail_str}run '{hint}')"
+        )
 
     if not st["disks"]:
         lines.append("Disks      : (none configured)")
@@ -4417,7 +4472,7 @@ def run_stage_evict_cli(
             v_lock.release()
 
 
-# --- Config Migrate ---
+# --- Config CLI (Reserved) ---
 
 
 def run_config_cli(
@@ -4426,92 +4481,1644 @@ def run_config_cli(
     simulate: bool = False,
     json_output: bool = False,
 ) -> int:
-    """CLI entrypoint for `pelago config ...`."""
-    sub = argv[0] if argv else "migrate"
-    rest = list(argv[1:]) if argv else []
-    if sub in ("-h", "--help", "help"):
+    """CLI entrypoint for `pelago config ...` (reserved namespace)."""
+    _ = (simulate, json_output)
+    if not argv or argv[0] in ("-h", "--help", "help"):
         print(
-            "Usage: pelago config migrate [--all | <path>...] [--dry-run] "
-            "[--quiet] [--overwrite] [--json]"
+            "Usage: pelago config <subcommand>\n\n"
+            "No config subcommands are currently defined (reserved for future configuration utilities)."
         )
         return 0
-    if sub != "migrate":
-        print(f"ERROR: Unknown config subcommand '{sub}'.", file=sys.stderr)
-        return 1
+    sub = argv[0]
+    print(
+        f"ERROR: Unknown config subcommand '{sub}'. Run 'pelago config --help' for usage.",
+        file=sys.stderr,
+    )
+    return 1
 
-    migrate_all = False
-    dry_run = simulate
-    quiet = False
-    overwrite = False
+# --- Replica Conflicts CLI ---
+
+
+class _ConflictCliError(Exception):
+    """Expected user-facing error raised during `pelago conflicts` execution."""
+
+    def __init__(self, message: str, *, rc: int = 1) -> None:
+        super().__init__(message)
+        self.rc = rc
+
+
+@dataclass(frozen=True, slots=True)
+class _VaultDiskBranch:
+    path: str
+    disk_root: str
+    disk_name: str
+    mode: str
+    is_cordoned: bool
+    is_drained: bool
+    is_removing: bool
+    online: bool
+    avail_bytes: int
+
+    @property
+    def is_healthy_rw(self) -> bool:
+        return (
+            self.online
+            and self.mode == "RW"
+            and not self.is_cordoned
+            and not self.is_drained
+            and not self.is_removing
+        )
+
+
+def _print_conflicts_usage() -> None:
+    print(
+        "Usage:\n"
+        "  pelago conflicts [list] [<vault>] [--all] [--status open|resolved|dismissed|all] [--json]\n"
+        "  pelago conflicts show <conflict_id> [--vault <vault>] [--json]\n"
+        "  pelago conflicts restore <conflict_id> [--vault <vault>] [--to-canonical | --path <dest>] [--simulate] [--json]\n"
+        "  pelago conflicts dismiss <conflict_id | --all> [--vault <vault>] [--delete-archive] [--simulate] [--json]\n"
+        "  pelago conflicts prune [--vault <vault>] [--older-than <dur>] [--resolved-only | --all] [--simulate] [--json]"
+    )
+
+
+def _format_conflict_ts(ts: float) -> str:
+    if ts <= 0.0:
+        return "-"
+    return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _validate_safe_relpath(rel_path: str) -> str:
+    norm = normalize_relpath(rel_path)
+    if not norm or norm == ".":
+        return ""
+    parts = [p for p in norm.split("/") if p and p != "."]
+    if any(p == ".." for p in parts):
+        raise _ConflictCliError(f"Unsafe relative path in conflict record: {rel_path!r}")
+    return "/".join(parts)
+
+
+def _conflict_canonical_rel(conflict: ReplicaConflict) -> str:
+    u = _validate_safe_relpath(conflict.unit_rel)
+    f_raw = normalize_relpath(conflict.file_rel)
+    if not f_raw or f_raw == ".":
+        return u
+    f = _validate_safe_relpath(f_raw)
+    if not u:
+        return f
+    return f"{u}/{f}"
+
+
+def _resolve_archive_path_in_branch(branch_path: str | Path, archive_rel: str) -> Path | None:
+    raw = archive_rel.strip().lstrip("/")
+    while raw.startswith("./"):
+        raw = raw[2:]
+    parts = [seg for seg in raw.split("/") if seg and seg != "."]
+    if len(parts) < 2 or parts[0] != CONFLICT_DIR_NAME or any(seg == ".." for seg in parts):
+        return None
+    return Path(branch_path).joinpath(*parts)
+
+
+def _discover_vault_disk_branches(
+    vcfg: VaultConfig, backend: SystemBackend
+) -> list[_VaultDiskBranch]:
+    raw_tb = os.environ.get("PELAGO_TEST_BRANCHES", "")
+    tb_override = bool(
+        backend.is_test_mode and raw_tb and _test_branches_apply_to_vault(vcfg, raw_tb)
+    )
+    if backend.is_test_mode and raw_tb and not tb_override:
+        saved_tb = os.environ.pop("PELAGO_TEST_BRANCHES", None)
+        try:
+            specs = resolve_vault_branch_specs(vcfg, backend)
+        finally:
+            if saved_tb is not None:
+                os.environ["PELAGO_TEST_BRANCHES"] = saved_tb
+    else:
+        specs = resolve_vault_branch_specs(vcfg, backend)
+
+    stage_set = {s.path.rstrip("/") for s in vcfg.resolved_staging}
+    seed_set = {s.path.rstrip("/") for s in vcfg.mirrors.seeds}
+    disks = vcfg.pool_config.disks if vcfg.pool_config is not None else vcfg.disks
+    disk_base = (
+        vcfg.pool_config.disk_mount_base if vcfg.pool_config is not None else vcfg.disk_mount_base
+    )
+    allow_unmounted = (
+        backend.is_test_mode or os.environ.get("PELAGO_ALLOW_UNMOUNTED_TEST") == "1"
+    )
+
+    ordered_specs: list[tuple[str, str]] = []
+    seen_paths: set[str] = set()
+    for bpath, mode in specs:
+        clean = bpath.rstrip("/") or "/"
+        if clean in stage_set or clean in seed_set or clean in seen_paths:
+            continue
+        seen_paths.add(clean)
+        ordered_specs.append((clean, mode))
+
+    if disk_base and not tb_override:
+        for d in disks:
+            d_root = os.path.join(disk_base.rstrip("/"), f"disk{d.slot}")
+            bpath = os.path.join(d_root, vcfg.branch_subdir).rstrip("/") or "/"
+            if bpath in seen_paths:
+                continue
+            if not allow_unmounted and not backend.is_mounted(d_root):
+                continue
+            mode = (
+                "RO"
+                if d.state in (DiskState.DRAINED, DiskState.REMOVING)
+                else ("NC" if d.state == DiskState.CORDONED else "RW")
+            )
+            seen_paths.add(bpath)
+            ordered_specs.append((bpath, mode))
+
+    branches: list[_VaultDiskBranch] = []
+    for bpath, mode in ordered_specs:
+        if not backend.is_dir(bpath):
+            continue
+        d_root = branch_disk_root(bpath, vcfg.branch_subdir)
+        d_name = os.path.basename(d_root) or d_root
+        matched_spec: DiskSpec | None = None
+        for d in disks:
+            expected_root = (
+                os.path.join(disk_base.rstrip("/"), f"disk{d.slot}") if disk_base else ""
+            )
+            if d_name == f"disk{d.slot}" or (expected_root and d_root == expected_root):
+                matched_spec = d
+                break
+        is_cordoned = matched_spec.state == DiskState.CORDONED if matched_spec else mode == "NC"
+        is_drained = matched_spec.state == DiskState.DRAINED if matched_spec else False
+        is_removing = matched_spec.state == DiskState.REMOVING if matched_spec else False
+        online = allow_unmounted or backend.is_mounted(d_root)
+        avail_b = 0
+        if online:
+            try:
+                avail_b = backend.statvfs_info(bpath, fallback_root=d_root).avail_bytes
+            except OSError:
+                avail_b = 0
+        branches.append(
+            _VaultDiskBranch(
+                path=bpath,
+                disk_root=d_root,
+                disk_name=d_name,
+                mode=mode,
+                is_cordoned=is_cordoned,
+                is_drained=is_drained,
+                is_removing=is_removing,
+                online=online,
+                avail_bytes=avail_b,
+            )
+        )
+    return branches
+
+
+def _prepare_conflict_user_paths(vcfg: VaultConfig, backend: SystemBackend) -> None:
+    if backend.is_test_mode or os.geteuid() != 0 or vcfg.user == "root":
+        return
+    try:
+        pw = pwd.getpwnam(vcfg.user)
+        uid = pw.pw_uid
+        gid = grp.getgrnam(vcfg.group).gr_gid if vcfg.group else pw.pw_gid
+    except KeyError:
+        return
+
+    vlock = vault_lock_path(vcfg.name)
+    with suppress(OSError):
+        vlock.parent.mkdir(parents=True, exist_ok=True)
+        if not vlock.exists():
+            fd = os.open(vlock, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o644)
+            os.close(fd)
+        os.chown(vlock, uid, gid)
+
+    with VaultStateDB(vcfg.name, vault_user=vcfg.user) as vdb:
+        for p in (vdb.db_path, Path(f"{vdb.db_path}-journal")):
+            with suppress(OSError):
+                if p.name.endswith("-journal") and not p.exists():
+                    fd = os.open(p, os.O_CREAT | os.O_WRONLY | os.O_CLOEXEC, 0o644)
+                    os.close(fd)
+                if p.exists():
+                    os.chmod(p, 0o644)
+                    os.chown(p, uid, gid)
+
+
+@contextmanager
+def _vault_conflict_write_context(
+    vcfg: VaultConfig, backend: SystemBackend
+) -> Iterator[VaultStateDB]:
+    p_lock: FileLock | None = None
+    v_lock: FileLock | None = None
+    priv_mgr = PrivilegeManager(test_mode=backend.is_test_mode)
+    try:
+        if vcfg.pool and os.environ.get("PELAGO_HOLD_POOL_LOCK") != "1":
+            try:
+                p_lock = _acquire_lock_with_timeout(pool_lock_path(vcfg.pool), timeout_seconds=10.0)
+            except PermissionError as exc:
+                raise _ConflictCliError(
+                    f"Permission denied acquiring pool lock for '{vcfg.pool}' (run with sudo)."
+                ) from exc
+            if p_lock is None:
+                raise _ConflictCliError(f"Pool lock '{vcfg.pool}' is currently busy.")
+
+        _prepare_conflict_user_paths(vcfg, backend)
+        with priv_mgr.as_user(vcfg.user, vcfg.group):
+            try:
+                v_lock = _acquire_lock_with_timeout(
+                    vault_lock_path(vcfg.name), timeout_seconds=10.0
+                )
+            except PermissionError as exc:
+                raise _ConflictCliError(
+                    f"Permission denied acquiring lock for vault '{vcfg.name}' (run with sudo)."
+                ) from exc
+            if v_lock is None:
+                raise _ConflictCliError(
+                    f"Reconciler lock is currently held for vault '{vcfg.name}'."
+                )
+            try:
+                with VaultStateDB(vcfg.name, vault_user=vcfg.user) as vdb:
+                    yield vdb
+            except (PermissionError, sqlite3.OperationalError) as exc:
+                raise _ConflictCliError(
+                    f"Cannot update state database for vault '{vcfg.name}': {exc}"
+                ) from exc
+    finally:
+        if v_lock is not None:
+            v_lock.release()
+        if p_lock is not None:
+            p_lock.release()
+
+
+@contextmanager
+def _open_conflict_db(
+    vcfg: VaultConfig, backend: SystemBackend, *, simulate: bool
+) -> Iterator[VaultStateDB]:
+    if simulate:
+        with VaultStateDB(vcfg.name, readonly=True) as vdb:
+            yield vdb
+    else:
+        with _vault_conflict_write_context(vcfg, backend) as vdb:
+            yield vdb
+
+
+def _resolve_target_vaults(
+    vault_arg: str, *, explicit_all_vaults: bool = False
+) -> list[VaultConfig]:
+    has_env_conf = bool(os.environ.get("PELAGO_CONF", "").strip())
+    if vault_arg and not explicit_all_vaults:
+        return [load_vault_config(vault_arg)]
+    if has_env_conf and not explicit_all_vaults and not vault_arg:
+        return [load_vault_config(None)]
+    cdir = get_conf_dir()
+    return [load_vault_config(vn, conf_dir=cdir) for vn in list_vaults(cdir)]
+
+
+def _resolve_vault_and_conflict(
+    conflict_id: str, vault_arg: str
+) -> tuple[VaultConfig, ReplicaConflict]:
+    has_env_conf = bool(os.environ.get("PELAGO_CONF", "").strip())
+    if vault_arg or has_env_conf:
+        vcfg = load_vault_config(vault_arg or None)
+        with VaultStateDB(vcfg.name, readonly=True) as vdb:
+            conflict = vdb.get_replica_conflict(conflict_id)
+        if conflict is None:
+            raise _ConflictCliError(
+                f"Conflict '{conflict_id}' not found in vault '{vcfg.name}'."
+            )
+        return vcfg, conflict
+
+    cdir = get_conf_dir()
+    matches: list[tuple[VaultConfig, ReplicaConflict]] = []
+    for vn in list_vaults(cdir):
+        try:
+            vcfg = load_vault_config(vn, conf_dir=cdir)
+        except (ConfigError, FileNotFoundError):
+            continue
+        with VaultStateDB(vcfg.name, readonly=True) as vdb:
+            conflict = vdb.get_replica_conflict(conflict_id)
+        if conflict is not None:
+            matches.append((vcfg, conflict))
+    if not matches:
+        raise _ConflictCliError(f"Conflict '{conflict_id}' not found.")
+    if len(matches) > 1:
+        names = ", ".join(v.name for v, _ in matches)
+        raise _ConflictCliError(
+            f"Conflict '{conflict_id}' found in multiple vaults ({names}); specify --vault."
+        )
+    return matches[0]
+
+
+def _conflict_to_dict(c: ReplicaConflict, *, vault_name: str) -> dict[str, Any]:
+    return {
+        "conflict_id": c.conflict_id,
+        "vault": vault_name,
+        "unit_rel": safe_display(c.unit_rel),
+        "file_rel": safe_display(c.file_rel),
+        "canonical_rel": safe_display(_conflict_canonical_rel(c)),
+        "reason": c.reason,
+        "winner_disk": c.winner_disk,
+        "winner_size": c.winner_size,
+        "winner_mtime_ns": c.winner_mtime_ns,
+        "winner_blake2b": c.winner_blake2b,
+        "loser_disk": c.loser_disk,
+        "loser_size": c.loser_size,
+        "loser_mtime_ns": c.loser_mtime_ns,
+        "loser_blake2b": c.loser_blake2b,
+        "archive_rel": safe_display(c.archive_rel),
+        "archive_disks": list(c.archive_disks),
+        "detected_at": c.detected_at,
+        "status": c.status,
+        "resolved_at": c.resolved_at,
+        "note": c.note,
+    }
+
+
+def _locate_archive_candidates(
+    conflict: ReplicaConflict,
+    branches: Sequence[_VaultDiskBranch],
+    backend: SystemBackend,
+) -> list[tuple[_VaultDiskBranch, Path]]:
+    preferred = set(conflict.archive_disks)
+    ordered = [b for b in branches if b.online and b.disk_name in preferred] + [
+        b for b in branches if b.online and b.disk_name not in preferred
+    ]
+    found: list[tuple[_VaultDiskBranch, Path]] = []
+    for br in ordered:
+        arch_path = _resolve_archive_path_in_branch(br.path, conflict.archive_rel)
+        if arch_path is not None and backend.path_exists(arch_path):
+            found.append((br, arch_path))
+    return found
+
+
+def _prune_empty_conflict_dirs(conflict_root: Path) -> int:
+    if not os.path.isdir(conflict_root) or os.path.islink(conflict_root):
+        return 0
+    removed = 0
+    for cur, _dirs, _files in os.walk(conflict_root, topdown=False):
+        with suppress(OSError):
+            os.rmdir(cur)
+            removed += 1
+    return removed
+
+
+def _remove_archive_from_branches(
+    archive_rel: str,
+    branches: Sequence[_VaultDiskBranch],
+    backend: SystemBackend,
+    *,
+    simulate: bool,
+) -> int:
+    removed = 0
+    for br in branches:
+        if not br.online:
+            continue
+        arch_path = _resolve_archive_path_in_branch(br.path, archive_rel)
+        if arch_path is None or not backend.path_exists(arch_path):
+            continue
+        removed += 1
+        if simulate:
+            continue
+        if os.path.isdir(arch_path) and not os.path.islink(arch_path):
+            shutil.rmtree(arch_path)
+        elif os.path.lexists(arch_path):
+            os.unlink(arch_path)
+        _prune_empty_conflict_dirs(Path(br.path) / CONFLICT_DIR_NAME)
+    return removed
+
+
+def _create_symlink_noreplace(
+    target: str,
+    dst_path: Path,
+    src_st: os.stat_result | None,
+    backend: SystemBackend,
+    *,
+    non_posix: bool,
+) -> None:
+    if non_posix:
+        raise CopyError(
+            errno.ENOTSUP, f"Cannot restore symlink onto non-POSIX destination: {dst_path}"
+        )
+    if backend.is_simulate and isinstance(backend, SimulateOverlayBackend):
+        if backend.path_exists(dst_path):
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), os.fspath(dst_path))
+        backend.mkdir(dst_path.parent, parents=True, exist_ok=True)
+        backend.simulate_copy(dst_path, dst_path, 0)
+        return
+
+    os.makedirs(dst_path.parent, exist_ok=True)
+    tmp_link = dst_path.parent / f".pelago-tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    try:
+        os.symlink(target, tmp_link)
+        if src_st is not None:
+            with suppress(OSError):
+                if os.geteuid() == 0:
+                    os.lchown(tmp_link, src_st.st_uid, src_st.st_gid)
+            with suppress(OSError):
+                os.utime(
+                    tmp_link,
+                    ns=(src_st.st_atime_ns, src_st.st_mtime_ns),
+                    follow_symlinks=False,
+                )
+        try:
+            backend.renameat2(None, tmp_link, None, dst_path, RENAME_NOREPLACE)
+        except OSError as exc:
+            if exc.errno == errno.EEXIST:
+                raise FileExistsError(
+                    errno.EEXIST, os.strerror(errno.EEXIST), os.fspath(dst_path)
+                ) from exc
+            if exc.errno not in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP, errno.ENOTSUP):
+                raise
+            if os.path.lexists(dst_path):
+                raise FileExistsError(
+                    errno.EEXIST, os.strerror(errno.EEXIST), os.fspath(dst_path)
+                ) from exc
+            os.replace(tmp_link, dst_path)
+    finally:
+        if os.path.lexists(tmp_link):
+            with suppress(OSError):
+                os.unlink(tmp_link)
+
+
+def _trees_identical_for_restore(src_dir: Path, dst_dir: Path) -> bool:
+    if not (os.path.isdir(dst_dir) and not os.path.islink(dst_dir)):
+        return False
+    stack: list[tuple[Path, Path]] = [(src_dir, dst_dir)]
+    while stack:
+        cur_s, cur_d = stack.pop()
+        with os.scandir(cur_s) as sit, os.scandir(cur_d) as dit:
+            s_entries = {e.name: e for e in sit if not e.name.startswith(".pelago-tmp.")}
+            d_entries = {e.name: e for e in dit if not e.name.startswith(".pelago-tmp.")}
+        if s_entries.keys() != d_entries.keys():
+            return False
+        for name, se in s_entries.items():
+            de = d_entries[name]
+            sst = se.stat(follow_symlinks=False)
+            dst = de.stat(follow_symlinks=False)
+            if stat.S_ISDIR(sst.st_mode):
+                if not stat.S_ISDIR(dst.st_mode):
+                    return False
+                stack.append((Path(se.path), Path(de.path)))
+            elif stat.S_ISLNK(sst.st_mode):
+                if not stat.S_ISLNK(dst.st_mode) or os.readlink(se.path) != os.readlink(de.path):
+                    return False
+            elif stat.S_ISREG(sst.st_mode):
+                if not stat.S_ISREG(dst.st_mode) or sst.st_size != dst.st_size:
+                    return False
+                if compute_file_blake2b(se.path) != compute_file_blake2b(de.path):
+                    return False
+            else:
+                return False
+    return True
+
+
+def _entry_identity(path: Path) -> tuple[str, str, str]:
+    """Return (kind, blake2b, symlink_target) for an existing non-simulated path."""
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        return ("symlink", "", os.readlink(path))
+    if stat.S_ISDIR(st.st_mode):
+        return ("dir", "", "")
+    return ("file", compute_file_blake2b(path), "")
+
+
+def _matches_archived_entry(
+    candidate: Path,
+    archived_path: Path,
+    archived_kind: str,
+    archived_hash: str,
+    archived_link: str,
+) -> bool:
+    st = os.lstat(candidate)
+    if stat.S_ISLNK(st.st_mode):
+        return archived_kind == "symlink" and os.readlink(candidate) == archived_link
+    if stat.S_ISDIR(st.st_mode):
+        return archived_kind == "dir" and _trees_identical_for_restore(archived_path, candidate)
+    if stat.S_ISREG(st.st_mode):
+        return (
+            archived_kind == "file"
+            and st.st_size == os.lstat(archived_path).st_size
+            and compute_file_blake2b(candidate) == archived_hash
+        )
+    return False
+
+
+def _remove_verified_duplicate_canonical(
+    dup_path: Path,
+    archived_path: Path,
+    kind: str,
+    *,
+    non_posix: bool,
+    backend: SystemBackend,
+) -> None:
+    if kind == "file":
+        if not safe_remove_copied_file(
+            dup_path, archived_path, non_posix=non_posix, backend=backend
+        ):
+            # Hashes already matched; mtime_ns may differ slightly across copies.
+            os.unlink(dup_path)
+    elif kind == "symlink":
+        os.unlink(dup_path)
+    elif kind == "dir":
+        safe_remove_copied_tree(dup_path, archived_path, non_posix=non_posix, backend=backend)
+        if os.path.isdir(dup_path) and not os.path.islink(dup_path):
+            shutil.rmtree(dup_path)
+
+
+def _archive_canonical_before_restore(
+    existing_branches: Sequence[_VaultDiskBranch],
+    target_branches: Sequence[_VaultDiskBranch],
+    canonical_rel: str,
+    *,
+    replication: int,
+    backend: SystemBackend,
+) -> list[str]:
+    archived_rels: list[str] = []
+    ref_kind = ""
+    ref_arch_abs: Path | None = None
+    ref_hash = ""
+    ref_link = ""
+
+    for br in existing_branches:
+        canon_path = Path(br.path) / canonical_rel
+        if not os.path.lexists(canon_path):
+            continue
+        eff_np = backend.is_non_posix(br.path)
+        if ref_arch_abs is not None and _matches_archived_entry(
+            canon_path, ref_arch_abs, ref_kind, ref_hash, ref_link
+        ):
+            _remove_verified_duplicate_canonical(
+                canon_path, ref_arch_abs, ref_kind, non_posix=eff_np, backend=backend
+            )
+            continue
+
+        cur_kind, cur_hash, cur_link = _entry_identity(canon_path)
+        abs_arch, rel_arch = archive_to_conflicts(
+            canon_path,
+            br.path,
+            canonical_rel,
+            disk_label=br.disk_name,
+            backend=backend,
+            verify_checksum=True,
+            non_posix=eff_np,
+        )
+        if replication > 1 and len(target_branches) > 1:
+            replicate_conflict_archive(
+                abs_arch,
+                rel_arch,
+                [tb.path for tb in target_branches],
+                backend=backend,
+                verify_checksum=True,
+                non_posix=eff_np,
+            )
+        archived_rels.append(rel_arch)
+        if ref_arch_abs is None:
+            ref_kind = cur_kind
+            ref_arch_abs = abs_arch
+            ref_hash = cur_hash
+            ref_link = cur_link
+
+    return archived_rels
+
+
+def _conflicts_list_cmd(
+    argv: Sequence[str],
+    *,
+    vault_name: str | None,
+    json_output: bool,
+) -> int:
+    vault_arg = vault_name or ""
+    pos_vault = ""
+    show_all = False
+    status_filter = "open"
     use_json = json_output
-    paths: list[str] = []
 
-    for arg in rest:
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
         if arg in ("-h", "--help"):
             print(
-                "Usage: pelago config migrate [--all | <path>...] [--dry-run] "
-                "[--quiet] [--overwrite] [--json]"
+                "Usage: pelago conflicts [list] [<vault>] [--all] "
+                "[--status open|resolved|dismissed|all] [--json]"
             )
             return 0
-        if arg == "--all":
-            migrate_all = True
-        elif arg in ("--dry-run", "--simulate"):
-            dry_run = True
-        elif arg in ("--quiet", "-q"):
-            quiet = True
-        elif arg == "--overwrite":
-            overwrite = True
+        if arg in ("--all", "-a"):
+            show_all = True
         elif arg == "--json":
             use_json = True
+        elif arg in ("-v", "--vault"):
+            if idx + 1 >= len(argv) or not argv[idx + 1] or argv[idx + 1].startswith("-"):
+                print(f"ERROR: Option '{arg}' requires a vault name.", file=sys.stderr)
+                return 1
+            idx += 1
+            vault_arg = argv[idx]
+        elif arg.startswith("--vault="):
+            vault_arg = arg.split("=", 1)[1]
+            if not vault_arg:
+                print("ERROR: Option '--vault=' requires a vault name.", file=sys.stderr)
+                return 1
+        elif arg == "--status":
+            if idx + 1 >= len(argv) or not argv[idx + 1] or argv[idx + 1].startswith("-"):
+                print("ERROR: Option '--status' requires a status value.", file=sys.stderr)
+                return 1
+            idx += 1
+            status_filter = argv[idx].strip().lower()
+        elif arg.startswith("--status="):
+            status_filter = arg.split("=", 1)[1].strip().lower()
         elif arg.startswith("-"):
-            print(f"ERROR: Unknown option '{arg}' for config migrate.", file=sys.stderr)
+            print(f"ERROR: Unknown option '{arg}' for conflicts list.", file=sys.stderr)
             return 1
+        elif not pos_vault:
+            pos_vault = arg
+            vault_arg = arg
         else:
-            paths.append(arg)
+            print(f"ERROR: Unexpected argument '{arg}' for conflicts list.", file=sys.stderr)
+            return 1
+        idx += 1
 
-    if migrate_all and paths:
-        print("ERROR: --all cannot be combined with explicit paths.", file=sys.stderr)
+    if status_filter not in ("open", "resolved", "dismissed", "all"):
+        print(
+            f"ERROR: Invalid --status '{status_filter}' (expected open, resolved, dismissed, or all).",
+            file=sys.stderr,
+        )
+        return 1
+    if pos_vault and show_all:
+        print("ERROR: --all cannot be combined with a vault name.", file=sys.stderr)
         return 1
 
-    results: list[MigrationResult] = []
     try:
-        if migrate_all or not paths:
-            results = migrate_all_configs(
-                dry_run=dry_run,
-                quiet=(quiet or use_json),
-                overwrite=overwrite,
-            )
-        else:
-            for p_str in paths:
-                results.append(
-                    migrate_conf_file(
-                        p_str,
-                        dry_run=dry_run,
-                        quiet=(quiet or use_json),
-                        overwrite=overwrite,
-                    )
-                )
-    except (ConfigError, FileNotFoundError, OSError) as exc:
-        if isinstance(exc, FileNotFoundError) and exc.errno == errno.ENOENT:
-            print(f"ERROR: Configuration file not found: {exc.filename}", file=sys.stderr)
-        else:
-            print(f"ERROR: {exc}", file=sys.stderr)
+        vaults = _resolve_target_vaults(vault_arg, explicit_all_vaults=show_all)
+        db_status: str | None = None if status_filter == "all" else status_filter
+        all_rows: list[dict[str, Any]] = []
+        open_total = 0
+        for vcfg in vaults:
+            with VaultStateDB(vcfg.name, readonly=True) as vdb:
+                open_total += vdb.count_open_conflicts()
+                conflicts = vdb.list_replica_conflicts(status=db_status)
+            for c in conflicts:
+                all_rows.append(_conflict_to_dict(c, vault_name=vcfg.name))
+    except (ConfigError, FileNotFoundError, _ConflictCliError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
     if use_json:
-        payload = {
-            "dry_run": dry_run,
-            "results": [
+        print(
+            json.dumps(
                 {
-                    "kind": r.kind,
-                    "name": r.name,
-                    "source_path": safe_display(str(r.source_path)),
-                    "target_path": safe_display(str(r.target_path)),
-                    "backup_path": safe_display(str(r.backup_path)),
-                    "status": r.status,
-                }
-                for r in results
-            ],
-        }
-        print(json.dumps(payload, indent=2))
+                    "status_filter": status_filter,
+                    "vaults": [v.name for v in vaults],
+                    "total": len(all_rows),
+                    "open_conflicts": open_total,
+                    "conflicts": all_rows,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if not vaults:
+        print("No Pelago vaults configured.")
+        return 0
+    if not all_rows:
+        scope_msg = f" in vault '{vaults[0].name}'" if len(vaults) == 1 and vault_arg else ""
+        label = "conflicts" if status_filter == "all" else f"{status_filter} conflicts"
+        print(f"No {label}{scope_msg}.")
+        return 0
+
+    print(
+        f"{'ID':<17}  {'VAULT':<10}  {'STATUS':<9}  {'REASON':<17}  "
+        f"{'WINNER->LOSER':<16}  {'DETECTED':<19}  PATH"
+    )
+    for row in all_rows:
+        pair = f"{row['winner_disk'] or '?'} vs {row['loser_disk'] or '?'}"
+        print(
+            f"{row['conflict_id']:<17}  {row['vault']:<10}  {row['status']:<9}  "
+            f"{row['reason']:<17}  {pair:<16}  {_format_conflict_ts(float(row['detected_at'])):<19}  "
+            f"{row['canonical_rel']}"
+        )
     return 0
+
+
+def _conflicts_show_cmd(
+    argv: Sequence[str],
+    *,
+    vault_name: str | None,
+    json_output: bool,
+    backend: SystemBackend,
+) -> int:
+    vault_arg = vault_name or ""
+    conflict_id = ""
+    use_json = json_output
+
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg in ("-h", "--help"):
+            print("Usage: pelago conflicts show <conflict_id> [--vault <vault>] [--json]")
+            return 0
+        if arg == "--json":
+            use_json = True
+        elif arg in ("-v", "--vault"):
+            if idx + 1 >= len(argv) or not argv[idx + 1] or argv[idx + 1].startswith("-"):
+                print(f"ERROR: Option '{arg}' requires a vault name.", file=sys.stderr)
+                return 1
+            idx += 1
+            vault_arg = argv[idx]
+        elif arg.startswith("--vault="):
+            vault_arg = arg.split("=", 1)[1]
+            if not vault_arg:
+                print("ERROR: Option '--vault=' requires a vault name.", file=sys.stderr)
+                return 1
+        elif arg.startswith("-"):
+            print(f"ERROR: Unknown option '{arg}' for conflicts show.", file=sys.stderr)
+            return 1
+        elif not conflict_id:
+            conflict_id = arg
+        else:
+            print(f"ERROR: Unexpected argument '{arg}' for conflicts show.", file=sys.stderr)
+            return 1
+        idx += 1
+
+    if not conflict_id:
+        print("ERROR: conflicts show requires <conflict_id>.", file=sys.stderr)
+        return 1
+
+    try:
+        vcfg, conflict = _resolve_vault_and_conflict(conflict_id, vault_arg)
+    except (ConfigError, FileNotFoundError, _ConflictCliError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    branches = _discover_vault_disk_branches(vcfg, backend)
+    arch_present = [
+        br.disk_name for br, _p in _locate_archive_candidates(conflict, branches, backend)
+    ]
+    canonical_rel = _conflict_canonical_rel(conflict)
+    canon_present = [
+        br.disk_name
+        for br in branches
+        if br.online and canonical_rel and backend.path_exists(os.path.join(br.path, canonical_rel))
+    ]
+    with VaultStateDB(vcfg.name, readonly=True) as vdb:
+        manifest = vdb.get_replica_manifest(conflict.unit_rel, conflict.file_rel or ".")
+
+    payload = _conflict_to_dict(conflict, vault_name=vcfg.name)
+    payload["archive_present_branches"] = arch_present
+    payload["canonical_present_branches"] = canon_present
+    payload["canonical_manifest"] = (
+        {
+            "unit_rel": safe_display(manifest.unit_rel),
+            "file_rel": safe_display(manifest.file_rel),
+            "entry_type": manifest.entry_type,
+            "size_bytes": manifest.size_bytes,
+            "mtime_ns": manifest.mtime_ns,
+            "blake2b": manifest.blake2b,
+            "disks": list(manifest.disks),
+            "synced_at": manifest.synced_at,
+        }
+        if manifest is not None
+        else None
+    )
+
+    if use_json:
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    print(f"Conflict ID      : {conflict.conflict_id}")
+    print(f"Vault            : {vcfg.name}")
+    print(f"Status           : {conflict.status}")
+    print(f"Reason           : {conflict.reason or '-'}")
+    print(f"Canonical Path   : {safe_display(canonical_rel)}")
+    print(f"Unit / File Rel  : {safe_display(conflict.unit_rel)} / {safe_display(conflict.file_rel)}")
+    print(
+        f"Winner           : {conflict.winner_disk or '-'} "
+        f"({format_human_bytes(conflict.winner_size)}, mtime_ns={conflict.winner_mtime_ns}, "
+        f"blake2b={conflict.winner_blake2b or '-'})"
+    )
+    print(
+        f"Loser            : {conflict.loser_disk or '-'} "
+        f"({format_human_bytes(conflict.loser_size)}, mtime_ns={conflict.loser_mtime_ns}, "
+        f"blake2b={conflict.loser_blake2b or '-'})"
+    )
+    print(f"Archive Rel      : {safe_display(conflict.archive_rel) or '-'}")
+    print(f"Archive Disks DB : {', '.join(conflict.archive_disks) or '-'}")
+    print(f"Archive On Disk  : {', '.join(arch_present) or '(missing)'}")
+    print(f"Canonical On Disk: {', '.join(canon_present) or '(absent)'}")
+    print(f"Detected At      : {_format_conflict_ts(conflict.detected_at)}")
+    if conflict.resolved_at > 0.0:
+        print(f"Resolved At      : {_format_conflict_ts(conflict.resolved_at)}")
+    if conflict.note:
+        print(f"Note             : {conflict.note}")
+    return 0
+
+
+def _pick_restore_target_branches(
+    vcfg: VaultConfig,
+    conflict: ReplicaConflict,
+    branches: Sequence[_VaultDiskBranch],
+    canonical_rel: str,
+    backend: SystemBackend,
+) -> tuple[list[_VaultDiskBranch], list[_VaultDiskBranch]]:
+    healthy_rw = [b for b in branches if b.is_healthy_rw]
+    if not healthy_rw:
+        raise _ConflictCliError(f"No healthy RW branches available for vault '{vcfg.name}'.")
+
+    existing_canon = [
+        b for b in healthy_rw if backend.path_exists(os.path.join(b.path, canonical_rel))
+    ]
+    eff_replicas = min(max(1, vcfg.storage.replication), len(healthy_rw))
+    if vcfg.storage.replication <= 1:
+        eff_replicas = 1
+
+    targets = list(existing_canon)
+    if len(targets) < eff_replicas:
+        seen = {b.path for b in targets}
+        preferred_order = sorted(
+            (b for b in healthy_rw if b.path not in seen),
+            key=lambda b: (
+                0
+                if b.disk_name == conflict.loser_disk
+                else (1 if b.disk_name == conflict.winner_disk else 2),
+                -b.avail_bytes,
+                b.disk_name,
+            ),
+        )
+        for cand in preferred_order:
+            targets.append(cand)
+            if len(targets) >= eff_replicas:
+                break
+    return targets, existing_canon
+
+
+def _upsert_restored_dir_manifest(
+    vdb: VaultStateDB,
+    vcfg: VaultConfig,
+    conflict: ReplicaConflict,
+    sample_dir: Path,
+    target_branches: Sequence[_VaultDiskBranch],
+    backend: SystemBackend,
+) -> None:
+    file_rel_base = normalize_relpath(conflict.file_rel)
+    if not file_rel_base:
+        file_rel_base = "."
+    vdb.delete_replica_manifest_entries([(conflict.unit_rel, file_rel_base)])
+    scanned = scan_unit_entries(sample_dir, vcfg.colocate, backend=backend)
+    disks_csv = ",".join(tb.disk_name for tb in target_branches)
+    now_ts = float(backend.now())
+    entries: list[ReplicaManifestEntry] = []
+    for sub_rel, info in scanned.items():
+        if info.entry_type not in ("file", "symlink") or info.is_excluded:
+            continue
+        if file_rel_base == ".":
+            entry_file_rel = sub_rel
+        else:
+            entry_file_rel = f"{file_rel_base}/{sub_rel}" if sub_rel != "." else file_rel_base
+        entry_abs = sample_dir if sub_rel == "." else (sample_dir / sub_rel)
+        digest = compute_file_blake2b(entry_abs) if info.entry_type == "file" else ""
+        entries.append(
+            ReplicaManifestEntry(
+                unit_rel=conflict.unit_rel,
+                file_rel=entry_file_rel,
+                entry_type=info.entry_type,
+                size_bytes=info.size_bytes,
+                mtime_ns=info.mtime_ns,
+                blake2b=digest,
+                symlink_target=info.symlink_target,
+                disks_csv=disks_csv,
+                synced_at=now_ts,
+            )
+        )
+    vdb.upsert_replica_manifest_batch(entries)
+
+
+def _conflicts_restore_cmd(
+    argv: Sequence[str],
+    *,
+    vault_name: str | None,
+    simulate: bool,
+    json_output: bool,
+    backend: SystemBackend,
+) -> int:
+    vault_arg = vault_name or ""
+    conflict_id = ""
+    to_canonical = False
+    custom_path = ""
+    use_sim = simulate or backend.is_simulate
+    use_json = json_output
+
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg in ("-h", "--help"):
+            print(
+                "Usage: pelago conflicts restore <conflict_id> [--vault <vault>] "
+                "[--to-canonical | --path <dest>] [--simulate] [--json]"
+            )
+            return 0
+        if arg == "--to-canonical":
+            to_canonical = True
+        elif arg == "--path":
+            if idx + 1 >= len(argv) or not argv[idx + 1]:
+                print("ERROR: Option '--path' requires a destination path.", file=sys.stderr)
+                return 1
+            idx += 1
+            custom_path = argv[idx]
+        elif arg.startswith("--path="):
+            custom_path = arg.split("=", 1)[1]
+            if not custom_path:
+                print("ERROR: Option '--path=' requires a destination path.", file=sys.stderr)
+                return 1
+        elif arg in ("--simulate", "--dry-run"):
+            use_sim = True
+        elif arg == "--json":
+            use_json = True
+        elif arg in ("-v", "--vault"):
+            if idx + 1 >= len(argv) or not argv[idx + 1] or argv[idx + 1].startswith("-"):
+                print(f"ERROR: Option '{arg}' requires a vault name.", file=sys.stderr)
+                return 1
+            idx += 1
+            vault_arg = argv[idx]
+        elif arg.startswith("--vault="):
+            vault_arg = arg.split("=", 1)[1]
+            if not vault_arg:
+                print("ERROR: Option '--vault=' requires a vault name.", file=sys.stderr)
+                return 1
+        elif arg.startswith("-"):
+            print(f"ERROR: Unknown option '{arg}' for conflicts restore.", file=sys.stderr)
+            return 1
+        elif not conflict_id:
+            conflict_id = arg
+        else:
+            print(f"ERROR: Unexpected argument '{arg}' for conflicts restore.", file=sys.stderr)
+            return 1
+        idx += 1
+
+    if to_canonical and custom_path:
+        print("ERROR: --to-canonical and --path are mutually exclusive.", file=sys.stderr)
+        return 1
+    if not conflict_id:
+        print("ERROR: conflicts restore requires <conflict_id>.", file=sys.stderr)
+        return 1
+
+    try:
+        vcfg, conflict = _resolve_vault_and_conflict(conflict_id, vault_arg)
+        canonical_rel = _conflict_canonical_rel(conflict)
+        if not custom_path and not canonical_rel:
+            raise _ConflictCliError(
+                f"Conflict '{conflict_id}' has no canonical path for --to-canonical."
+            )
+        if not conflict.archive_rel:
+            raise _ConflictCliError(f"Conflict '{conflict_id}' has no archive_rel recorded.")
+
+        branches = _discover_vault_disk_branches(vcfg, backend)
+        candidates = _locate_archive_candidates(conflict, branches, backend)
+        if not candidates:
+            raise _ConflictCliError(
+                f"Archived conflict payload '{safe_display(conflict.archive_rel)}' "
+                f"not found on any branch of vault '{vcfg.name}'."
+            )
+        _src_branch, src_archive = candidates[0]
+
+        src_is_link = os.path.islink(src_archive)
+        src_is_dir = (not src_is_link) and backend.is_dir(src_archive)
+        src_is_reg = (not src_is_link) and (not src_is_dir)
+
+        if custom_path:
+            dest_p = Path(custom_path)
+            if (not os.path.islink(dest_p)) and backend.is_dir(dest_p) and not src_is_dir:
+                fallback_name = Path(canonical_rel).name if canonical_rel else src_archive.name
+                dst_target = dest_p / fallback_name
+            else:
+                dst_target = dest_p
+            if backend.path_exists(dst_target):
+                raise _ConflictCliError(f"Destination path already exists: {dst_target}")
+
+            if use_sim:
+                note_str = f"restored to {dst_target}"
+                payload: dict[str, Any] = {
+                    "conflict_id": conflict.conflict_id,
+                    "vault": vcfg.name,
+                    "simulate": True,
+                    "target": "path",
+                    "canonical_rel": safe_display(canonical_rel),
+                    "dest_path": safe_display(str(dst_target)),
+                    "restored_to": [safe_display(str(dst_target))],
+                    "archived_canonical": [],
+                    "blake2b": "",
+                    "status": "resolved",
+                    "note": note_str,
+                }
+                if use_json:
+                    print(json.dumps(payload, indent=2))
+                else:
+                    print(
+                        f"[SIMULATE] Would restore {conflict.conflict_id} "
+                        f"({safe_display(str(src_archive))}) -> {safe_display(str(dst_target))}"
+                    )
+                return 0
+
+            restored_hash = ""
+            with _vault_conflict_write_context(vcfg, backend) as vdb:
+                eff_np = backend.is_non_posix(
+                    dst_target.parent if dst_target.parent.exists() else dst_target
+                )
+                if src_is_dir:
+                    copy_tree_verified(
+                        src_archive,
+                        dst_target,
+                        backend=backend,
+                        verify_checksum=True,
+                        non_posix=eff_np,
+                        allow_overwrite=False,
+                        exclude_names=frozenset(),
+                    )
+                elif src_is_link:
+                    _create_symlink_noreplace(
+                        os.readlink(src_archive),
+                        dst_target,
+                        os.lstat(src_archive),
+                        backend,
+                        non_posix=eff_np,
+                    )
+                else:
+                    fres = copy_file_verified(
+                        src_archive,
+                        dst_target,
+                        backend=backend,
+                        verify_checksum=True,
+                        non_posix=eff_np,
+                        preserve_owner=True,
+                        atomic=True,
+                        noreplace=True,
+                    )
+                    restored_hash = fres.blake2b
+                note_str = f"restored to {dst_target}"
+                vdb.update_conflict_status(conflict.conflict_id, "resolved", note=note_str)
+
+            payload = {
+                "conflict_id": conflict.conflict_id,
+                "vault": vcfg.name,
+                "simulate": False,
+                "target": "path",
+                "canonical_rel": safe_display(canonical_rel),
+                "dest_path": safe_display(str(dst_target)),
+                "restored_to": [safe_display(str(dst_target))],
+                "archived_canonical": [],
+                "blake2b": restored_hash,
+                "status": "resolved",
+                "note": note_str,
+            }
+            if use_json:
+                print(json.dumps(payload, indent=2))
+            else:
+                print(
+                    f"[CONFLICTS] Restored {conflict.conflict_id} to {safe_display(str(dst_target))}"
+                )
+            return 0
+
+        # Default target: --to-canonical
+        target_branches, existing_canon = _pick_restore_target_branches(
+            vcfg, conflict, branches, canonical_rel, backend
+        )
+        if use_sim:
+            note_str = (
+                f"restored to canonical across {','.join(tb.disk_name for tb in target_branches)}"
+            )
+            sim_archived = [
+                safe_display(os.path.join(eb.path, canonical_rel)) for eb in existing_canon
+            ]
+            payload = {
+                "conflict_id": conflict.conflict_id,
+                "vault": vcfg.name,
+                "simulate": True,
+                "target": "canonical",
+                "canonical_rel": safe_display(canonical_rel),
+                "dest_path": "",
+                "restored_to": [tb.disk_name for tb in target_branches],
+                "archived_canonical": sim_archived,
+                "blake2b": conflict.loser_blake2b if src_is_reg else "",
+                "status": "resolved",
+                "note": note_str,
+            }
+            if use_json:
+                print(json.dumps(payload, indent=2))
+            else:
+                print(
+                    f"[SIMULATE] Would restore {conflict.conflict_id} ({safe_display(canonical_rel)}) "
+                    f"onto {', '.join(tb.disk_name for tb in target_branches)}"
+                    + (
+                        f" after archiving {len(existing_canon)} canonical copy(s)"
+                        if existing_canon
+                        else ""
+                    )
+                )
+            return 0
+
+        restored_hash = ""
+        archived_rels: list[str] = []
+        with _vault_conflict_write_context(vcfg, backend) as vdb:
+            if existing_canon:
+                archived_rels = _archive_canonical_before_restore(
+                    existing_canon,
+                    target_branches,
+                    canonical_rel,
+                    replication=vcfg.storage.replication,
+                    backend=backend,
+                )
+
+            if src_is_reg:
+                src_st = os.lstat(src_archive)
+                restored_hash = compute_file_blake2b(src_archive)
+                for tb in target_branches:
+                    dst_canon = Path(tb.path) / canonical_rel
+                    copy_file_verified(
+                        src_archive,
+                        dst_canon,
+                        backend=backend,
+                        verify_checksum=True,
+                        expected_blake2b=restored_hash,
+                        non_posix=backend.is_non_posix(tb.path),
+                        preserve_owner=True,
+                        atomic=True,
+                        noreplace=True,
+                    )
+                vdb.upsert_replica_manifest(
+                    ReplicaManifestEntry(
+                        unit_rel=conflict.unit_rel,
+                        file_rel=conflict.file_rel or ".",
+                        entry_type="file",
+                        size_bytes=src_st.st_size,
+                        mtime_ns=src_st.st_mtime_ns,
+                        blake2b=restored_hash,
+                        disks_csv=",".join(tb.disk_name for tb in target_branches),
+                        synced_at=float(backend.now()),
+                    )
+                )
+            elif src_is_link:
+                src_st = os.lstat(src_archive)
+                link_target = os.readlink(src_archive)
+                posix_disks: list[str] = []
+                for tb in target_branches:
+                    eff_np = backend.is_non_posix(tb.path)
+                    if eff_np:
+                        continue
+                    dst_canon = Path(tb.path) / canonical_rel
+                    _create_symlink_noreplace(
+                        link_target, dst_canon, src_st, backend, non_posix=False
+                    )
+                    posix_disks.append(tb.disk_name)
+                if not posix_disks:
+                    raise _ConflictCliError(
+                        "Cannot restore symlink onto non-POSIX target branches."
+                    )
+                vdb.upsert_replica_manifest(
+                    ReplicaManifestEntry(
+                        unit_rel=conflict.unit_rel,
+                        file_rel=conflict.file_rel or ".",
+                        entry_type="symlink",
+                        size_bytes=src_st.st_size,
+                        mtime_ns=src_st.st_mtime_ns,
+                        symlink_target=link_target,
+                        disks_csv=",".join(posix_disks),
+                        synced_at=float(backend.now()),
+                    )
+                )
+            else:
+                for tb in target_branches:
+                    dst_canon = Path(tb.path) / canonical_rel
+                    copy_tree_verified(
+                        src_archive,
+                        dst_canon,
+                        backend=backend,
+                        verify_checksum=True,
+                        non_posix=backend.is_non_posix(tb.path),
+                        allow_overwrite=False,
+                        exclude_names=frozenset(),
+                    )
+                _upsert_restored_dir_manifest(
+                    vdb, vcfg, conflict, src_archive, target_branches, backend
+                )
+
+            note_str = (
+                f"restored to canonical across {','.join(tb.disk_name for tb in target_branches)}"
+            )
+            if archived_rels:
+                note_str += f" (previous canonical archived: {', '.join(archived_rels)})"
+            vdb.update_conflict_status(conflict.conflict_id, "resolved", note=note_str)
+
+        payload = {
+            "conflict_id": conflict.conflict_id,
+            "vault": vcfg.name,
+            "simulate": False,
+            "target": "canonical",
+            "canonical_rel": safe_display(canonical_rel),
+            "dest_path": "",
+            "restored_to": [tb.disk_name for tb in target_branches],
+            "archived_canonical": [safe_display(r) for r in archived_rels],
+            "blake2b": restored_hash,
+            "status": "resolved",
+            "note": note_str,
+        }
+        if use_json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(
+                f"[CONFLICTS] Restored {conflict.conflict_id} ({safe_display(canonical_rel)}) "
+                f"across {', '.join(tb.disk_name for tb in target_branches)}"
+            )
+        return 0
+    except (ConfigError, FileNotFoundError, OSError, CopyError, _ConflictCliError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+def _conflicts_dismiss_cmd(
+    argv: Sequence[str],
+    *,
+    vault_name: str | None,
+    simulate: bool,
+    json_output: bool,
+    backend: SystemBackend,
+) -> int:
+    vault_arg = vault_name or ""
+    conflict_id = ""
+    dismiss_all = False
+    delete_archive = False
+    use_sim = simulate or backend.is_simulate
+    use_json = json_output
+
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg in ("-h", "--help"):
+            print(
+                "Usage: pelago conflicts dismiss <conflict_id | --all> [--vault <vault>] "
+                "[--delete-archive] [--simulate] [--json]"
+            )
+            return 0
+        if arg == "--all":
+            dismiss_all = True
+        elif arg == "--delete-archive":
+            delete_archive = True
+        elif arg in ("--simulate", "--dry-run"):
+            use_sim = True
+        elif arg == "--json":
+            use_json = True
+        elif arg in ("-v", "--vault"):
+            if idx + 1 >= len(argv) or not argv[idx + 1] or argv[idx + 1].startswith("-"):
+                print(f"ERROR: Option '{arg}' requires a vault name.", file=sys.stderr)
+                return 1
+            idx += 1
+            vault_arg = argv[idx]
+        elif arg.startswith("--vault="):
+            vault_arg = arg.split("=", 1)[1]
+            if not vault_arg:
+                print("ERROR: Option '--vault=' requires a vault name.", file=sys.stderr)
+                return 1
+        elif arg.startswith("-"):
+            print(f"ERROR: Unknown option '{arg}' for conflicts dismiss.", file=sys.stderr)
+            return 1
+        elif not conflict_id:
+            conflict_id = arg
+        else:
+            print(f"ERROR: Unexpected argument '{arg}' for conflicts dismiss.", file=sys.stderr)
+            return 1
+        idx += 1
+
+    if dismiss_all and conflict_id:
+        print("ERROR: --all cannot be combined with <conflict_id>.", file=sys.stderr)
+        return 1
+    if not dismiss_all and not conflict_id:
+        print("ERROR: conflicts dismiss requires <conflict_id> or --all.", file=sys.stderr)
+        return 1
+
+    try:
+        targets_by_vault: list[tuple[VaultConfig, list[ReplicaConflict]]] = []
+        if dismiss_all:
+            for vcfg in _resolve_target_vaults(vault_arg, explicit_all_vaults=False):
+                with VaultStateDB(vcfg.name, readonly=True) as vdb:
+                    items = vdb.list_replica_conflicts(status="open")
+                if items:
+                    targets_by_vault.append((vcfg, items))
+        else:
+            vcfg, conflict = _resolve_vault_and_conflict(conflict_id, vault_arg)
+            targets_by_vault.append((vcfg, [conflict]))
+
+        results: list[dict[str, Any]] = []
+        deleted_files_total = 0
+
+        for vcfg, items in targets_by_vault:
+            branches = _discover_vault_disk_branches(vcfg, backend)
+            target_ids = {c.conflict_id for c in items}
+            with _open_conflict_db(vcfg, backend, simulate=use_sim) as vdb:
+                all_c = vdb.list_replica_conflicts()
+                remaining_open = {
+                    c.archive_rel
+                    for c in all_c
+                    if c.status == "open" and c.conflict_id not in target_ids and c.archive_rel
+                }
+                for c in items:
+                    if not use_sim:
+                        vdb.update_conflict_status(c.conflict_id, "dismissed")
+                    skipped_shared = bool(
+                        delete_archive and c.archive_rel and c.archive_rel in remaining_open
+                    )
+                    del_cnt = (
+                        _remove_archive_from_branches(
+                            c.archive_rel, branches, backend, simulate=use_sim
+                        )
+                        if (delete_archive and c.archive_rel and not skipped_shared)
+                        else 0
+                    )
+                    deleted_files_total += del_cnt
+                    results.append(
+                        {
+                            "conflict_id": c.conflict_id,
+                            "vault": vcfg.name,
+                            "archive_rel": safe_display(c.archive_rel),
+                            "deleted_files": del_cnt,
+                            "skipped_shared": skipped_shared,
+                        }
+                    )
+    except (ConfigError, FileNotFoundError, OSError, _ConflictCliError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if use_json:
+        print(
+            json.dumps(
+                {
+                    "simulate": use_sim,
+                    "delete_archive": delete_archive,
+                    "dismissed": results,
+                    "dismissed_count": len(results),
+                    "deleted_archive_files": deleted_files_total,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if not results:
+        print("No open conflicts to dismiss.")
+        return 0
+
+    prefix = "[SIMULATE] Would dismiss" if use_sim else "[CONFLICTS] Dismissed"
+    print(f"{prefix} {len(results)} conflict(s) (archive copies removed: {deleted_files_total}).")
+    for item in results:
+        if item["skipped_shared"]:
+            print(
+                f"  {item['conflict_id']}: kept shared archive '{item['archive_rel']}' "
+                "(referenced by another open conflict)"
+            )
+    return 0
+
+
+def _conflicts_prune_cmd(
+    argv: Sequence[str],
+    *,
+    vault_name: str | None,
+    simulate: bool,
+    json_output: bool,
+    backend: SystemBackend,
+) -> int:
+    vault_arg = vault_name or ""
+    older_raw = ""
+    older_sec: int | None = None
+    include_all = False
+    resolved_only_flag = False
+    use_sim = simulate or backend.is_simulate
+    use_json = json_output
+
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg in ("-h", "--help"):
+            print(
+                "Usage: pelago conflicts prune [--vault <vault>] [--older-than <dur>] "
+                "[--resolved-only | --all] [--simulate] [--json]"
+            )
+            return 0
+        if arg == "--resolved-only":
+            resolved_only_flag = True
+        elif arg == "--all":
+            include_all = True
+        elif arg == "--older-than":
+            if idx + 1 >= len(argv) or not argv[idx + 1]:
+                print("ERROR: Option '--older-than' requires a duration.", file=sys.stderr)
+                return 1
+            idx += 1
+            older_raw = argv[idx]
+        elif arg.startswith("--older-than="):
+            older_raw = arg.split("=", 1)[1]
+            if not older_raw:
+                print("ERROR: Option '--older-than=' requires a duration.", file=sys.stderr)
+                return 1
+        elif arg in ("--simulate", "--dry-run"):
+            use_sim = True
+        elif arg == "--json":
+            use_json = True
+        elif arg in ("-v", "--vault"):
+            if idx + 1 >= len(argv) or not argv[idx + 1] or argv[idx + 1].startswith("-"):
+                print(f"ERROR: Option '{arg}' requires a vault name.", file=sys.stderr)
+                return 1
+            idx += 1
+            vault_arg = argv[idx]
+        elif arg.startswith("--vault="):
+            vault_arg = arg.split("=", 1)[1]
+            if not vault_arg:
+                print("ERROR: Option '--vault=' requires a vault name.", file=sys.stderr)
+                return 1
+        elif arg.startswith("-"):
+            print(f"ERROR: Unknown option '{arg}' for conflicts prune.", file=sys.stderr)
+            return 1
+        elif not vault_arg:
+            vault_arg = arg
+        else:
+            print(f"ERROR: Unexpected argument '{arg}' for conflicts prune.", file=sys.stderr)
+            return 1
+        idx += 1
+
+    if include_all and resolved_only_flag:
+        print("ERROR: --resolved-only and --all are mutually exclusive.", file=sys.stderr)
+        return 1
+    if older_raw:
+        try:
+            older_sec = parse_duration(older_raw)
+        except (ValueError, TypeError) as exc:
+            print(f"ERROR: Invalid --older-than '{older_raw}': {exc}", file=sys.stderr)
+            return 1
+
+    try:
+        vaults = _resolve_target_vaults(vault_arg, explicit_all_vaults=False)
+        now_ts = backend.now()
+        pruned_rows: list[dict[str, Any]] = []
+        deleted_files_total = 0
+
+        for vcfg in vaults:
+            branches = _discover_vault_disk_branches(vcfg, backend)
+
+            with _open_conflict_db(vcfg, backend, simulate=use_sim) as vdb:
+                all_c = vdb.list_replica_conflicts()
+                to_prune: list[ReplicaConflict] = []
+                for c in all_c:
+                    if not include_all and c.status == "open":
+                        continue
+                    if older_sec is not None:
+                        ref_ts = (
+                            c.resolved_at
+                            if (c.status != "open" and c.resolved_at > 0.0)
+                            else c.detected_at
+                        )
+                        if (now_ts - ref_ts) < older_sec:
+                            continue
+                    to_prune.append(c)
+                prune_ids = {c.conflict_id for c in to_prune}
+                kept_archives = {
+                    c.archive_rel
+                    for c in all_c
+                    if c.conflict_id not in prune_ids and c.archive_rel
+                }
+                for c in to_prune:
+                    if not use_sim:
+                        vdb.delete_replica_conflict(c.conflict_id)
+                    skipped_ref = bool(c.archive_rel and c.archive_rel in kept_archives)
+                    del_cnt = (
+                        _remove_archive_from_branches(
+                            c.archive_rel, branches, backend, simulate=use_sim
+                        )
+                        if (c.archive_rel and not skipped_ref)
+                        else 0
+                    )
+                    deleted_files_total += del_cnt
+                    pruned_rows.append(
+                        {
+                            "conflict_id": c.conflict_id,
+                            "vault": vcfg.name,
+                            "status": c.status,
+                            "archive_rel": safe_display(c.archive_rel),
+                            "deleted_files": del_cnt,
+                            "skipped_referenced": skipped_ref,
+                        }
+                    )
+                if not use_sim:
+                    for br in branches:
+                        if br.online:
+                            _prune_empty_conflict_dirs(Path(br.path) / CONFLICT_DIR_NAME)
+    except (ConfigError, FileNotFoundError, OSError, _ConflictCliError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if use_json:
+        print(
+            json.dumps(
+                {
+                    "simulate": use_sim,
+                    "include_all": include_all,
+                    "older_than_seconds": older_sec,
+                    "pruned": pruned_rows,
+                    "pruned_count": len(pruned_rows),
+                    "deleted_archive_files": deleted_files_total,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if not pruned_rows:
+        print("No conflict records matched prune criteria.")
+        return 0
+
+    prefix = "[SIMULATE] Would prune" if use_sim else "[CONFLICTS] Pruned"
+    print(
+        f"{prefix} {len(pruned_rows)} conflict record(s) "
+        f"(archive copies removed: {deleted_files_total})."
+    )
+    return 0
+
+
+def _split_conflicts_subcommand(argv: Sequence[str]) -> tuple[str, list[str]]:
+    raw = list(argv)
+    if not raw:
+        return "list", []
+
+    val_flags = ("-v", "--vault", "--status", "--older-than", "--path")
+    sub_names = ("list", "show", "restore", "dismiss", "prune")
+    idx = 0
+    while idx < len(raw):
+        tok = raw[idx]
+        if tok in val_flags:
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        if tok == "help":
+            rest = raw[:idx] + raw[idx + 1 :]
+            if rest and rest[0] in sub_names:
+                return rest[0], ["--help"]
+            return "help", []
+        if tok in sub_names:
+            return tok, raw[:idx] + raw[idx + 1 :]
+        return "positional", raw
+
+    if "-h" in raw or "--help" in raw:
+        return "help", []
+    return "list", raw
+
+
+def run_conflicts_cli(
+    argv: Sequence[str],
+    *,
+    vault_name: str | None = None,
+    simulate: bool = False,
+    json_output: bool = False,
+    backend: SystemBackend | None = None,
+) -> int:
+    """CLI entrypoint for `pelago conflicts [list|show|restore|dismiss|prune]`."""
+    active_backend = backend if backend is not None else get_backend(simulate=simulate)
+    sub, rest = _split_conflicts_subcommand(argv)
+
+    if sub == "help":
+        _print_conflicts_usage()
+        return 0
+    if sub == "positional":
+        first = rest[0]
+        known_vaults = set(list_vaults())
+        env_conf = os.environ.get("PELAGO_CONF", "").strip()
+        if first in known_vaults or first.endswith(".toml") or (env_conf and Path(env_conf).stem == first):
+            sub = "list"
+        else:
+            print(f"ERROR: Unknown conflicts subcommand '{first}'.", file=sys.stderr)
+            _print_conflicts_usage()
+            return 1
+
+    if sub == "list":
+        return _conflicts_list_cmd(rest, vault_name=vault_name, json_output=json_output)
+    if sub == "show":
+        return _conflicts_show_cmd(
+            rest, vault_name=vault_name, json_output=json_output, backend=active_backend
+        )
+    if sub == "restore":
+        return _conflicts_restore_cmd(
+            rest,
+            vault_name=vault_name,
+            simulate=simulate,
+            json_output=json_output,
+            backend=active_backend,
+        )
+    if sub == "dismiss":
+        return _conflicts_dismiss_cmd(
+            rest,
+            vault_name=vault_name,
+            simulate=simulate,
+            json_output=json_output,
+            backend=active_backend,
+        )
+    if sub == "prune":
+        return _conflicts_prune_cmd(
+            rest,
+            vault_name=vault_name,
+            simulate=simulate,
+            json_output=json_output,
+            backend=active_backend,
+        )
+
+    print(f"ERROR: Unknown conflicts subcommand '{sub}'.", file=sys.stderr)
+    _print_conflicts_usage()
+    return 1

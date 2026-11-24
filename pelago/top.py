@@ -92,6 +92,8 @@ _KIND_TAG_MAP: dict[TransferKind, str] = {
     TransferKind.STAGE_BACKFILL: "STAGE-BACKFILL",
     TransferKind.MIRROR: "MIRROR-SYNC",
     TransferKind.MIGRATE: "MIGRATE",
+    TransferKind.SCRUB_HEAL: "SCRUB-HEAL",
+    TransferKind.CONFLICT_ARCHIVE: "CONFLICT-ARC",
 }
 
 
@@ -688,6 +690,7 @@ def collect_top_snapshot(
     pool_stage_rec_r: dict[str, int] = {}
     pool_stage_rec_w: dict[str, int] = {}
     vault_active_cnt: dict[str, int] = {}
+    vault_open_conflicts: dict[str, int] = {}
     log_candidates: list[Path] = []
     vault_rows: list[dict[str, Any]] = []
 
@@ -791,6 +794,8 @@ def collect_top_snapshot(
             db_xfers = vdb.get_active_transfers(include_stale=False)
             cat_entries = vdb.list_catalog_entries()
             mir_states = {m.dest_path: m for m in vdb.get_mirror_states()}
+            open_conflicts = vdb.count_open_conflicts()
+        vault_open_conflicts[vc.name] = open_conflicts
 
         for x in db_xfers:
             op_tag = _KIND_TAG_MAP.get(x.kind, x.kind.value.upper())
@@ -981,6 +986,7 @@ def collect_top_snapshot(
                 "backfill_files": st_bf_cnt,
                 "writing_tmp_files": tmp_cnt,
                 "writing_tmp_bytes": tmp_bytes,
+                "open_conflicts": open_conflicts,
             }
         )
 
@@ -1108,6 +1114,13 @@ def collect_top_snapshot(
                 }
             )
 
+        pool_open_conflicts = 0
+        for pv in p_vaults:
+            if pv.name not in vault_open_conflicts:
+                with VaultStateDB(pv.name, state_dir=sdir, readonly=True, log_dir=ldir) as vdb:
+                    vault_open_conflicts[pv.name] = vdb.count_open_conflicts()
+            pool_open_conflicts += vault_open_conflicts[pv.name]
+
         pools_out.append(
             {
                 "pool": pcfg.name,
@@ -1118,6 +1131,7 @@ def collect_top_snapshot(
                 "reapable_total_files": reap_entry.total_files,
                 "reapable_vaults": list(reap_entry.reapable_vaults),
                 "effective_free_bytes": pool_raw_free + reap_entry.total_bytes,
+                "open_conflicts": pool_open_conflicts,
                 "staging": stage_rows,
                 "mirrors": mirror_rows,
                 "disks": disks_out,
@@ -1146,6 +1160,7 @@ def collect_top_snapshot(
         "hostname": socket.gethostname(),
         "timestamp": now_ts,
         "timestamp_human": datetime.fromtimestamp(now_ts).strftime("%Y-%m-%d %H:%M:%S"),
+        "open_conflicts": sum(int(v["open_conflicts"]) for v in vault_rows),
         "pools": pools_out,
         "vaults": vault_rows,
         "active_transfers": active_rows,
@@ -1215,6 +1230,18 @@ def render_top_lines(
     )
     div_len = min(len(title), cols) if cols > 0 else len(title)
     hdr_lines = [f"{pal.bold}{pal.cyan}{title}{pal.rst}", "=" * div_len]
+    total_conflicts = sum(int(v.get("open_conflicts", 0)) for v in snapshot["vaults"])
+    if total_conflicts > 0:
+        conflict_vaults = [
+            f"{v['vault']}:{int(v.get('open_conflicts', 0))}"
+            for v in snapshot["vaults"]
+            if int(v.get("open_conflicts", 0)) > 0
+        ]
+        hdr_lines.append(
+            f"{pal.red}{pal.bold}[CONFLICTS]{pal.rst} "
+            f"{pal.yellow}{total_conflicts} open conflict(s) ({', '.join(conflict_vaults)}) "
+            f"— run 'pelago conflicts list'{pal.rst}"
+        )
     body_lines: list[str] = []
 
     for p in snapshot["pools"]:
@@ -1230,6 +1257,10 @@ def render_top_lines(
                 f"(+{format_human_bytes(p['reapable_total_bytes'])} reapable, "
                 f"{p['reapable_total_files']} files in {rv_str})"
             )
+        p_conflicts = int(p.get("open_conflicts", 0))
+        if p_conflicts > 0:
+            c_word = "conflict" if p_conflicts == 1 else "conflicts"
+            pool_hdr += f"  |  {pal.red}[{p_conflicts} {c_word}]{pal.rst}"
         body_lines.append("")
         body_lines.append(pool_hdr)
 
@@ -1334,10 +1365,16 @@ def render_top_lines(
                 rec_col = pal.yellow
             elif v["reconciler"] == "timer:active":
                 rec_col = pal.green
+            v_conflicts = int(v.get("open_conflicts", 0))
+            st_summary = str(v["staging_summary"])
+            if v_conflicts > 0:
+                c_word = "conflict" if v_conflicts == 1 else "conflicts"
+                badge = f"{pal.red}[{v_conflicts} {c_word}]{pal.rst}"
+                st_summary = badge if st_summary == "none" else f"{badge} | {st_summary}"
             body_lines.append(
                 f"  {v['vault']:<10}  {v['pool']:<8}  {v['replication']:>4}  "
                 f"{v['priority']:>4}  {v['strategy']:<14}  "
-                f"{rec_col}{v['reconciler']:<22}{pal.rst}  {v['staging_summary']}"
+                f"{rec_col}{v['reconciler']:<22}{pal.rst}  {st_summary}"
             )
 
     body_lines.append("")
