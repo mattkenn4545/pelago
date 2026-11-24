@@ -398,6 +398,22 @@ class MirrorsConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class IntegrityConfig:
+    """Vault autonomous bit-rot baselining and deadline-paced verification settings."""
+
+    enabled: TriState = TriState.AUTO
+    verify_deadline_seconds: int = 30 * 86400
+    verify_deadline_raw: str = "30d"
+    full_scan_interval_seconds: int = 86400
+    full_scan_interval_raw: str = "24h"
+    budget_seconds: int = 30
+    budget_bytes: int = 0
+    budget_bytes_raw: str = "0"
+    auto_repair: bool = True
+    io_yield_busy: bool = True
+
+
+@dataclass(frozen=True, slots=True)
 class PoolConfig:
     """Shared disk pool configuration loaded from /etc/pelago/pools.d/<pool>.toml."""
 
@@ -430,6 +446,7 @@ class VaultConfig:
     rebalance: RebalanceConfig = field(default_factory=RebalanceConfig)
     staging: StagingConfig = field(default_factory=StagingConfig)
     mirrors: MirrorsConfig = field(default_factory=MirrorsConfig)
+    integrity: IntegrityConfig = field(default_factory=IntegrityConfig)
     migration_sources: tuple[MigrationSource, ...] = ()
     chia_bin: str = ""
     resolved_staging: tuple[StageSpec, ...] = ()
@@ -467,6 +484,18 @@ class VaultConfig:
             self.storage.replication >= 1
             and self.staging.warm_retention != TriState.FALSE
         )
+
+    @property
+    def integrity_active(self) -> bool:
+        """Return True if autonomous bit-rot baselining and integrity tracking is active."""
+        return self.integrity.enabled == TriState.TRUE or (
+            self.integrity.enabled == TriState.AUTO and self.storage.replication >= 0
+        )
+
+    @property
+    def dir_cache_active(self) -> bool:
+        """Return True if per-directory change-skip caching is active for this vault."""
+        return self.storage.replication >= 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -544,6 +573,8 @@ class PoolSnapshot:
     branch_units: dict[tuple[str, str], dict[str, UnitInfo]] = field(default_factory=dict)
     reapable_by_disk: dict[str, int] = field(default_factory=dict)
     reapable_units_by_disk: dict[str, list[UnitInfo]] = field(default_factory=dict)
+    dirty_unit_rels: dict[str, set[str]] = field(default_factory=dict)
+    dir_cache_used: set[str] = field(default_factory=set)
 
     def clone(self) -> PoolSnapshot:
         """Return an independent shallow-copied PoolSnapshot for planning simulations."""
@@ -555,6 +586,8 @@ class PoolSnapshot:
             branch_units={k: dict(u) for k, u in self.branch_units.items()},
             reapable_by_disk=dict(self.reapable_by_disk),
             reapable_units_by_disk={k: list(v) for k, v in self.reapable_units_by_disk.items()},
+            dirty_unit_rels={v: set(u) for v, u in self.dirty_unit_rels.items()},
+            dir_cache_used=set(self.dir_cache_used),
         )
 
     def _adjust_disk_avail(self, disk_root: str, delta_avail: int) -> None:
@@ -771,6 +804,7 @@ class ReplicaManifestEntry:
     symlink_target: str = ""
     disks_csv: str = ""
     synced_at: float = 0.0
+    verified_at: float = 0.0
 
     @property
     def disks(self) -> tuple[str, ...]:
@@ -836,3 +870,56 @@ class ScrubReport:
     skipped_count: int = 0
     elapsed_seconds: float = 0.0
     issues: tuple[ScrubIssue, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class DirCacheEntry:
+    """Persisted per-directory mtime/ctime change-skip cache entry."""
+
+    branch_path: str
+    unit_rel: str
+    dir_rel: str
+    mtime_ns: int = 0
+    ctime_ns: int = 0
+    file_count: int = 0
+    total_bytes: int = 0
+    max_mtime_ns: int = 0
+    has_excluded: bool = False
+    last_full_scan_at: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class IntegrityHealthSummary:
+    """Summary of vault bit-rot baselining, deadline verification, and pacing health."""
+
+    tracked_files: int = 0
+    baselined_files: int = 0
+    unbaselined_files: int = 0
+    total_bytes: int = 0
+    baselined_bytes: int = 0
+    verified_within_deadline: int = 0
+    overdue_files: int = 0
+    oldest_verified_at: float = 0.0
+    oldest_unverified_age_seconds: float = 0.0
+    budget_deficit: bool = False
+    budget_deficit_streak: int = 0
+    required_bytes_per_pass: int = 0
+    achieved_bytes_per_pass: int = 0
+    last_pass_at: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class DbHealthStatus:
+    """Health, schema, and row-count diagnostics for a vault SQLite state database."""
+
+    vault: str
+    db_path: str
+    status: Literal["ok", "corrupt", "missing"]
+    size_bytes: int = 0
+    schema_version: str = ""
+    journal_mode: str = ""
+    sync_mode: str = ""
+    manifest_rows: int = 0
+    dir_cache_rows: int = 0
+    conflict_rows: int = 0
+    detail: str = ""

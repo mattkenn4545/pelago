@@ -47,6 +47,7 @@ from pelago.models import (
     ColocateConfig,
     DiskSpec,
     DiskState,
+    IntegrityConfig,
     MirrorMode,
     MirrorsConfig,
     MirrorSpec,
@@ -839,6 +840,211 @@ class TestMergerfsOptionsAndCreatePolicy(unittest.TestCase):
                 ),
             )
             self.assertEqual(build_mergerfs_options(v_leg), "defaults,category.create=ff,fsname=media")
+
+
+class TestIntegrityConfigAndPresets(unittest.TestCase):
+    def test_integrity_defaults_backward_compat_and_properties(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            conf_dir = tmp / "vaults.d"
+            conf_dir.mkdir()
+            legacy_toml = conf_dir / "legacy.toml"
+            legacy_toml.write_text(
+                f'name = "legacy"\nmount = "{tmp}/mnt/legacy"\n'
+                "[storage]\nreplication = 1\n",
+                encoding="utf-8",
+            )
+            loaded = load_vault_config(legacy_toml)
+            self.assertEqual(loaded.integrity.enabled, TriState.AUTO)
+            self.assertEqual(loaded.integrity.verify_deadline_seconds, 30 * 86400)
+            self.assertEqual(loaded.integrity.verify_deadline_raw, "30d")
+            self.assertEqual(loaded.integrity.full_scan_interval_seconds, 86400)
+            self.assertEqual(loaded.integrity.full_scan_interval_raw, "24h")
+            self.assertEqual(loaded.integrity.budget_seconds, 30)
+            self.assertEqual(loaded.integrity.budget_bytes, 0)
+            self.assertEqual(loaded.integrity.budget_bytes_raw, "0")
+            self.assertTrue(loaded.integrity.auto_repair)
+            self.assertTrue(loaded.integrity.io_yield_busy)
+            self.assertTrue(loaded.integrity_active)
+            self.assertTrue(loaded.dir_cache_active)
+
+            v_reap_auto = VaultConfig(
+                name="plots",
+                mount=str(tmp / "mnt" / "plots"),
+                storage=StorageConfig(replication=-1),
+            )
+            self.assertFalse(v_reap_auto.integrity_active)
+            self.assertFalse(v_reap_auto.dir_cache_active)
+
+            v_reap_on = replace(
+                v_reap_auto, integrity=IntegrityConfig(enabled=TriState.TRUE)
+            )
+            self.assertTrue(v_reap_on.integrity_active)
+            self.assertFalse(v_reap_on.dir_cache_active)
+
+            v_zero_rep = VaultConfig(
+                name="zero",
+                mount=str(tmp / "mnt" / "zero"),
+                storage=StorageConfig(replication=0),
+            )
+            self.assertTrue(v_zero_rep.integrity_active)
+            self.assertFalse(v_zero_rep.dir_cache_active)
+
+            v_rep1_off = VaultConfig(
+                name="off",
+                mount=str(tmp / "mnt" / "off"),
+                storage=StorageConfig(replication=1),
+                integrity=IntegrityConfig(enabled=TriState.FALSE),
+            )
+            self.assertFalse(v_rep1_off.integrity_active)
+            self.assertTrue(v_rep1_off.dir_cache_active)
+
+    def test_integrity_roundtrip_update_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            conf_dir = tmp / "vaults.d"
+            vault = VaultConfig(
+                name="images",
+                mount=str(tmp / "mnt" / "images"),
+                storage=StorageConfig(replication=2),
+                integrity=IntegrityConfig(
+                    enabled=TriState.TRUE,
+                    verify_deadline_seconds=14 * 86400,
+                    verify_deadline_raw="14d",
+                    full_scan_interval_seconds=12 * 3600,
+                    full_scan_interval_raw="12h",
+                    budget_seconds=45,
+                    budget_bytes=512 * MIB,
+                    budget_bytes_raw="512M",
+                    auto_repair=False,
+                    io_yield_busy=False,
+                ),
+            )
+            saved = save_vault_config(vault, conf_dir=conf_dir)
+            doc = tomllib.loads(saved.read_text(encoding="utf-8"))
+            self.assertIs(doc["integrity"]["enabled"], True)
+            self.assertEqual(doc["integrity"]["verify_deadline"], "14d")
+            self.assertEqual(doc["integrity"]["full_scan_interval"], "12h")
+            self.assertEqual(doc["integrity"]["budget_seconds"], 45)
+            self.assertEqual(doc["integrity"]["budget_bytes"], "512M")
+            self.assertIs(doc["integrity"]["auto_repair"], False)
+            self.assertIs(doc["integrity"]["io_yield_busy"], False)
+
+            reloaded = load_vault_config(saved)
+            self.assertEqual(reloaded.integrity, vault.integrity)
+
+            # Unlimited budget_bytes = "0", manual deadline = "0", enabled = "auto" / false
+            updated = update_vault_config(
+                "images",
+                {
+                    "integrity": {
+                        "enabled": "auto",
+                        "verify_deadline": "0",
+                        "full_scan_interval": 0,
+                        "budget_bytes": "0",
+                    }
+                },
+                conf_dir=conf_dir,
+            )
+            self.assertEqual(updated.integrity.enabled, TriState.AUTO)
+            self.assertEqual(updated.integrity.verify_deadline_seconds, 0)
+            self.assertEqual(updated.integrity.full_scan_interval_seconds, 0)
+            self.assertEqual(updated.integrity.budget_bytes, 0)
+            self.assertEqual(updated.integrity.budget_bytes_raw, "0")
+
+            # Raw string fallback when seconds changed directly in Python
+            py_modified = replace(
+                vault,
+                integrity=IntegrityConfig(
+                    enabled=TriState.FALSE,
+                    verify_deadline_seconds=7 * 86400,
+                    budget_bytes=2 * GIB,
+                ),
+            )
+            rendered = render_vault_toml(py_modified)
+            reparsed = tomllib.loads(rendered)
+            self.assertIs(reparsed["integrity"]["enabled"], False)
+            self.assertEqual(reparsed["integrity"]["verify_deadline"], "7d")
+            self.assertEqual(reparsed["integrity"]["budget_bytes"], "2G")
+
+            # Invalid configurations raise ConfigError
+            bad_snippets = [
+                'integrity = "not-a-table"\n',
+                '[integrity]\nenabled = "maybe"\n',
+                '[integrity]\nverify_deadline = "bogus"\n',
+                '[integrity]\nverify_deadline = ""\n',
+                '[integrity]\nfull_scan_interval = -1\n',
+                "[integrity]\nbudget_seconds = 0\n",
+                "[integrity]\nbudget_seconds = true\n",
+                '[integrity]\nbudget_bytes = "-5M"\n',
+                "[integrity]\nbudget_bytes = -1\n",
+                "[integrity]\nbudget_bytes = false\n",
+                '[integrity]\nauto_repair = "yes"\n',
+                '[integrity]\nio_yield_busy = "no"\n',
+            ]
+            bad_path = conf_dir / "bad.toml"
+            for snippet in bad_snippets:
+                bad_path.write_text(
+                    f'name = "bad"\nmount = "{tmp}/mnt/bad"\n{snippet}',
+                    encoding="utf-8",
+                )
+                with self.subTest(snippet=snippet), self.assertRaises(ConfigError):
+                    load_vault_config(bad_path)
+
+            with self.assertRaises(ConfigError):
+                validate_vault_config(
+                    VaultConfig(
+                        name="bad_py",
+                        mount=str(tmp / "mnt" / "bad_py"),
+                        integrity=IntegrityConfig(budget_seconds=0),
+                    ),
+                    check_siblings=False,
+                    require_pool_config=False,
+                )
+
+    def test_shipped_presets_include_expected_integrity_blocks(self) -> None:
+        presets_dir = Path(__file__).resolve().parent.parent.parent / "share" / "presets"
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            for name in ("general", "media", "largefile"):
+                raw = (presets_dir / f"{name}.toml").read_text(encoding="utf-8")
+                rendered = (
+                    raw.replace("@VAULT_NAME@", name)
+                    .replace("@VAULT_MOUNT@", str(tmp / "mnt" / name))
+                    .replace("@VAULT_USER@", "root")
+                    .replace("@VAULT_GROUP@", "root")
+                    .replace("@DISK_MOUNT_BASE@", str(tmp / "disks" / name))
+                )
+                p = tmp / f"{name}.toml"
+                p.write_text(rendered, encoding="utf-8")
+                cfg = load_vault_config(p)
+                self.assertEqual(cfg.integrity.enabled, TriState.TRUE)
+                self.assertEqual(cfg.integrity.verify_deadline_seconds, 30 * 86400)
+                self.assertEqual(cfg.integrity.verify_deadline_raw, "30d")
+                self.assertEqual(cfg.integrity.full_scan_interval_seconds, 86400)
+                self.assertEqual(cfg.integrity.full_scan_interval_raw, "24h")
+                self.assertEqual(cfg.integrity.budget_seconds, 30)
+                self.assertEqual(cfg.integrity.budget_bytes, 0)
+                self.assertEqual(cfg.integrity.budget_bytes_raw, "0")
+                self.assertTrue(cfg.integrity.auto_repair)
+                self.assertTrue(cfg.integrity.io_yield_busy)
+                self.assertTrue(cfg.integrity_active)
+                self.assertTrue(cfg.dir_cache_active)
+
+            chia_raw = (presets_dir / "chia-plots.toml").read_text(encoding="utf-8")
+            chia_rendered = (
+                chia_raw.replace("@VAULT_NAME@", "plots")
+                .replace("@VAULT_MOUNT@", str(tmp / "mnt" / "plots"))
+                .replace("@VAULT_USER@", "root")
+                .replace("@VAULT_GROUP@", "root")
+                .replace("@DISK_MOUNT_BASE@", str(tmp / "disks" / "plots"))
+            )
+            chia_p = tmp / "chia-plots.toml"
+            chia_p.write_text(chia_rendered, encoding="utf-8")
+            chia_cfg = load_vault_config(chia_p)
+            self.assertEqual(chia_cfg.integrity.enabled, TriState.FALSE)
+            self.assertFalse(chia_cfg.integrity_active)
+            self.assertFalse(chia_cfg.dir_cache_active)
 
 
 if __name__ == "__main__":

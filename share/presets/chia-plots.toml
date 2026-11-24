@@ -46,6 +46,10 @@ scope = "auto"
 [staging]
 ttl = "0s"
 
+[integrity]
+# Disabled by default for disposable/reapable Chia plot vaults
+enabled = false
+
 [migration]
 sources = []
 

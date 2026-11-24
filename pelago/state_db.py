@@ -3,23 +3,29 @@
 from __future__ import annotations
 
 import base64
+import errno
+import grp
+import math
 import os
 import pwd
 import sqlite3
 import threading
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, Self
+from typing import Literal, Self, TypeVar
 
 from pelago import get_log_dir, get_state_dir
 from pelago.conf import atomic_write_text
 from pelago.models import (
     ActiveTransfer,
+    DbHealthStatus,
+    DirCacheEntry,
+    IntegrityHealthSummary,
     ReapEvent,
     ReplicaConflict,
     ReplicaManifestEntry,
@@ -42,6 +48,9 @@ __all__ = [
 
 _SURROGATE_PREFIX = "pelago-b64:"
 _NS_PER_SEC = 1_000_000_000
+_INTEGRITY_PACING_PREFIX = "integrity_pacing:"
+_INTEGRITY_PACING_PREFIX_END = "integrity_pacing;"
+_T = TypeVar("_T")
 
 _VAULT_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS staging_catalog (
@@ -108,10 +117,9 @@ CREATE TABLE IF NOT EXISTS replica_manifest (
     symlink_target TEXT NOT NULL DEFAULT '',
     disks_csv TEXT NOT NULL DEFAULT '',
     synced_at REAL NOT NULL DEFAULT 0.0,
+    verified_at REAL NOT NULL DEFAULT 0.0,
     PRIMARY KEY (unit_rel, file_rel)
 );
-
-CREATE INDEX IF NOT EXISTS idx_replica_manifest_unit ON replica_manifest(unit_rel);
 
 CREATE TABLE IF NOT EXISTS replica_conflicts (
     conflict_id TEXT PRIMARY KEY,
@@ -135,6 +143,23 @@ CREATE TABLE IF NOT EXISTS replica_conflicts (
 );
 
 CREATE INDEX IF NOT EXISTS idx_replica_conflicts_status ON replica_conflicts(status);
+
+CREATE TABLE IF NOT EXISTS dir_cache (
+    branch_path TEXT NOT NULL,
+    unit_rel TEXT NOT NULL,
+    dir_rel TEXT NOT NULL,
+    mtime_ns INTEGER NOT NULL DEFAULT 0,
+    ctime_ns INTEGER NOT NULL DEFAULT 0,
+    file_count INTEGER NOT NULL DEFAULT 0,
+    total_bytes INTEGER NOT NULL DEFAULT 0,
+    max_mtime_ns INTEGER NOT NULL DEFAULT 0,
+    has_excluded INTEGER NOT NULL DEFAULT 0,
+    last_full_scan_at REAL NOT NULL DEFAULT 0.0,
+    PRIMARY KEY (branch_path, unit_rel, dir_rel)
+);
+
+CREATE INDEX IF NOT EXISTS idx_dir_cache_full_scan
+    ON dir_cache(branch_path, last_full_scan_at ASC);
 
 CREATE TABLE IF NOT EXISTS db_meta (
     key TEXT PRIMARY KEY,
@@ -281,9 +306,23 @@ def _pid_is_alive(pid: int) -> bool:
     return True
 
 
+def _chunked(items: Sequence[_T], chunk_size: int) -> Iterator[Sequence[_T]]:
+    """Yield bounded slices of items, enforcing chunk_size >= 1."""
+    if chunk_size < 1:
+        raise ValueError(f"Invalid chunk_size={chunk_size}: must be >= 1.")
+    for start in range(0, len(items), chunk_size):
+        yield items[start : start + chunk_size]
+
+
 def _is_missing_table_error(exc: sqlite3.OperationalError) -> bool:
     """Return True when SQLite OperationalError indicates a missing table (v1 ?mode=ro)."""
     return "no such table" in str(exc).lower()
+
+
+def _is_missing_schema_error(exc: sqlite3.OperationalError) -> bool:
+    """Return True when SQLite OperationalError indicates a missing table or column (v1/v2 ?mode=ro)."""
+    msg = str(exc).lower()
+    return "no such table" in msg or "no such column" in msg
 
 
 class _SQLiteBase:
@@ -313,8 +352,12 @@ class _SQLiteBase:
                 isolation_level=None,
                 check_same_thread=False,
             )
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA busy_timeout = 5000;")
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA busy_timeout = 5000;")
+            except BaseException:
+                conn.close()
+                raise
             self._conn = conn
             return
 
@@ -325,19 +368,40 @@ class _SQLiteBase:
             isolation_level=None,
             check_same_thread=False,
         )
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout = 5000;")
-        conn.execute("PRAGMA journal_mode = TRUNCATE;")
-        conn.execute("PRAGMA synchronous = NORMAL;")
-        conn.executescript(schema_sql)
-        conn.execute(
-            "INSERT INTO db_meta(key, value) VALUES ('schema_version', ?) "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value "
-            "WHERE CAST(db_meta.value AS INTEGER) < CAST(excluded.value AS INTEGER);",
-            (schema_version,),
-        )
-        os.chmod(db_path, 0o644)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout = 5000;")
+            conn.execute("PRAGMA journal_mode = TRUNCATE;")
+            conn.execute("PRAGMA synchronous = FULL;")
+            conn.executescript(schema_sql)
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                self._post_schema_init(conn, target_schema_version=schema_version)
+                conn.execute(
+                    "INSERT INTO db_meta(key, value) VALUES ('schema_version', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value "
+                    "WHERE CAST(db_meta.value AS INTEGER) < CAST(excluded.value AS INTEGER);",
+                    (schema_version,),
+                )
+            except BaseException:
+                try:
+                    conn.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                raise
+            else:
+                conn.execute("COMMIT;")
+            os.chmod(db_path, 0o644)
+        except BaseException:
+            conn.close()
+            raise
         self._conn = conn
+
+    def _post_schema_init(
+        self, conn: sqlite3.Connection, *, target_schema_version: str
+    ) -> None:
+        """Hook for subclasses to run idempotent schema migrations atomically."""
+        _ = (conn, target_schema_version)
 
     @property
     def schema_version(self) -> str:
@@ -367,6 +431,40 @@ class _SQLiteBase:
                 return ""
             row = self._conn.execute("PRAGMA journal_mode;").fetchone()
             return str(row[0]).upper() if row is not None else ""
+
+    @property
+    def sync_mode(self) -> str:
+        """Query the active SQLite synchronous mode (empty string if DB absent)."""
+        with self._lock:
+            if self._conn is None:
+                return ""
+            row = self._conn.execute("PRAGMA synchronous;").fetchone()
+            if row is None:
+                return ""
+            raw = row[0]
+            mapping = {0: "OFF", 1: "NORMAL", 2: "FULL", 3: "EXTRA"}
+            if isinstance(raw, int):
+                return mapping.get(raw, str(raw))
+            raw_str = str(raw).strip()
+            if raw_str.isdigit():
+                return mapping.get(int(raw_str), raw_str)
+            return raw_str.upper()
+
+    def quick_integrity_check(self) -> tuple[bool, str]:
+        """Run PRAGMA quick_check(1) and return (is_ok, detail)."""
+        with self._lock:
+            if self._conn is None:
+                if not self._db_path.is_file():
+                    return False, "database missing"
+                return False, "database not open"
+            try:
+                rows = self._conn.execute("PRAGMA quick_check(1);").fetchall()
+            except sqlite3.DatabaseError as exc:
+                return False, str(exc)
+            if len(rows) == 1 and str(rows[0][0]).strip().lower() == "ok":
+                return True, "ok"
+            detail = "; ".join(str(r[0]) for r in rows) if rows else "quick_check returned no rows"
+            return False, detail
 
     def close(self) -> None:
         """Close the SQLite connection if open."""
@@ -408,9 +506,14 @@ class _SQLiteBase:
         with self._lock:
             if self._conn is None:
                 return None
-            row = self._conn.execute(
-                "SELECT value FROM db_meta WHERE key = ?;", (key,)
-            ).fetchone()
+            try:
+                row = self._conn.execute(
+                    "SELECT value FROM db_meta WHERE key = ?;", (key,)
+                ).fetchone()
+            except sqlite3.OperationalError as exc:
+                if _is_missing_schema_error(exc):
+                    return None
+                raise
             return str(row["value"]) if row is not None else None
 
     def _set_meta(self, conn: sqlite3.Connection, key: str, value: str) -> None:
@@ -635,11 +738,52 @@ class VaultStateDB(_SQLiteBase):
             db_path,
             schema_sql=_VAULT_SCHEMA_SQL,
             readonly=readonly,
-            schema_version="2",
+            schema_version="3",
         )
 
         if auto_import and not readonly:
             self._auto_import_legacy(legacy_dir=legacy_dir)
+
+    def _post_schema_init(
+        self, conn: sqlite3.Connection, *, target_schema_version: str
+    ) -> None:
+        """Atomically migrate v1/v2 vault DBs to schema v3 (verified_at, indexes, dir_cache)."""
+        _ = target_schema_version
+        meta_row = conn.execute(
+            "SELECT value FROM db_meta WHERE key = 'schema_version';"
+        ).fetchone()
+        try:
+            prev_ver = int(str(meta_row["value"])) if meta_row is not None else 0
+        except ValueError:
+            prev_ver = 0
+
+        cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(replica_manifest);").fetchall()
+        }
+        added_verified_at = False
+        if "verified_at" not in cols:
+            conn.execute(
+                "ALTER TABLE replica_manifest ADD COLUMN verified_at REAL NOT NULL DEFAULT 0.0;"
+            )
+            added_verified_at = True
+
+        if added_verified_at or (0 < prev_ver < 3):
+            conn.execute(
+                "UPDATE replica_manifest SET verified_at = synced_at "
+                "WHERE blake2b != '' AND verified_at = 0.0;"
+            )
+
+        conn.execute("DROP INDEX IF EXISTS idx_replica_manifest_unit;")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_replica_manifest_verified_at "
+            "ON replica_manifest(verified_at ASC);"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_replica_manifest_unbaselined "
+            "ON replica_manifest(unit_rel, file_rel) "
+            "WHERE entry_type = 'file' AND blake2b = '';"
+        )
 
     @property
     def vault_name(self) -> str:
@@ -1343,24 +1487,39 @@ class VaultStateDB(_SQLiteBase):
         entry_type: Literal["file", "symlink"] = (
             "symlink" if raw_type == "symlink" else "file"
         )
+        blake2b_val = str(row["blake2b"])
+        synced_at = float(row["synced_at"])
+        row_cols = set(row.keys())
+        if "verified_at" in row_cols:
+            verified_at = float(row["verified_at"])
+        else:
+            verified_at = synced_at if blake2b_val else 0.0
         return ReplicaManifestEntry(
             unit_rel=decode_fs_text(str(row["unit_rel"])),
             file_rel=decode_fs_text(str(row["file_rel"])),
             entry_type=entry_type,
             size_bytes=int(row["size_bytes"]),
             mtime_ns=int(row["mtime_ns"]),
-            blake2b=str(row["blake2b"]),
+            blake2b=blake2b_val,
             symlink_target=decode_fs_text(str(row["symlink_target"])),
             disks_csv=str(row["disks_csv"]),
-            synced_at=float(row["synced_at"]),
+            synced_at=synced_at,
+            verified_at=verified_at,
         )
 
     def upsert_replica_manifest(self, entry: ReplicaManifestEntry) -> None:
         """Insert or update a single replica_manifest entry."""
         self.upsert_replica_manifest_batch([entry])
 
-    def upsert_replica_manifest_batch(self, entries: Sequence[ReplicaManifestEntry]) -> None:
-        """Atomically insert or update a batch of replica_manifest entries."""
+    def upsert_replica_manifest_batch(
+        self,
+        entries: Sequence[ReplicaManifestEntry],
+        *,
+        chunk_size: int = 2000,
+    ) -> None:
+        """Insert or update replica_manifest entries in bounded chunked transactions."""
+        if chunk_size < 1:
+            raise ValueError(f"Invalid chunk_size={chunk_size}: must be >= 1.")
         if not entries:
             return
         rows: list[tuple[object, ...]] = []
@@ -1381,24 +1540,27 @@ class VaultStateDB(_SQLiteBase):
                     encode_fs_text(entry.symlink_target),
                     _sanitize_utf8_text(entry.disks_csv),
                     entry.synced_at,
+                    entry.verified_at,
                 )
             )
-        with self._write_tx() as conn:
-            conn.executemany(
-                "INSERT INTO replica_manifest("
-                "unit_rel, file_rel, entry_type, size_bytes, mtime_ns, "
-                "blake2b, symlink_target, disks_csv, synced_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(unit_rel, file_rel) DO UPDATE SET "
-                "entry_type = excluded.entry_type, "
-                "size_bytes = excluded.size_bytes, "
-                "mtime_ns = excluded.mtime_ns, "
-                "blake2b = excluded.blake2b, "
-                "symlink_target = excluded.symlink_target, "
-                "disks_csv = excluded.disks_csv, "
-                "synced_at = excluded.synced_at;",
-                rows,
-            )
+        sql = (
+            "INSERT INTO replica_manifest("
+            "unit_rel, file_rel, entry_type, size_bytes, mtime_ns, "
+            "blake2b, symlink_target, disks_csv, synced_at, verified_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(unit_rel, file_rel) DO UPDATE SET "
+            "entry_type = excluded.entry_type, "
+            "size_bytes = excluded.size_bytes, "
+            "mtime_ns = excluded.mtime_ns, "
+            "blake2b = excluded.blake2b, "
+            "symlink_target = excluded.symlink_target, "
+            "disks_csv = excluded.disks_csv, "
+            "synced_at = excluded.synced_at, "
+            "verified_at = excluded.verified_at;"
+        )
+        for chunk in _chunked(rows, chunk_size):
+            with self._write_tx() as conn:
+                conn.executemany(sql, chunk)
 
     def get_replica_manifest(self, unit_rel: str, file_rel: str) -> ReplicaManifestEntry | None:
         """Fetch a single replica_manifest entry by (unit_rel, file_rel)."""
@@ -1411,7 +1573,7 @@ class VaultStateDB(_SQLiteBase):
                     (encode_fs_text(unit_rel), encode_fs_text(file_rel)),
                 ).fetchone()
             except sqlite3.OperationalError as exc:
-                if _is_missing_table_error(exc):
+                if _is_missing_schema_error(exc):
                     return None
                 raise
             return self._row_to_replica_manifest(row) if row is not None else None
@@ -1427,7 +1589,7 @@ class VaultStateDB(_SQLiteBase):
                     (encode_fs_text(unit_rel),),
                 ).fetchall()
             except sqlite3.OperationalError as exc:
-                if _is_missing_table_error(exc):
+                if _is_missing_schema_error(exc):
                     return {}
                 raise
             entries = [self._row_to_replica_manifest(r) for r in rows]
@@ -1443,21 +1605,126 @@ class VaultStateDB(_SQLiteBase):
                     "SELECT * FROM replica_manifest ORDER BY unit_rel ASC, file_rel ASC;"
                 ).fetchall()
             except sqlite3.OperationalError as exc:
-                if _is_missing_table_error(exc):
+                if _is_missing_schema_error(exc):
                     return []
                 raise
             return [self._row_to_replica_manifest(r) for r in rows]
 
-    def delete_replica_manifest_entries(self, pairs: Sequence[tuple[str, str]]) -> int:
-        """Delete specified (unit_rel, file_rel) rows from replica_manifest."""
+    def list_manifest_unit_rels(self) -> list[str]:
+        """Return distinct unit_rel values present in replica_manifest ordered ascending."""
+        with self._lock:
+            if self._conn is None:
+                return []
+            try:
+                rows = self._conn.execute(
+                    "SELECT DISTINCT unit_rel FROM replica_manifest ORDER BY unit_rel ASC;"
+                ).fetchall()
+            except sqlite3.OperationalError as exc:
+                if _is_missing_schema_error(exc):
+                    return []
+                raise
+            return [decode_fs_text(str(r["unit_rel"])) for r in rows]
+
+    def fetch_unbaselined_files(self, limit: int) -> list[ReplicaManifestEntry]:
+        """Fetch up to limit regular-file manifest rows lacking a BLAKE2b digest."""
+        if limit <= 0:
+            return []
+        with self._lock:
+            if self._conn is None:
+                return []
+            try:
+                rows = self._conn.execute(
+                    "SELECT * FROM replica_manifest "
+                    "WHERE entry_type = 'file' AND blake2b = '' "
+                    "ORDER BY unit_rel ASC, file_rel ASC "
+                    "LIMIT ?;",
+                    (limit,),
+                ).fetchall()
+            except sqlite3.OperationalError as exc:
+                if _is_missing_schema_error(exc):
+                    return []
+                raise
+            return [self._row_to_replica_manifest(r) for r in rows]
+
+    def fetch_oldest_verified_files(
+        self,
+        limit: int,
+        *,
+        max_verified_at: float | None = None,
+    ) -> list[ReplicaManifestEntry]:
+        """Fetch up to limit baselined files ordered oldest-verified-first."""
+        if limit <= 0:
+            return []
+        with self._lock:
+            if self._conn is None:
+                return []
+            params: list[object] = []
+            bound_clause = ""
+            if max_verified_at is not None:
+                bound_clause = "AND verified_at <= ? "
+                params.append(max_verified_at)
+            params.append(limit)
+            sql = (
+                "SELECT * FROM replica_manifest "
+                f"WHERE entry_type = 'file' AND blake2b != '' {bound_clause}"
+                "ORDER BY verified_at ASC "
+                "LIMIT ?;"
+            )
+            try:
+                rows = self._conn.execute(sql, params).fetchall()
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if "no such table" in msg:
+                    return []
+                if "no such column" in msg:
+                    fb_params: list[object] = []
+                    fb_clause = ""
+                    if max_verified_at is not None:
+                        fb_clause = "AND synced_at <= ? "
+                        fb_params.append(max_verified_at)
+                    fb_params.append(limit)
+                    rows = self._conn.execute(
+                        "SELECT * FROM replica_manifest "
+                        f"WHERE entry_type = 'file' AND blake2b != '' {fb_clause}"
+                        "ORDER BY synced_at ASC "
+                        "LIMIT ?;",
+                        fb_params,
+                    ).fetchall()
+                else:
+                    raise
+            return [self._row_to_replica_manifest(r) for r in rows]
+
+    def count_manifest_rows(self) -> int:
+        """Return total row count in replica_manifest (0 if DB missing or v1 schema)."""
+        with self._lock:
+            if self._conn is None:
+                return 0
+            try:
+                row = self._conn.execute("SELECT COUNT(*) AS cnt FROM replica_manifest;").fetchone()
+            except sqlite3.OperationalError as exc:
+                if _is_missing_schema_error(exc):
+                    return 0
+                raise
+            return int(row["cnt"]) if row is not None else 0
+
+    def delete_replica_manifest_entries(
+        self,
+        pairs: Sequence[tuple[str, str]],
+        *,
+        chunk_size: int = 2000,
+    ) -> int:
+        """Delete specified (unit_rel, file_rel) rows in bounded chunked transactions."""
+        if chunk_size < 1:
+            raise ValueError(f"Invalid chunk_size={chunk_size}: must be >= 1.")
         if not pairs:
             return 0
+        encoded_pairs = [(encode_fs_text(u), encode_fs_text(f)) for u, f in pairs]
         deleted = 0
-        with self._write_tx() as conn:
-            for unit_rel, file_rel in pairs:
-                cur = conn.execute(
+        for chunk in _chunked(encoded_pairs, chunk_size):
+            with self._write_tx() as conn:
+                cur = conn.executemany(
                     "DELETE FROM replica_manifest WHERE unit_rel = ? AND file_rel = ?;",
-                    (encode_fs_text(unit_rel), encode_fs_text(file_rel)),
+                    chunk,
                 )
                 if cur.rowcount > 0:
                     deleted += cur.rowcount
@@ -1645,10 +1912,492 @@ class VaultStateDB(_SQLiteBase):
                     "SELECT COUNT(*) AS cnt FROM replica_conflicts WHERE status = 'open';"
                 ).fetchone()
             except sqlite3.OperationalError as exc:
-                if _is_missing_table_error(exc):
+                if _is_missing_schema_error(exc):
                     return 0
                 raise
             return int(row["cnt"]) if row is not None else 0
+
+    def count_total_conflicts(self) -> int:
+        """Return total number of rows in replica_conflicts (0 if missing/v1)."""
+        with self._lock:
+            if self._conn is None:
+                return 0
+            try:
+                row = self._conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM replica_conflicts;"
+                ).fetchone()
+            except sqlite3.OperationalError as exc:
+                if _is_missing_schema_error(exc):
+                    return 0
+                raise
+            return int(row["cnt"]) if row is not None else 0
+
+    # --- dir_cache ---
+
+    @staticmethod
+    def _row_to_dir_cache_entry(row: sqlite3.Row) -> DirCacheEntry:
+        return DirCacheEntry(
+            branch_path=decode_fs_text(str(row["branch_path"])),
+            unit_rel=decode_fs_text(str(row["unit_rel"])),
+            dir_rel=decode_fs_text(str(row["dir_rel"])),
+            mtime_ns=int(row["mtime_ns"]),
+            ctime_ns=int(row["ctime_ns"]),
+            file_count=int(row["file_count"]),
+            total_bytes=int(row["total_bytes"]),
+            max_mtime_ns=int(row["max_mtime_ns"]),
+            has_excluded=bool(row["has_excluded"]),
+            last_full_scan_at=float(row["last_full_scan_at"]),
+        )
+
+    def get_dir_cache_for_branch(self, branch_path: str) -> dict[tuple[str, str], DirCacheEntry]:
+        """Return all dir_cache entries for branch_path keyed by (unit_rel, dir_rel)."""
+        with self._lock:
+            if self._conn is None:
+                return {}
+            try:
+                rows = self._conn.execute(
+                    "SELECT * FROM dir_cache WHERE branch_path = ? "
+                    "ORDER BY unit_rel ASC, dir_rel ASC;",
+                    (encode_fs_text(branch_path),),
+                ).fetchall()
+            except sqlite3.OperationalError as exc:
+                if _is_missing_schema_error(exc):
+                    return {}
+                raise
+            entries = [self._row_to_dir_cache_entry(r) for r in rows]
+            return {(e.unit_rel, e.dir_rel): e for e in entries}
+
+    def upsert_dir_cache_batch(
+        self,
+        entries: Sequence[DirCacheEntry],
+        *,
+        chunk_size: int = 2000,
+    ) -> None:
+        """Insert or update dir_cache entries in bounded chunked transactions."""
+        if chunk_size < 1:
+            raise ValueError(f"Invalid chunk_size={chunk_size}: must be >= 1.")
+        if not entries:
+            return
+        rows = [
+            (
+                encode_fs_text(e.branch_path),
+                encode_fs_text(e.unit_rel),
+                encode_fs_text(e.dir_rel),
+                e.mtime_ns,
+                e.ctime_ns,
+                e.file_count,
+                e.total_bytes,
+                e.max_mtime_ns,
+                1 if e.has_excluded else 0,
+                e.last_full_scan_at,
+            )
+            for e in entries
+        ]
+        sql = (
+            "INSERT INTO dir_cache("
+            "branch_path, unit_rel, dir_rel, mtime_ns, ctime_ns, "
+            "file_count, total_bytes, max_mtime_ns, has_excluded, last_full_scan_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(branch_path, unit_rel, dir_rel) DO UPDATE SET "
+            "mtime_ns = excluded.mtime_ns, "
+            "ctime_ns = excluded.ctime_ns, "
+            "file_count = excluded.file_count, "
+            "total_bytes = excluded.total_bytes, "
+            "max_mtime_ns = excluded.max_mtime_ns, "
+            "has_excluded = excluded.has_excluded, "
+            "last_full_scan_at = excluded.last_full_scan_at;"
+        )
+        for chunk in _chunked(rows, chunk_size):
+            with self._write_tx() as conn:
+                conn.executemany(sql, chunk)
+
+    def delete_dir_cache_entries(
+        self,
+        branch_path: str,
+        pairs: Sequence[tuple[str, str]],
+        *,
+        chunk_size: int = 2000,
+    ) -> int:
+        """Delete specified (unit_rel, dir_rel) dir_cache rows for branch_path in chunks."""
+        if chunk_size < 1:
+            raise ValueError(f"Invalid chunk_size={chunk_size}: must be >= 1.")
+        if not pairs:
+            return 0
+        enc_branch = encode_fs_text(branch_path)
+        encoded = [(enc_branch, encode_fs_text(u), encode_fs_text(d)) for u, d in pairs]
+        deleted = 0
+        for chunk in _chunked(encoded, chunk_size):
+            with self._write_tx() as conn:
+                cur = conn.executemany(
+                    "DELETE FROM dir_cache "
+                    "WHERE branch_path = ? AND unit_rel = ? AND dir_rel = ?;",
+                    chunk,
+                )
+                if cur.rowcount > 0:
+                    deleted += cur.rowcount
+        return deleted
+
+    def clear_dir_cache_for_branch(self, branch_path: str) -> int:
+        """Delete all dir_cache entries belonging to branch_path."""
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                "DELETE FROM dir_cache WHERE branch_path = ?;",
+                (encode_fs_text(branch_path),),
+            )
+            return max(0, cur.rowcount)
+
+    def count_dir_cache_rows(self) -> int:
+        """Return total number of rows in dir_cache (0 if DB missing or v1/v2 schema)."""
+        with self._lock:
+            if self._conn is None:
+                return 0
+            try:
+                row = self._conn.execute("SELECT COUNT(*) AS cnt FROM dir_cache;").fetchone()
+            except sqlite3.OperationalError as exc:
+                if _is_missing_schema_error(exc):
+                    return 0
+                raise
+            return int(row["cnt"]) if row is not None else 0
+
+    # --- integrity pacing & health ---
+
+    def get_integrity_pacing_state(self) -> dict[str, str]:
+        """Read persisted integrity pacing metadata entries from db_meta."""
+        with self._lock:
+            if self._conn is None:
+                return {}
+            try:
+                rows = self._conn.execute(
+                    "SELECT key, value FROM db_meta "
+                    "WHERE key >= ? AND key < ? ORDER BY key ASC;",
+                    (_INTEGRITY_PACING_PREFIX, _INTEGRITY_PACING_PREFIX_END),
+                ).fetchall()
+            except sqlite3.OperationalError as exc:
+                if _is_missing_schema_error(exc):
+                    return {}
+                raise
+            prefix_len = len(_INTEGRITY_PACING_PREFIX)
+            return {str(r["key"])[prefix_len:]: str(r["value"]) for r in rows}
+
+    def set_integrity_pacing_state(self, state: Mapping[str, str]) -> None:
+        """Atomically persist integrity pacing metadata entries in db_meta."""
+        rows = [
+            (
+                _INTEGRITY_PACING_PREFIX + _sanitize_utf8_text(str(k)),
+                _sanitize_utf8_text(str(v)),
+            )
+            for k, v in state.items()
+        ]
+        with self._write_tx() as conn:
+            conn.execute(
+                "DELETE FROM db_meta WHERE key >= ? AND key < ?;",
+                (_INTEGRITY_PACING_PREFIX, _INTEGRITY_PACING_PREFIX_END),
+            )
+            if rows:
+                conn.executemany(
+                    "INSERT INTO db_meta(key, value) VALUES (?, ?);",
+                    rows,
+                )
+
+    def get_integrity_metrics(
+        self,
+        now_ts: float | None = None,
+        verify_deadline_seconds: int = 30 * 86400,
+    ) -> IntegrityHealthSummary:
+        """Compute aggregate baselining, deadline-verification, and pacing metrics."""
+        eff_now = time.time() if now_ts is None else float(now_ts)
+        deadline_sec = int(verify_deadline_seconds)
+        pacing = self.get_integrity_pacing_state()
+
+        def _parse_float(key: str) -> float:
+            raw = pacing.get(key, "")
+            if not raw:
+                return 0.0
+            try:
+                val = float(raw)
+            except ValueError:
+                return 0.0
+            if not math.isfinite(val):
+                return 0.0
+            return max(0.0, val)
+
+        budget_deficit = pacing.get("budget_deficit", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        budget_deficit_streak = int(_parse_float("budget_deficit_streak"))
+        required_bytes_per_pass = int(_parse_float("required_bytes_per_pass"))
+        achieved_bytes_per_pass = int(_parse_float("achieved_bytes_per_pass"))
+        last_pass_at = _parse_float("last_pass_at")
+
+        with self._lock:
+            if self._conn is None:
+                return IntegrityHealthSummary(
+                    budget_deficit=budget_deficit,
+                    budget_deficit_streak=budget_deficit_streak,
+                    required_bytes_per_pass=required_bytes_per_pass,
+                    achieved_bytes_per_pass=achieved_bytes_per_pass,
+                    last_pass_at=last_pass_at,
+                )
+
+            cutoff = eff_now - float(deadline_sec)
+
+            def _run_agg(ts_col: str) -> sqlite3.Row | None:
+                assert self._conn is not None
+                agg_row: sqlite3.Row | None = self._conn.execute(
+                    f"""
+                    SELECT
+                        COUNT(*) AS tracked_files,
+                        COALESCE(SUM(CASE WHEN blake2b != '' THEN 1 ELSE 0 END), 0)
+                            AS baselined_files,
+                        COALESCE(SUM(CASE WHEN blake2b = '' THEN 1 ELSE 0 END), 0)
+                            AS unbaselined_files,
+                        COALESCE(SUM(size_bytes), 0) AS total_bytes,
+                        COALESCE(SUM(CASE WHEN blake2b != '' THEN size_bytes ELSE 0 END), 0)
+                            AS baselined_bytes,
+                        COALESCE(
+                            SUM(
+                                CASE WHEN blake2b != '' AND {ts_col} > 0.0
+                                    AND (? <= 0 OR {ts_col} >= ?) THEN 1 ELSE 0 END
+                            ),
+                            0
+                        ) AS verified_within_deadline,
+                        COALESCE(
+                            SUM(
+                                CASE WHEN blake2b != '' AND ? > 0
+                                    AND ({ts_col} <= 0.0 OR {ts_col} < ?) THEN 1 ELSE 0 END
+                            ),
+                            0
+                        ) AS overdue_files,
+                        COALESCE(
+                            MIN(CASE WHEN blake2b != '' AND {ts_col} > 0.0 THEN {ts_col} END),
+                            0.0
+                        ) AS oldest_verified_at
+                    FROM replica_manifest
+                    WHERE entry_type = 'file';
+                    """,
+                    (deadline_sec, cutoff, deadline_sec, cutoff),
+                ).fetchone()
+                return agg_row
+
+            try:
+                row = _run_agg("verified_at")
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if "no such table" in msg:
+                    return IntegrityHealthSummary(
+                        budget_deficit=budget_deficit,
+                        budget_deficit_streak=budget_deficit_streak,
+                        required_bytes_per_pass=required_bytes_per_pass,
+                        achieved_bytes_per_pass=achieved_bytes_per_pass,
+                        last_pass_at=last_pass_at,
+                    )
+                if "no such column" in msg:
+                    row = _run_agg("synced_at")
+                else:
+                    raise
+
+        if row is None:
+            return IntegrityHealthSummary(
+                budget_deficit=budget_deficit,
+                budget_deficit_streak=budget_deficit_streak,
+                required_bytes_per_pass=required_bytes_per_pass,
+                achieved_bytes_per_pass=achieved_bytes_per_pass,
+                last_pass_at=last_pass_at,
+            )
+
+        oldest_verified_at = float(row["oldest_verified_at"])
+        oldest_age = max(0.0, eff_now - oldest_verified_at) if oldest_verified_at > 0.0 else 0.0
+        return IntegrityHealthSummary(
+            tracked_files=int(row["tracked_files"]),
+            baselined_files=int(row["baselined_files"]),
+            unbaselined_files=int(row["unbaselined_files"]),
+            total_bytes=int(row["total_bytes"]),
+            baselined_bytes=int(row["baselined_bytes"]),
+            verified_within_deadline=int(row["verified_within_deadline"]),
+            overdue_files=int(row["overdue_files"]),
+            oldest_verified_at=oldest_verified_at,
+            oldest_unverified_age_seconds=oldest_age,
+            budget_deficit=budget_deficit,
+            budget_deficit_streak=budget_deficit_streak,
+            required_bytes_per_pass=required_bytes_per_pass,
+            achieved_bytes_per_pass=achieved_bytes_per_pass,
+            last_pass_at=last_pass_at,
+        )
+
+    @staticmethod
+    def inspect_db_health(
+        vault_name: str,
+        state_dir: Path | str | None = None,
+    ) -> DbHealthStatus:
+        """Inspect a vault SQLite state DB read-only and return DbHealthStatus."""
+        validate_name(vault_name)
+        base_dir = Path(state_dir) if state_dir is not None else get_state_dir()
+        db_path = base_dir / "vaults" / f"{vault_name}.db"
+        if not db_path.exists() and not db_path.is_symlink():
+            return DbHealthStatus(
+                vault=vault_name,
+                db_path=str(db_path),
+                status="missing",
+                detail="database file does not exist",
+            )
+        if not db_path.is_file():
+            return DbHealthStatus(
+                vault=vault_name,
+                db_path=str(db_path),
+                status="corrupt",
+                detail="database path is not a regular file",
+            )
+        try:
+            size_bytes = db_path.stat().st_size
+        except OSError as exc:
+            return DbHealthStatus(
+                vault=vault_name,
+                db_path=str(db_path),
+                status="corrupt",
+                detail=str(exc),
+            )
+        if size_bytes == 0:
+            return DbHealthStatus(
+                vault=vault_name,
+                db_path=str(db_path),
+                status="corrupt",
+                size_bytes=0,
+                detail="empty 0-byte database file",
+            )
+
+        try:
+            with VaultStateDB(vault_name, state_dir=base_dir, readonly=True) as db:
+                ok, qc_detail = db.quick_integrity_check()
+                if not ok:
+                    schema_ver = ""
+                    jmode = ""
+                    smode = ""
+                    try:
+                        schema_ver = db.schema_version
+                        jmode = db.journal_mode
+                        smode = db.sync_mode
+                    except sqlite3.DatabaseError:
+                        pass
+                    return DbHealthStatus(
+                        vault=vault_name,
+                        db_path=str(db_path),
+                        status="corrupt",
+                        size_bytes=size_bytes,
+                        schema_version=schema_ver,
+                        journal_mode=jmode,
+                        sync_mode=smode,
+                        detail=qc_detail,
+                    )
+                return DbHealthStatus(
+                    vault=vault_name,
+                    db_path=str(db_path),
+                    status="ok",
+                    size_bytes=size_bytes,
+                    schema_version=db.schema_version,
+                    journal_mode=db.journal_mode,
+                    sync_mode=db.sync_mode,
+                    manifest_rows=db.count_manifest_rows(),
+                    dir_cache_rows=db.count_dir_cache_rows(),
+                    conflict_rows=db.count_total_conflicts(),
+                    detail=qc_detail,
+                )
+        except (sqlite3.DatabaseError, OSError) as exc:
+            return DbHealthStatus(
+                vault=vault_name,
+                db_path=str(db_path),
+                status="corrupt",
+                size_bytes=size_bytes,
+                detail=str(exc),
+            )
+
+    @staticmethod
+    def quarantine_corrupt_db(
+        vault_name: str,
+        state_dir: Path | str | None = None,
+        *,
+        vault_user: str = "",
+        vault_group: str = "",
+    ) -> Path | None:
+        """Atomically quarantine <vault>.db* to .db.corrupt.<ts> and recreate a fresh v3 DB."""
+        validate_name(vault_name)
+        base_dir = Path(state_dir) if state_dir is not None else get_state_dir()
+        vaults_dir = base_dir / "vaults"
+        db_path = vaults_dir / f"{vault_name}.db"
+        journal_path = vaults_dir / f"{vault_name}.db-journal"
+        wal_path = vaults_dir / f"{vault_name}.db-wal"
+        shm_path = vaults_dir / f"{vault_name}.db-shm"
+
+        sidecars = (db_path, journal_path, wal_path, shm_path)
+        if not any(p.exists() or p.is_symlink() for p in sidecars):
+            return None
+
+        ts = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+        quarantine_path = vaults_dir / f"{vault_name}.db.corrupt.{ts}"
+        suffix = 1
+        while (
+            quarantine_path.exists()
+            or quarantine_path.is_symlink()
+            or Path(f"{quarantine_path}-journal").exists()
+        ):
+            quarantine_path = vaults_dir / f"{vault_name}.db.corrupt.{ts}.{suffix}"
+            suffix += 1
+
+        if db_path.exists() or db_path.is_symlink():
+            os.replace(db_path, quarantine_path)
+        if journal_path.exists() or journal_path.is_symlink():
+            os.replace(journal_path, Path(f"{quarantine_path}-journal"))
+        if wal_path.exists() or wal_path.is_symlink():
+            os.replace(wal_path, Path(f"{quarantine_path}-wal"))
+        if shm_path.exists() or shm_path.is_symlink():
+            os.replace(shm_path, Path(f"{quarantine_path}-shm"))
+
+        with VaultStateDB(
+            vault_name,
+            state_dir=base_dir,
+            readonly=False,
+            vault_user=vault_user or None,
+            auto_import=False,
+        ) as fresh_db:
+            new_db_path = fresh_db.db_path
+
+        uid = -1
+        gid = -1
+        if os.geteuid() == 0 and (vault_user or vault_group):
+            if vault_user:
+                try:
+                    pw = pwd.getpwnam(vault_user)
+                    uid = pw.pw_uid
+                    gid = pw.pw_gid
+                except KeyError:
+                    pass
+            if vault_group:
+                try:
+                    gid = grp.getgrnam(vault_group).gr_gid
+                except KeyError:
+                    pass
+
+        new_journal = Path(f"{new_db_path}-journal")
+        for target_p in (new_db_path, new_journal):
+            if target_p == new_journal and not target_p.exists():
+                fd = os.open(target_p, os.O_CREAT | os.O_WRONLY | os.O_CLOEXEC, 0o644)
+                os.close(fd)
+            if target_p.exists():
+                os.chmod(target_p, 0o644)
+                if uid != -1 or gid != -1:
+                    os.chown(target_p, uid, gid)
+
+        dir_fd = os.open(vaults_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            os.fsync(dir_fd)
+        except OSError as exc:
+            if exc.errno not in (errno.EINVAL, errno.EBADF):
+                raise
+        finally:
+            os.close(dir_fd)
+
+        return quarantine_path
 
 
 class PoolStateDB(_SQLiteBase):

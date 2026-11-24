@@ -28,6 +28,7 @@ from pelago.models import (
     ColocateConfig,
     DiskSpec,
     DiskState,
+    IntegrityConfig,
     MigrationSource,
     MirrorMode,
     MirrorsConfig,
@@ -1107,6 +1108,26 @@ def resolve_vault_config(
             raise ConfigError(f"Invalid migration source streams={ms.streams}: must be >= 1.")
         norm_mig.append(replace(ms, path=mp))
 
+    integrity = vault_cfg.integrity
+    if integrity.verify_deadline_seconds < 0:
+        raise ConfigError(
+            f"Invalid integrity.verify_deadline_seconds={integrity.verify_deadline_seconds}: "
+            "must be >= 0."
+        )
+    if integrity.full_scan_interval_seconds < 0:
+        raise ConfigError(
+            f"Invalid integrity.full_scan_interval_seconds="
+            f"{integrity.full_scan_interval_seconds}: must be >= 0."
+        )
+    if integrity.budget_seconds < 1:
+        raise ConfigError(
+            f"Invalid integrity.budget_seconds={integrity.budget_seconds}: must be >= 1."
+        )
+    if integrity.budget_bytes < 0:
+        raise ConfigError(
+            f"Invalid integrity.budget_bytes={integrity.budget_bytes}: must be >= 0."
+        )
+
     return replace(
         vault_cfg,
         mount=mount,
@@ -1120,6 +1141,7 @@ def resolve_vault_config(
         rebalance=rebalance,
         staging=staging,
         mirrors=mirrors,
+        integrity=integrity,
         migration_sources=tuple(norm_mig),
         resolved_staging=tuple(resolved_staging),
         resolved_mirrors=tuple(resolved_mirrors),
@@ -1669,6 +1691,52 @@ def _vault_from_dict(
         paths=mirror_paths,
     )
 
+    # [integrity]
+    ig_tbl = data.get("integrity", {})
+    if not isinstance(ig_tbl, dict):
+        raise ConfigError("Invalid [integrity] section: expected table.")
+    ig_enabled = _parse_tristate_cfg(
+        ig_tbl.get("enabled", TriState.AUTO.value),
+        label="integrity.enabled",
+    )
+    vd_sec, vd_raw = _parse_duration_opt(
+        ig_tbl.get("verify_deadline", "30d"),
+        label="integrity.verify_deadline",
+    )
+    fs_sec, fs_raw = _parse_duration_opt(
+        ig_tbl.get("full_scan_interval", "24h"),
+        label="integrity.full_scan_interval",
+    )
+    budget_sec = _require_int(
+        ig_tbl.get("budget_seconds", 30),
+        label="integrity.budget_seconds",
+        minimum=1,
+    )
+    budget_b, budget_b_raw = _parse_size_opt(
+        ig_tbl.get("budget_bytes", "0"),
+        label="integrity.budget_bytes",
+    )
+    auto_repair = _require_bool(
+        ig_tbl.get("auto_repair", True),
+        label="integrity.auto_repair",
+    )
+    io_yield_busy = _require_bool(
+        ig_tbl.get("io_yield_busy", True),
+        label="integrity.io_yield_busy",
+    )
+    integrity_cfg = IntegrityConfig(
+        enabled=ig_enabled,
+        verify_deadline_seconds=vd_sec,
+        verify_deadline_raw=vd_raw,
+        full_scan_interval_seconds=fs_sec,
+        full_scan_interval_raw=fs_raw,
+        budget_seconds=budget_sec,
+        budget_bytes=budget_b,
+        budget_bytes_raw=budget_b_raw,
+        auto_repair=auto_repair,
+        io_yield_busy=io_yield_busy,
+    )
+
     # [migration]
     mg_tbl = data.get("migration", {})
     if not isinstance(mg_tbl, dict):
@@ -1700,6 +1768,7 @@ def _vault_from_dict(
         rebalance=rebalance_cfg,
         staging=staging_cfg,
         mirrors=mirrors_cfg,
+        integrity=integrity_cfg,
         migration_sources=mig_sources,
         chia_bin=chia_bin,
         conf_path=conf_path,
@@ -2018,6 +2087,28 @@ def _render_extra_extensions(
             lines.append("")
 
 
+def _resolve_duration_raw(raw: str, seconds: int) -> str:
+    """Return raw duration string if valid and consistent with seconds, else format seconds."""
+    if raw:
+        try:
+            if parse_duration(raw) == seconds:
+                return raw
+        except (ValueError, TypeError):
+            pass
+    return format_duration(seconds)
+
+
+def _resolve_size_raw(raw: str, num_bytes: int) -> str:
+    """Return raw size string if valid and consistent with num_bytes, else compact format."""
+    if raw:
+        try:
+            if parse_size(raw) == num_bytes:
+                return raw
+        except (ValueError, TypeError):
+            pass
+    return format_size_compact(num_bytes)
+
+
 def render_pool_toml(pool_cfg: PoolConfig) -> str:
     """Serialize a PoolConfig into deterministic TOML text."""
     validate_pool_config(pool_cfg)
@@ -2203,6 +2294,29 @@ def render_vault_toml(
     lines.append("")
     for mp in mr.paths:
         _append_mirror_toml_block(lines, "mirrors.paths", mp)
+
+    ig = vault_cfg.integrity
+    ig_enabled_val: bool | str = (
+        True
+        if ig.enabled == TriState.TRUE
+        else (False if ig.enabled == TriState.FALSE else ig.enabled.value)
+    )
+    vd_str = _resolve_duration_raw(ig.verify_deadline_raw, ig.verify_deadline_seconds)
+    fs_str = _resolve_duration_raw(ig.full_scan_interval_raw, ig.full_scan_interval_seconds)
+    bb_str = _resolve_size_raw(ig.budget_bytes_raw, ig.budget_bytes)
+    lines.extend(
+        [
+            "[integrity]",
+            f"enabled = {_toml_val(ig_enabled_val)}",
+            f"verify_deadline = {_toml_str(vd_str)}",
+            f"full_scan_interval = {_toml_str(fs_str)}",
+            f"budget_seconds = {ig.budget_seconds}",
+            f"budget_bytes = {_toml_str(bb_str)}",
+            f"auto_repair = {_toml_val(ig.auto_repair)}",
+            f"io_yield_busy = {_toml_val(ig.io_yield_busy)}",
+            "",
+        ]
+    )
 
     lines.append("[migration]")
     if not vault_cfg.migration_sources:

@@ -7,6 +7,7 @@ import sqlite3
 import stat
 import tempfile
 import time
+import types
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -14,6 +15,8 @@ from unittest.mock import patch
 
 from pelago.models import (
     ActiveTransfer,
+    DirCacheEntry,
+    IntegrityHealthSummary,
     ReapEvent,
     ReplicaConflict,
     ReplicaManifestEntry,
@@ -614,6 +617,17 @@ class TestReplicaManifestAndConflictsV2(unittest.TestCase):
                 self.assertIsNone(ro_v1.get_replica_manifest("albums", "a.jpg"))
                 self.assertEqual(ro_v1.get_replica_manifest_for_unit("albums"), {})
                 self.assertEqual(ro_v1.list_replica_manifest(), [])
+                self.assertEqual(ro_v1.list_manifest_unit_rels(), [])
+                self.assertEqual(ro_v1.fetch_unbaselined_files(10), [])
+                self.assertEqual(ro_v1.fetch_oldest_verified_files(10), [])
+                self.assertEqual(ro_v1.get_dir_cache_for_branch("/mnt/d1/images"), {})
+                self.assertEqual(ro_v1.count_dir_cache_rows(), 0)
+                self.assertEqual(ro_v1.count_manifest_rows(), 0)
+                self.assertEqual(ro_v1.get_integrity_pacing_state(), {})
+                self.assertEqual(
+                    ro_v1.get_integrity_metrics(1000.0, 86400),
+                    IntegrityHealthSummary(),
+                )
                 self.assertIsNone(ro_v1.get_replica_conflict("c1"))
                 self.assertEqual(ro_v1.list_replica_conflicts(), [])
                 self.assertEqual(
@@ -621,9 +635,10 @@ class TestReplicaManifestAndConflictsV2(unittest.TestCase):
                 )
                 self.assertEqual(ro_v1.count_open_conflicts(), 0)
 
-            # RW open auto-upgrades v1 -> v2 idempotently while preserving all v1 rows.
+            # RW open auto-upgrades v1 -> v3 idempotently while preserving all v1 rows.
             with VaultStateDB("images", state_dir=state_dir, auto_import=False) as rw_db:
-                self.assertEqual(rw_db.schema_version, "2")
+                self.assertEqual(rw_db.schema_version, "3")
+                self.assertEqual(rw_db.sync_mode, "FULL")
                 self.assertEqual(stat.S_IMODE(rw_db.db_path.stat().st_mode), 0o644)
                 cat = rw_db.get_catalog_entry("/mnt/nvme/images", "albums/a.jpg")
                 self.assertIsNotNone(cat)
@@ -634,7 +649,7 @@ class TestReplicaManifestAndConflictsV2(unittest.TestCase):
                 assert mir is not None
                 self.assertEqual(mir.copied_units, 3)
 
-                # Verify new tables and indexes exist.
+                # Verify new tables and indexes exist (and idx_replica_manifest_unit is absent).
                 assert rw_db._conn is not None
                 objs = {
                     (str(r["type"]), str(r["name"]))
@@ -643,17 +658,22 @@ class TestReplicaManifestAndConflictsV2(unittest.TestCase):
                     ).fetchall()
                 }
                 self.assertIn(("table", "replica_manifest"), objs)
-                self.assertIn(("index", "idx_replica_manifest_unit"), objs)
+                self.assertNotIn(("index", "idx_replica_manifest_unit"), objs)
+                self.assertIn(("index", "idx_replica_manifest_verified_at"), objs)
+                self.assertIn(("index", "idx_replica_manifest_unbaselined"), objs)
                 self.assertIn(("table", "replica_conflicts"), objs)
                 self.assertIn(("index", "idx_replica_conflicts_status"), objs)
+                self.assertIn(("table", "dir_cache"), objs)
+                self.assertIn(("index", "idx_dir_cache_full_scan"), objs)
 
-            # Reopening again stays at schema_version=2 cleanly.
+            # Reopening again stays at schema_version=3 cleanly.
             with VaultStateDB("images", state_dir=state_dir, auto_import=False) as rw_again:
-                self.assertEqual(rw_again.schema_version, "2")
+                self.assertEqual(rw_again.schema_version, "3")
 
-            # PoolStateDB remains at schema_version=1.
+            # PoolStateDB remains at schema_version=1 and uses synchronous=FULL.
             with PoolStateDB("main", state_dir=state_dir, auto_import=False) as pdb:
                 self.assertEqual(pdb.schema_version, "1")
+                self.assertEqual(pdb.sync_mode, "FULL")
 
     def test_replica_manifest_crud_and_surrogateescape(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -663,7 +683,7 @@ class TestReplicaManifestAndConflictsV2(unittest.TestCase):
             bad_target = os.fsdecode(b"../raw/\x80target.jpg")
 
             with VaultStateDB("images", state_dir=state_dir, auto_import=False) as db:
-                self.assertEqual(db.schema_version, "2")
+                self.assertEqual(db.schema_version, "3")
                 self.assertEqual(db.delete_replica_manifest_entries([]), 0)
                 db.upsert_replica_manifest_batch([])
 
@@ -903,6 +923,571 @@ class TestReplicaManifestAndConflictsV2(unittest.TestCase):
                 self.assertIsNone(miss.get_replica_conflict("c1"))
                 self.assertEqual(miss.list_replica_conflicts(), [])
                 self.assertEqual(miss.count_open_conflicts(), 0)
+
+
+class TestSchemaV3IntegrityAndDirCache(unittest.TestCase):
+    def test_v2_readonly_fallback_and_idempotent_v2_to_v3_migration(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+            db_path = state_dir / "vaults" / "media.db"
+            db_path.parent.mkdir(parents=True)
+
+            # Build an authentic 1.1.0 (schema_version=2) DB lacking verified_at and dir_cache.
+            raw_conn = sqlite3.connect(str(db_path))
+            try:
+                raw_conn.executescript(
+                    """
+                    PRAGMA journal_mode = TRUNCATE;
+                    CREATE TABLE staging_catalog (
+                        stage_root TEXT NOT NULL, rel_path TEXT NOT NULL,
+                        size_bytes INTEGER NOT NULL, mtime_ns INTEGER NOT NULL,
+                        ctime_ns INTEGER NOT NULL DEFAULT 0, ino INTEGER NOT NULL DEFAULT 0,
+                        blake2b TEXT NOT NULL DEFAULT '', legacy_sec_only INTEGER NOT NULL DEFAULT 0,
+                        disks_csv TEXT NOT NULL DEFAULT '', synced_at REAL NOT NULL DEFAULT 0.0,
+                        origin TEXT NOT NULL DEFAULT 'write',
+                        PRIMARY KEY (stage_root, rel_path)
+                    );
+                    CREATE TABLE mirror_state (
+                        dest_path TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT '',
+                        last_ok REAL NOT NULL DEFAULT 0.0, last_attempt REAL NOT NULL DEFAULT 0.0,
+                        copied_units INTEGER NOT NULL DEFAULT 0, copied_bytes INTEGER NOT NULL DEFAULT 0,
+                        deleted_units INTEGER NOT NULL DEFAULT 0, pending_units INTEGER NOT NULL DEFAULT 0,
+                        pending_bytes INTEGER NOT NULL DEFAULT 0, last_err TEXT NOT NULL DEFAULT '',
+                        updated_at REAL NOT NULL DEFAULT 0.0
+                    );
+                    CREATE TABLE log_silence (
+                        channel TEXT PRIMARY KEY, sig TEXT NOT NULL DEFAULT '',
+                        tag TEXT NOT NULL DEFAULT '', first_ts REAL NOT NULL DEFAULT 0.0,
+                        silenced INTEGER NOT NULL DEFAULT 0, suppressed_count INTEGER NOT NULL DEFAULT 0,
+                        updated_at REAL NOT NULL DEFAULT 0.0
+                    );
+                    CREATE TABLE active_transfers (
+                        transfer_id TEXT PRIMARY KEY, kind TEXT NOT NULL, vault TEXT NOT NULL,
+                        src_label TEXT NOT NULL, dst_label TEXT NOT NULL, unit_type TEXT NOT NULL,
+                        rel_path TEXT NOT NULL, total_bytes INTEGER NOT NULL,
+                        bytes_done INTEGER NOT NULL DEFAULT 0, started_at REAL NOT NULL DEFAULT 0.0,
+                        updated_at REAL NOT NULL DEFAULT 0.0, pid INTEGER NOT NULL DEFAULT 0
+                    );
+                    CREATE TABLE replica_manifest (
+                        unit_rel TEXT NOT NULL, file_rel TEXT NOT NULL,
+                        entry_type TEXT NOT NULL DEFAULT 'file', size_bytes INTEGER NOT NULL DEFAULT 0,
+                        mtime_ns INTEGER NOT NULL DEFAULT 0, blake2b TEXT NOT NULL DEFAULT '',
+                        symlink_target TEXT NOT NULL DEFAULT '', disks_csv TEXT NOT NULL DEFAULT '',
+                        synced_at REAL NOT NULL DEFAULT 0.0,
+                        PRIMARY KEY (unit_rel, file_rel)
+                    );
+                    CREATE INDEX idx_replica_manifest_unit ON replica_manifest(unit_rel);
+                    CREATE TABLE replica_conflicts (
+                        conflict_id TEXT PRIMARY KEY, unit_rel TEXT NOT NULL, file_rel TEXT NOT NULL,
+                        reason TEXT NOT NULL DEFAULT '', winner_disk TEXT NOT NULL DEFAULT '',
+                        winner_size INTEGER NOT NULL DEFAULT 0, winner_mtime_ns INTEGER NOT NULL DEFAULT 0,
+                        winner_blake2b TEXT NOT NULL DEFAULT '', loser_disk TEXT NOT NULL DEFAULT '',
+                        loser_size INTEGER NOT NULL DEFAULT 0, loser_mtime_ns INTEGER NOT NULL DEFAULT 0,
+                        loser_blake2b TEXT NOT NULL DEFAULT '', archive_rel TEXT NOT NULL DEFAULT '',
+                        archive_disks_csv TEXT NOT NULL DEFAULT '', detected_at REAL NOT NULL DEFAULT 0.0,
+                        status TEXT NOT NULL DEFAULT 'open', resolved_at REAL NOT NULL DEFAULT 0.0,
+                        note TEXT NOT NULL DEFAULT ''
+                    );
+                    CREATE INDEX idx_replica_conflicts_status ON replica_conflicts(status);
+                    CREATE TABLE db_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                    INSERT INTO db_meta(key, value) VALUES ('schema_version', '2');
+                    INSERT INTO replica_manifest(
+                        unit_rel, file_rel, entry_type, size_bytes, mtime_ns, blake2b, disks_csv, synced_at
+                    ) VALUES
+                        ('movies/a', 'film.mkv', 'file', 1000, 100, 'aa', 'd01', 500.0),
+                        ('movies/b', 'new.mkv', 'file', 2000, 200, '', 'd01', 600.0),
+                        ('movies/b', 'link.mkv', 'symlink', 0, 300, '', 'd01', 700.0);
+                    """
+                )
+                raw_conn.commit()
+            finally:
+                raw_conn.close()
+
+            # Read-only ?mode=ro on v2 DB handles missing verified_at & dir_cache cleanly.
+            with VaultStateDB("media", state_dir=state_dir, readonly=True) as ro_v2:
+                self.assertEqual(ro_v2.schema_version, "2")
+                self.assertEqual(ro_v2.list_manifest_unit_rels(), ["movies/a", "movies/b"])
+                base_ent = ro_v2.get_replica_manifest("movies/a", "film.mkv")
+                assert base_ent is not None
+                self.assertEqual(base_ent.verified_at, 500.0)
+                unbase_ent = ro_v2.get_replica_manifest("movies/b", "new.mkv")
+                assert unbase_ent is not None
+                self.assertEqual(unbase_ent.verified_at, 0.0)
+                self.assertEqual(
+                    [e.file_rel for e in ro_v2.fetch_unbaselined_files(10)],
+                    ["new.mkv"],
+                )
+                self.assertEqual(
+                    [e.file_rel for e in ro_v2.fetch_oldest_verified_files(10)],
+                    ["film.mkv"],
+                )
+                self.assertEqual(
+                    ro_v2.fetch_oldest_verified_files(10, max_verified_at=400.0),
+                    [],
+                )
+                self.assertEqual(ro_v2.get_dir_cache_for_branch("/mnt/d1/media"), {})
+                self.assertEqual(ro_v2.count_dir_cache_rows(), 0)
+                metrics_ro = ro_v2.get_integrity_metrics(1000.0, 400)
+                self.assertEqual(metrics_ro.tracked_files, 2)
+                self.assertEqual(metrics_ro.baselined_files, 1)
+                self.assertEqual(metrics_ro.unbaselined_files, 1)
+                self.assertEqual(metrics_ro.overdue_files, 1)
+                self.assertEqual(metrics_ro.oldest_verified_at, 500.0)
+                health_v2 = VaultStateDB.inspect_db_health("media", state_dir=state_dir)
+                self.assertEqual(health_v2.status, "ok")
+                self.assertEqual(health_v2.schema_version, "2")
+                self.assertEqual(health_v2.manifest_rows, 3)
+                self.assertEqual(health_v2.dir_cache_rows, 0)
+
+            # RW open migrates v2 -> v3 atomically and idempotently.
+            with VaultStateDB("media", state_dir=state_dir, auto_import=False) as rw_db:
+                self.assertEqual(rw_db.schema_version, "3")
+                self.assertEqual(rw_db.sync_mode, "FULL")
+                self.assertEqual(rw_db.journal_mode, "TRUNCATE")
+                assert rw_db._conn is not None
+                cols = {
+                    str(r["name"])
+                    for r in rw_db._conn.execute("PRAGMA table_info(replica_manifest);").fetchall()
+                }
+                self.assertIn("verified_at", cols)
+                idxs = {
+                    str(r["name"])
+                    for r in rw_db._conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'index';"
+                    ).fetchall()
+                }
+                self.assertNotIn("idx_replica_manifest_unit", idxs)
+                self.assertIn("idx_replica_manifest_verified_at", idxs)
+                self.assertIn("idx_replica_manifest_unbaselined", idxs)
+                self.assertIn("idx_dir_cache_full_scan", idxs)
+
+                migrated_base = rw_db.get_replica_manifest("movies/a", "film.mkv")
+                assert migrated_base is not None
+                self.assertEqual(migrated_base.verified_at, 500.0)
+                migrated_unbase = rw_db.get_replica_manifest("movies/b", "new.mkv")
+                assert migrated_unbase is not None
+                self.assertEqual(migrated_unbase.verified_at, 0.0)
+                migrated_link = rw_db.get_replica_manifest("movies/b", "link.mkv")
+                assert migrated_link is not None
+                self.assertEqual(migrated_link.verified_at, 0.0)
+
+                # Explicit v3 row with verified_at=0.0 is NOT overwritten on subsequent reopen.
+                rw_db.upsert_replica_manifest(
+                    ReplicaManifestEntry(
+                        unit_rel="movies/c",
+                        file_rel="manual.mkv",
+                        blake2b="bb" * 32,
+                        synced_at=900.0,
+                        verified_at=0.0,
+                    )
+                )
+
+            with VaultStateDB("media", state_dir=state_dir, auto_import=False) as rw_again:
+                self.assertEqual(rw_again.schema_version, "3")
+                manual_ent = rw_again.get_replica_manifest("movies/c", "manual.mkv")
+                assert manual_ent is not None
+                self.assertEqual(manual_ent.verified_at, 0.0)
+
+    def test_chunked_ops_index_queries_and_dir_cache_crud(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+            bad_branch = os.fsdecode(b"/mnt/d1/\xffmedia")
+            bad_unit = os.fsdecode(b"shows/\xfeS01")
+            bad_dir = os.fsdecode(b"ep/\x80dir")
+
+            with VaultStateDB("media", state_dir=state_dir, auto_import=False) as db:
+                with self.assertRaises(ValueError):
+                    db.upsert_replica_manifest_batch([], chunk_size=0)
+                with self.assertRaises(ValueError):
+                    db.delete_replica_manifest_entries([], chunk_size=0)
+                with self.assertRaises(ValueError):
+                    db.upsert_dir_cache_batch([], chunk_size=0)
+                with self.assertRaises(ValueError):
+                    db.delete_dir_cache_entries(bad_branch, [], chunk_size=0)
+
+                # Insert > 2000 rows via small explicit chunk_size to verify chunked commits.
+                entries: list[ReplicaManifestEntry] = []
+                for idx in range(15):
+                    is_unbase = idx % 3 == 0
+                    entries.append(
+                        ReplicaManifestEntry(
+                            unit_rel=f"unit/{idx // 2:02d}" if idx > 0 else bad_unit,
+                            file_rel=f"file_{idx:02d}.mkv",
+                            entry_type="file",
+                            size_bytes=100 + idx,
+                            mtime_ns=1000 + idx,
+                            blake2b="" if is_unbase else f"{idx:02x}" * 32,
+                            disks_csv="d01",
+                            synced_at=100.0 + idx,
+                            verified_at=0.0 if is_unbase else float(200 - idx),
+                        )
+                    )
+                entries.append(
+                    ReplicaManifestEntry(
+                        unit_rel="unit/99",
+                        file_rel="sym.mkv",
+                        entry_type="symlink",
+                        symlink_target="../target.mkv",
+                        synced_at=300.0,
+                        verified_at=0.0,
+                    )
+                )
+                db.upsert_replica_manifest_batch(entries, chunk_size=4)
+                self.assertEqual(db.count_manifest_rows(), 16)
+
+                units = db.list_manifest_unit_rels()
+                self.assertEqual(len(units), 10)
+                self.assertIn(bad_unit, units)
+                self.assertIn("unit/99", units)
+
+                unbase = db.fetch_unbaselined_files(3)
+                self.assertEqual(len(unbase), 3)
+                self.assertTrue(all(e.blake2b == "" and e.entry_type == "file" for e in unbase))
+                self.assertEqual(len(db.fetch_unbaselined_files(50)), 5)
+                self.assertEqual(db.fetch_unbaselined_files(0), [])
+
+                oldest = db.fetch_oldest_verified_files(4)
+                self.assertEqual(
+                    [e.verified_at for e in oldest],
+                    [186.0, 187.0, 189.0, 190.0],
+                )
+                bounded = db.fetch_oldest_verified_files(10, max_verified_at=188.0)
+                self.assertEqual([e.verified_at for e in bounded], [186.0, 187.0])
+                self.assertEqual(db.fetch_oldest_verified_files(10, max_verified_at=0.0), [])
+
+                # Verify SQLite uses dedicated indexes (no full table scan + temp sort).
+                assert db._conn is not None
+                plan_unbase = " ".join(
+                    str(r["detail"])
+                    for r in db._conn.execute(
+                        "EXPLAIN QUERY PLAN "
+                        "SELECT * FROM replica_manifest "
+                        "WHERE entry_type = 'file' AND blake2b = '' "
+                        "ORDER BY unit_rel ASC, file_rel ASC LIMIT 10;"
+                    ).fetchall()
+                )
+                self.assertIn("idx_replica_manifest_unbaselined", plan_unbase)
+
+                plan_oldest = " ".join(
+                    str(r["detail"])
+                    for r in db._conn.execute(
+                        "EXPLAIN QUERY PLAN "
+                        "SELECT * FROM replica_manifest "
+                        "WHERE entry_type = 'file' AND blake2b != '' "
+                        "ORDER BY verified_at ASC LIMIT 10;"
+                    ).fetchall()
+                )
+                self.assertIn("idx_replica_manifest_verified_at", plan_oldest)
+                self.assertNotIn("TEMP B-TREE", plan_oldest)
+
+                deleted = db.delete_replica_manifest_entries(
+                    [(e.unit_rel, e.file_rel) for e in entries[:7]],
+                    chunk_size=3,
+                )
+                self.assertEqual(deleted, 7)
+                self.assertEqual(db.count_manifest_rows(), 9)
+
+                # dir_cache CRUD across two branches
+                dc_entries = [
+                    DirCacheEntry(
+                        branch_path=bad_branch,
+                        unit_rel=bad_unit,
+                        dir_rel=bad_dir,
+                        mtime_ns=111,
+                        ctime_ns=222,
+                        file_count=5,
+                        total_bytes=5000,
+                        max_mtime_ns=333,
+                        has_excluded=True,
+                        last_full_scan_at=1000.0,
+                    ),
+                    DirCacheEntry(
+                        branch_path=bad_branch,
+                        unit_rel="u2",
+                        dir_rel="",
+                        mtime_ns=444,
+                        ctime_ns=555,
+                        file_count=2,
+                        total_bytes=200,
+                        max_mtime_ns=666,
+                        has_excluded=False,
+                        last_full_scan_at=1005.0,
+                    ),
+                    DirCacheEntry(
+                        branch_path="/mnt/d2/media",
+                        unit_rel="u3",
+                        dir_rel="",
+                        mtime_ns=777,
+                        ctime_ns=888,
+                        file_count=1,
+                        total_bytes=100,
+                        max_mtime_ns=999,
+                        has_excluded=False,
+                        last_full_scan_at=1010.0,
+                    ),
+                ]
+                db.upsert_dir_cache_batch(dc_entries, chunk_size=2)
+                self.assertEqual(db.count_dir_cache_rows(), 3)
+
+                b1_map = db.get_dir_cache_for_branch(bad_branch)
+                self.assertEqual(set(b1_map.keys()), {(bad_unit, bad_dir), ("u2", "")})
+                self.assertEqual(b1_map[(bad_unit, bad_dir)], dc_entries[0])
+                self.assertEqual(os.fsencode(b1_map[(bad_unit, bad_dir)].branch_path), os.fsencode(bad_branch))
+
+                dc_del = db.delete_dir_cache_entries(
+                    bad_branch,
+                    [(bad_unit, bad_dir), ("missing", "")],
+                    chunk_size=1,
+                )
+                self.assertEqual(dc_del, 1)
+                self.assertEqual(db.count_dir_cache_rows(), 2)
+
+                cleared = db.clear_dir_cache_for_branch(bad_branch)
+                self.assertEqual(cleared, 1)
+                self.assertEqual(db.count_dir_cache_rows(), 1)
+                self.assertEqual(set(db.get_dir_cache_for_branch("/mnt/d2/media").keys()), {("u3", "")})
+
+            with VaultStateDB("media", state_dir=state_dir, readonly=True) as ro_db:
+                self.assertEqual(ro_db.count_dir_cache_rows(), 1)
+                with self.assertRaises(sqlite3.OperationalError):
+                    ro_db.upsert_dir_cache_batch(dc_entries)
+                with self.assertRaises(sqlite3.OperationalError):
+                    ro_db.delete_dir_cache_entries("/mnt/d2/media", [("u3", "")])
+                with self.assertRaises(sqlite3.OperationalError):
+                    ro_db.clear_dir_cache_for_branch("/mnt/d2/media")
+
+            # Verify default chunk_size=2000 handles > 2000 rows cleanly across multiple commits.
+            with VaultStateDB("scale_chunk", state_dir=state_dir, auto_import=False) as sdb:
+                bulk_manifest = [
+                    ReplicaManifestEntry(
+                        unit_rel=f"u/{i // 100:02d}",
+                        file_rel=f"f_{i:04d}.bin",
+                        size_bytes=64,
+                        mtime_ns=i,
+                        blake2b="aa" * 32,
+                        synced_at=10.0,
+                        verified_at=float(i + 1),
+                    )
+                    for i in range(4500)
+                ]
+                sdb.upsert_replica_manifest_batch(bulk_manifest)
+                self.assertEqual(sdb.count_manifest_rows(), 4500)
+                removed = sdb.delete_replica_manifest_entries(
+                    [(e.unit_rel, e.file_rel) for e in bulk_manifest]
+                )
+                self.assertEqual(removed, 4500)
+                self.assertEqual(sdb.count_manifest_rows(), 0)
+
+                bulk_dirs = [
+                    DirCacheEntry(
+                        branch_path="/mnt/d1/scale",
+                        unit_rel=f"u/{i // 100:02d}",
+                        dir_rel=f"d_{i:04d}",
+                        last_full_scan_at=float(i),
+                    )
+                    for i in range(2500)
+                ]
+                sdb.upsert_dir_cache_batch(bulk_dirs)
+                self.assertEqual(sdb.count_dir_cache_rows(), 2500)
+                dc_removed = sdb.delete_dir_cache_entries(
+                    "/mnt/d1/scale", [(d.unit_rel, d.dir_rel) for d in bulk_dirs]
+                )
+                self.assertEqual(dc_removed, 2500)
+                self.assertEqual(sdb.count_dir_cache_rows(), 0)
+
+    def test_integrity_metrics_pacing_and_db_health_quarantine(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+
+            # Missing DB health and quarantine
+            miss_health = VaultStateDB.inspect_db_health("images", state_dir=state_dir)
+            self.assertEqual(miss_health.status, "missing")
+            self.assertEqual(miss_health.size_bytes, 0)
+            self.assertIsNone(
+                VaultStateDB.quarantine_corrupt_db("images", state_dir=state_dir)
+            )
+
+            with VaultStateDB("images", state_dir=state_dir, auto_import=False) as db:
+                db.upsert_replica_manifest_batch(
+                    [
+                        ReplicaManifestEntry(
+                            unit_rel="u1",
+                            file_rel="fresh.bin",
+                            size_bytes=1000,
+                            blake2b="11" * 32,
+                            synced_at=900.0,
+                            verified_at=900.0,
+                        ),
+                        ReplicaManifestEntry(
+                            unit_rel="u1",
+                            file_rel="overdue.bin",
+                            size_bytes=2000,
+                            blake2b="22" * 32,
+                            synced_at=100.0,
+                            verified_at=100.0,
+                        ),
+                        ReplicaManifestEntry(
+                            unit_rel="u1",
+                            file_rel="never_verified.bin",
+                            size_bytes=500,
+                            blake2b="33" * 32,
+                            synced_at=200.0,
+                            verified_at=0.0,
+                        ),
+                        ReplicaManifestEntry(
+                            unit_rel="u1",
+                            file_rel="unbaselined.bin",
+                            size_bytes=400,
+                            blake2b="",
+                            synced_at=800.0,
+                            verified_at=0.0,
+                        ),
+                        ReplicaManifestEntry(
+                            unit_rel="u1",
+                            file_rel="symlink.bin",
+                            entry_type="symlink",
+                            symlink_target="fresh.bin",
+                            synced_at=800.0,
+                            verified_at=0.0,
+                        ),
+                    ]
+                )
+                db.upsert_dir_cache_batch(
+                    [DirCacheEntry(branch_path="/mnt/d1/images", unit_rel="u1", dir_rel="")]
+                )
+                db.record_replica_conflict(
+                    ReplicaConflict(
+                        conflict_id="c1",
+                        unit_rel="u1",
+                        file_rel="fresh.bin",
+                        reason="scrub-healed",
+                        winner_disk="d01",
+                    )
+                )
+
+                pacing_payload = {
+                    "budget_deficit": "1",
+                    "budget_deficit_streak": "4",
+                    "required_bytes_per_pass": "1048576",
+                    "achieved_bytes_per_pass": "524288",
+                    "last_pass_at": "1000.5",
+                    "carry_credit_bytes": "4096",
+                }
+                db.set_integrity_pacing_state(pacing_payload)
+                self.assertEqual(db.get_integrity_pacing_state(), pacing_payload)
+
+                # Overwrite with smaller dict removes old keys cleanly.
+                db.set_integrity_pacing_state(
+                    {
+                        "budget_deficit": "true",
+                        "budget_deficit_streak": "3",
+                        "required_bytes_per_pass": "2048",
+                        "achieved_bytes_per_pass": "1024",
+                        "last_pass_at": "1050.0",
+                    }
+                )
+                self.assertNotIn("carry_credit_bytes", db.get_integrity_pacing_state())
+
+                summary = db.get_integrity_metrics(now_ts=1100.0, verify_deadline_seconds=500)
+                self.assertEqual(summary.tracked_files, 4)
+                self.assertEqual(summary.baselined_files, 3)
+                self.assertEqual(summary.unbaselined_files, 1)
+                self.assertEqual(summary.total_bytes, 3900)
+                self.assertEqual(summary.baselined_bytes, 3500)
+                self.assertEqual(summary.verified_within_deadline, 1)
+                self.assertEqual(summary.overdue_files, 2)
+                self.assertEqual(summary.oldest_verified_at, 100.0)
+                self.assertEqual(summary.oldest_unverified_age_seconds, 1000.0)
+                self.assertTrue(summary.budget_deficit)
+                self.assertEqual(summary.budget_deficit_streak, 3)
+                self.assertEqual(summary.required_bytes_per_pass, 2048)
+                self.assertEqual(summary.achieved_bytes_per_pass, 1024)
+                self.assertEqual(summary.last_pass_at, 1050.0)
+
+                # Manual-only deadline (0) reports zero overdue files.
+                manual_summary = db.get_integrity_metrics(now_ts=1100.0, verify_deadline_seconds=0)
+                self.assertEqual(manual_summary.overdue_files, 0)
+                self.assertEqual(manual_summary.verified_within_deadline, 2)
+
+                self.assertEqual(db.quick_integrity_check(), (True, "ok"))
+
+            ok_health = VaultStateDB.inspect_db_health("images", state_dir=state_dir)
+            self.assertEqual(ok_health.status, "ok")
+            self.assertGreater(ok_health.size_bytes, 0)
+            self.assertEqual(ok_health.schema_version, "3")
+            self.assertEqual(ok_health.sync_mode, "FULL")
+            self.assertEqual(ok_health.manifest_rows, 5)
+            self.assertEqual(ok_health.dir_cache_rows, 1)
+            self.assertEqual(ok_health.conflict_rows, 1)
+            self.assertEqual(ok_health.detail, "ok")
+
+            # Corrupt B-tree page detection via PRAGMA quick_check(1)
+            db_path = state_dir / "vaults" / "images.db"
+            journal_path = state_dir / "vaults" / "images.db-journal"
+            journal_path.write_bytes(b"stale-journal")
+            raw = bytearray(db_path.read_bytes())
+            # Corrupt page 2 header (offset 4096) to trigger B-tree page error
+            for off in range(4096, min(len(raw), 4160)):
+                raw[off] ^= 0xFF
+            db_path.write_bytes(bytes(raw))
+
+            corrupt_health = VaultStateDB.inspect_db_health("images", state_dir=state_dir)
+            self.assertEqual(corrupt_health.status, "corrupt")
+            self.assertTrue(corrupt_health.detail)
+
+            # Quarantine moves both .db and .db-journal and recreates fresh schema-v3 DB
+            pw_mock = types.SimpleNamespace(pw_uid=1001, pw_gid=1002)
+            gr_mock = types.SimpleNamespace(gr_gid=1003)
+            with (
+                patch("pelago.state_db.os.geteuid", return_value=0),
+                patch("pelago.state_db.pwd.getpwnam", return_value=pw_mock),
+                patch("pelago.state_db.grp.getgrnam", return_value=gr_mock),
+                patch("pelago.state_db.os.chown") as chown_mock,
+            ):
+                quarantined = VaultStateDB.quarantine_corrupt_db(
+                    "images",
+                    state_dir=state_dir,
+                    vault_user="alice",
+                    vault_group="media",
+                )
+            self.assertIsNotNone(quarantined)
+            assert quarantined is not None
+            self.assertTrue(quarantined.is_file())
+            self.assertTrue(Path(f"{quarantined}-journal").is_file())
+            self.assertEqual(Path(f"{quarantined}-journal").read_bytes(), b"stale-journal")
+            self.assertEqual(chown_mock.call_count, 2)
+            chown_mock.assert_any_call(db_path, 1001, 1003)
+            chown_mock.assert_any_call(journal_path, 1001, 1003)
+            self.assertEqual(stat.S_IMODE(db_path.stat().st_mode), 0o644)
+
+            repaired_health = VaultStateDB.inspect_db_health("images", state_dir=state_dir)
+            self.assertEqual(repaired_health.status, "ok")
+            self.assertEqual(repaired_health.schema_version, "3")
+            self.assertEqual(repaired_health.manifest_rows, 0)
+            self.assertEqual(repaired_health.dir_cache_rows, 0)
+            self.assertEqual(repaired_health.conflict_rows, 0)
+
+            # 0-byte and garbage DB files also report corrupt and quarantine uniquely
+            db_path.write_bytes(b"")
+            self.assertEqual(
+                VaultStateDB.inspect_db_health("images", state_dir=state_dir).status,
+                "corrupt",
+            )
+            db_path.write_bytes(b"not-a-sqlite-file" * 30)
+            self.assertEqual(
+                VaultStateDB.inspect_db_health("images", state_dir=state_dir).status,
+                "corrupt",
+            )
+            q2 = VaultStateDB.quarantine_corrupt_db("images", state_dir=state_dir)
+            self.assertIsNotNone(q2)
+            assert q2 is not None
+            self.assertNotEqual(q2, quarantined)
+            self.assertTrue(quarantined.is_file())
+            self.assertTrue(q2.is_file())
+            self.assertEqual(
+                VaultStateDB.inspect_db_health("images", state_dir=state_dir).status,
+                "ok",
+            )
 
 
 if __name__ == "__main__":

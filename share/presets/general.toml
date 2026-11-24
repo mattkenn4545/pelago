@@ -38,5 +38,14 @@ threshold_gib = 50
 priority = 50
 scope = "auto"
 
+[integrity]
+enabled = true
+verify_deadline = "30d"
+full_scan_interval = "24h"
+budget_seconds = 30
+budget_bytes = "0"
+auto_repair = true
+io_yield_busy = true
+
 [migration]
 sources = []
