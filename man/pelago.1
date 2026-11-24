@@ -1,4 +1,4 @@
-.TH PELAGO 1 "November 2026" "pelago 0.6.0" "User Commands"
+.TH PELAGO 1 "November 2026" "pelago 0.7.0" "User Commands"
 .SH NAME
 pelago \- multi-vault JBOD union manager and split-level free-space equalizer
 .SH SYNOPSIS
@@ -19,26 +19,31 @@ Each vault in \fI/etc/pelago/vaults.d/<vault>.toml\fR supports configurable fold
 co-location (\fB[colocate]\fR \fBdepth\fR and \fBrules\fR) so spanning categories
 such as \fIseries/\fR distribute across all drives while atomic subtrees such as
 \fIseries/<showname>\fR stay together on a single drive during both live writes
-(\fBcategory.create=mspmfs\fR) and background rebalancing.
+(\fBcategory.create=mspmfs\fR) and background rebalancing. Vaults with
+\fBreplication > 1\fR use a 3-way file-level replication engine backed by
+SQLite \fBreplica_manifest\fR, preserving divergent edits in
+\fI.pelago\-conflicts/\fR and supporting on-demand BLAKE2b bit-rot scrubbing.
 .SH COMMANDS
 .TP
 .B status \fR[\fIvault\fR | \fB\-\-all\fR] [\fB\-\-json\fR]
 Display mount status, active mergerfs branches, split-level settings, per-drive
 free space and unit counts, effective free space (including reclaimable
 \fBreplication = \-1\fR capacity on shared pools), staging warm/pending queues,
-log-silencing state, active transfers, and automatic rebalancer state.
+open conflict alerts from \fBreplica_conflicts\fR (\fBopen_conflicts\fR in
+\fB\-\-json\fR), log-silencing state, active transfers, and automatic rebalancer state.
 .TP
 .B top \fR[\fIvault\fR] [\fB\-p\fR \fIpool\fR] [\fB\-i\fR \fIsec\fR] [\fB\-1\fR|\fB\-\-once\fR|\fB\-\-no\-loop\fR] [\fB\-\-json\fR]
 Launch \fBpelago\-top\fR(1), a single-screen live terminal dashboard showing pool
-drives, effective free space, staging queues, active parallel reconciler
-progress bars/speeds/ETAs from SQLite \fBactive_transfers\fR, and recent log events.
+drives, effective free space, staging queues, open conflict warning badges
+(\fI[N conflict(s)]\fR), active parallel reconciler progress bars/speeds/ETAs
+from SQLite \fBactive_transfers\fR, and recent log events.
 .TP
 .B init \fIvault\fR \fR[\fB\-\-preset\fR \fImedia\fR|\fIlargefile\fR|\fIgeneral\fR] [\fB\-\-pool\fR \fIpool\fR] [\fB\-\-mount\fR \fIpath\fR] [\fB\-\-strategy\fR \fIequal\-free\fR|\fIequal\-used\-pct\fR|\fIequal\-used\fR|\fIpack\fR] [\fB\-\-colocate\-depth\fR \fIN\fR] [\fB\-\-replication\fR \fIN\fR]
 Create \fI/etc/pelago/vaults.d/<vault>.toml\fR from an installed TOML preset. Supports
 \fBbalance_strategy\fR (\fIequal\-free\fR, \fIequal\-used\-pct\fR, \fIequal\-used\fR, \fIpack\fR),
 \fBcache_mode\fR (\fIpartial\fR, \fIoff\fR, \fIfull\fR, \fIauto\-full\fR, \fIper\-process\fR),
 \fBdrop_cache_on_close\fR (\fItrue\fR/\fIfalse\fR), and per-vault \fBreplication\fR (\fI\-1\fR, \fI0\fR, \fI1\fR, \fI2+\fR)
-for unit-level mirroring across distinct drives, automatically translating them
+for file-level 3-way mirroring across distinct drives, automatically translating them
 into underlying mount policies and background reconciliation.
 .TP
 .B setup \fR[\fIvault\fR] [\fB\-\-skip\-fail\-test\fR]
@@ -50,14 +55,57 @@ enable \fBpelago\-pool\-reconcile@\fIpool\fB.timer\fR (for pooled vaults) or
 .TP
 .B rebalance \fR[\fIvault\fR] [\fB\-\-plan\fR | \fB\-\-status\fR | \fB\-\-once\fR | \fB\-\-sync\-dirs\fR | \fB\-\-mirrors\-only\fR [\fB\-\-force\-prune\fR] | \fB\-\-incoming\-size\fR \fIsize\fR] [\fB\-\-json\fR]
 Synchronize spanning directories, consolidate split co-located directory units,
+reconcile \fBreplication > 1\fR vaults via the 3-way file-level engine (union-merging
+split directory writes, healing missing replicas, archiving divergent content or
+type collisions to \fI.pelago\-conflicts/\fR, and pruning verified excess copies),
 equalize free space (using \fBrebalance.priority\fR and \fBrebalance.scope\fR to
 resolve mixed-strategy pools), flush/evict/backfill unified staging tiers, and
 autonomously reap \fBreplication = \-1\fR vaults when \fBreplication >= 1\fR vaults
-lack \fBmin_free_gib\fR headroom or replication/drain space.
+lack \fBmin_free_gib\fR headroom or replication/drain space. All destination
+commits enforce never-clobber semantics (\fBrenameat2(RENAME_NOREPLACE)\fR) with
+conflict-preserving union-merge fallback if a target already exists.
 Pass \fB\-\-mirrors\-only\fR to synchronize configured outbound mirrors incrementally
 outside pool mutation locks, and \fB\-\-force\-prune\fR to override the
 \fBmax_delete_pct\fR fuse for a single pass (never overrides offline\-disk prune protection).
 (Alias: \fBreconcile\fR.)
+.TP
+.B conflicts \fR[\fBlist\fR | \fBshow\fR | \fBrestore\fR | \fBdismiss\fR | \fBprune\fR] [\fIargs\fR]
+Inspect and resolve divergent replica conflicts tracked in SQLite
+\fBreplica_conflicts\fR and preserved under vault-root \fI.pelago\-conflicts/\fR
+directories (never auto-expired):
+.RS
+.TP
+.B list \fR[\fIvault\fR] [\fB\-\-all\fR] [\fB\-\-status\fR \fIopen\fR|\fIresolved\fR|\fIdismissed\fR|\fIall\fR] [\fB\-\-json\fR]
+List recorded conflicts for a vault or across all vaults (defaults to open conflicts).
+.TP
+.B show \fIconflict_id\fR [\fB\-v\fR|\fB\-\-vault\fR \fIvault\fR] [\fB\-\-json\fR]
+Show full winner/loser sizes, timestamps, BLAKE2b digests, archive path, and
+replicated archive disks for \fIconflict_id\fR.
+.TP
+.B restore \fIconflict_id\fR [\fB\-v\fR|\fB\-\-vault\fR \fIvault\fR] [\fB\-\-to\-canonical\fR | \fB\-\-path\fR \fIdest\fR] [\fB\-\-simulate\fR] [\fB\-\-json\fR]
+Restore an archived losing version to the canonical vault path (archiving any
+current canonical copy to \fI.pelago\-conflicts/\fR first and propagating the
+restored file across healthy target replicas) or to \fIdest\fR, marking the
+conflict \fBresolved\fR.
+.TP
+.B dismiss \fIconflict_id\fR|\fB\-\-all\fR [\fB\-v\fR|\fB\-\-vault\fR \fIvault\fR] [\fB\-\-delete\-archive\fR] [\fB\-\-simulate\fR] [\fB\-\-json\fR]
+Mark one or all open conflicts \fBdismissed\fR, optionally removing unreferenced
+\fI.pelago\-conflicts/\fR archive files when \fB\-\-delete\-archive\fR is given.
+.TP
+.B prune \fR[\fB\-v\fR|\fB\-\-vault\fR \fIvault\fR] [\fB\-\-older\-than\fR \fIduration\fR] [\fB\-\-resolved\-only\fR | \fB\-\-all\fR] [\fB\-\-simulate\fR] [\fB\-\-json\fR]
+Prune resolved/dismissed conflict records (or all statuses when \fB\-\-all\fR is
+explicitly specified) along with unreferenced archive files and empty
+\fI.pelago\-conflicts/\fR directories.
+.RE
+.TP
+.B scrub \fR[\fIvault\fR | \fB\-\-all\fR] [\fB\-v\fR|\fB\-\-vault\fR \fIvault\fR] [\fB\-\-repair\fR] [\fB\-\-seed\-missing\fR] [\fB\-\-simulate\fR] [\fB\-\-json\fR]
+Stream\-verify on-disk replicas using BLAKE2b (\fBPOSIX_FADV_DONTNEED\fR) against
+SQLite \fBreplica_manifest\fR digests and peer replicas to detect silent bit-rot,
+missing copies, or unseeded baselines. Pass \fB\-\-repair\fR to archive corrupted
+files into \fI.pelago\-conflicts/\fR and restore from verified healthy peers
+(never guessing when no verified healthy copy exists; returns exit code 2 if
+unrepaired issues remain), and \fB\-\-seed\-missing\fR to backfill missing
+baseline digests for healthy matching replicas.
 .TP
 .B migrate \fR[\fIvault\fR] [\fB\-\-start\-background\fR | \fB\-\-status\fR | \fB\-\-foreground\fR] [\fB\-\-streams\fR \fIN\fR] [\fB\-\-skip\-hooks\fR]
 Drain configured \fBmigration.sources\fR into the vault with native Python verified
@@ -95,7 +143,7 @@ Flush remaining staged units into the vault pool (unless \fB\-\-skip\-flush\fR i
 Manually evict warm staging files after re\-verifying SQLite catalog signatures, \fBF_SETLEASE\fR / \fB/proc\fR open\-writer checks, and live HDD replica counts (refusing to delete any un\-backed, dirty, or open files).
 .TP
 .B pool \fIsubcommand\fR [\fIargs\fR]
-Manage shared physical backing-drive pools in \fI/etc/pelago/pools.d/<pool>.toml\fR (\fBstatus\fR, \fBinit\fR, \fBsetup\fR, \fBhot\-add\fR, \fBhot\-remove\fR, \fBcordon\fR, \fBuncordon\fR, \fBdrain\fR, \fBremove\-disk\fR, \fBreconcile\fR, \fBstage\-add\fR, \fBstage\-remove\fR, \fBmirror\-add\fR, \fBmirror\-remove\fR, \fBimport\fR). \fBpelago pool reconcile\fR executes one priority-ordered pass across all member vaults using a single shared \fBPoolSnapshot\fR and pool lock. Pool\-wide staging (\fB[[staging]]\fR) applies by default to \fBreplication <= 1\fR vaults (\fBuse_pool_staging = "auto"\fR) and is opt\-in for \fBreplication > 1\fR vaults. Pool\-wide mirrors (\fB[[mirrors]]\fR) apply by default to \fBreplication >= 1\fR vaults (\fBuse_pool_mirror = "auto"\fR) and sync each vault into \fI<path>/<branch_subdir>\fR.
+Manage shared physical backing-drive pools in \fI/etc/pelago/pools.d/<pool>.toml\fR (\fBstatus\fR, \fBinit\fR, \fBsetup\fR, \fBhot\-add\fR, \fBhot\-remove\fR, \fBcordon\fR, \fBuncordon\fR, \fBdrain\fR, \fBremove\-disk\fR, \fBreconcile\fR, \fBstage\-add\fR, \fBstage\-remove\fR, \fBmirror\-add\fR, \fBmirror\-remove\fR, \fBimport\fR). \fBpelago pool reconcile\fR executes one priority-ordered pass across all member vaults using a single shared \fBPoolSnapshot\fR and pool lock. Pool\-wide staging (\fB[[staging]]\fR) applies by default to \fBreplication <= 1\fR vaults (\fBuse_pool_staging = "auto"\fR) and is opt\-in for \fBreplication > 1\fR vaults. Pool\-wide mirrors (\fB[[mirrors]]\fR) apply by default to \fBreplication >= 1\fR vaults (\fBuse_pool_mirror = "auto"\fR) and sync each vault into \fI<path>/<branch_subdir>\fR. \fBpelago pool status\fR also surfaces aggregate \fBopen_conflicts\fR across member vaults.
 .TP
 .B config migrate \fR[\fB\-\-all\fR | \fIpath\fR...] [\fB\-\-dry\-run\fR] [\fB\-\-quiet\fR] [\fB\-\-overwrite\fR] [\fB\-\-json\fR]
 Inertly convert legacy 0.5.x Bash \fI.conf\fR pool and vault configurations into \fI.toml\fR files without executing shell code, retaining originals as \fI*.conf.bak\fR.
@@ -108,7 +156,55 @@ applicable.
 .TP
 .B \-\-json
 Emit structured JSON output on supported commands (\fBstatus\fR, \fBpool status\fR,
-\fBpool reconcile\fR, \fBrebalance \-\-plan\fR, \fBconfig migrate\fR, and \fBtop \-\-once\fR).
+\fBpool reconcile\fR, \fBrebalance \-\-plan\fR, \fBconflicts\fR, \fBscrub\fR,
+\fBconfig migrate\fR, and \fBtop \-\-once\fR).
+.SH REPLICA CONSISTENCY AND CONFLICT HANDLING
+For \fBreplication > 1\fR vaults, \fBpelago\fR tracks the last-synced state of
+replicated files and symlinks in the SQLite \fBreplica_manifest\fR table
+(schema version 2) and reconciles each entry individually:
+.TP
+.B 3-way reconciliation
+Fast metadata comparison (\fIsize_bytes\fR, \fImtime_ns\fR) avoids hashing
+unchanged replicas during periodic passes and bootstraps existing \fI0.6.0\fR
+vaults cleanly. When metadata differs across branches, \fBpelago\fR computes
+BLAKE2b digests on divergent entries: identical digests converge \fImtime_ns\fR
+with zero conflict, single-sided edits fast-forward cleanly against
+\fBreplica_manifest\fR, and unmatched files unique to one branch union-merge
+rather than deleting pre-existing data.
+.TP
+.B Conflict preservation
+True divergent edits and file/directory/symlink type collisions retain the
+newest entry (\fImtime_ns\fR, tie-broken by largest \fIsize_bytes\fR then
+lexicographical disk name) at the canonical path across target replicas and
+archive every losing copy atomically into vault-root
+\fI.pelago\-conflicts/<YYYYMMDD\-HHMMSS>\-<tok>/<disk>/<rel_path>\fR,
+replicated across up to \fBtarget_replicas\fR healthy drives and recorded in
+\fBreplica_conflicts\fR (never auto-expired). Open conflicts are surfaced in
+\fBpelago status\fR, \fBpelago pool status\fR, \fBpelago rebalance \-\-plan\fR,
+and \fBpelago\-top\fR(1).
+.TP
+.B Healing over auto-delete
+Because \fBmergerfs\fR uses \fBcategory.action=epall\fR, deletes through the
+vault mount remove entries from all online branches atomically. A missing copy
+on a subset of branches is treated as replica loss and healed from surviving
+copies; \fBreplica_manifest\fR rows are pruned only when the path is absent from
+all scanned online branches.
+.TP
+.B Per-file exclusions & open-writer safety
+Under \fBreplication > 1\fR, \fBcolocate.exclude_glob\fR (such as \fI*.tmp\fR)
+never hides parent directory units from scanning; excluded files and active
+writers detected via \fBF_SETLEASE\fR / \fI/proc\fR are skipped individually per
+file. Single-copy (\fBreplication == 1\fR) moves and consolidation keep global
+all-branch exclusion checks before relocating directory units.
+.TP
+.B Never-clobber commits & staged small-file batching
+Staged directory commits default to \fBrenameat2(RENAME_NOREPLACE)\fR and check
+on-disk destination existence in planning and execution across \fBEQUALIZE\fR,
+\fBDRAIN\fR, \fBCONSOLIDATE\fR, \fBREPLICATE\fR, and \fBMIGRATE\fR, falling back
+to conflict-preserving union-merge if a destination already exists. Staged
+tree copies defer per-file \fBfdatasync\fR/parent \fBfsync\fR until bottom-up
+directory \fBfsync\fR prior to atomic commit while retaining 64 MiB
+\fBPOSIX_FADV_DONTNEED\fR + \fBfdatasync\fR flushing windows for large files.
 .SH CONFIGURATION PERSISTENCE
 Persistent membership and state commands (\fBinit\fR, \fBpool init\fR,
 \fBpool import\fR, \fBpool cordon\fR, \fBpool uncordon\fR, \fBpool drain\fR,
@@ -131,7 +227,7 @@ Shared physical drive pool TOML configuration files.
 Built-in and auxiliary workload TOML presets.
 .TP
 .I /var/lib/pelago/vaults/*.db\fR, \fI/var/lib/pelago/pools/*.db
-SQLite state databases (staging catalog, mirror sync state, log silence, active transfers, reap events).
+SQLite state databases (schema v2 on vaults: \fBreplica_manifest\fR, \fBreplica_conflicts\fR, \fBstaging_catalog\fR, \fBmirror_state\fR, \fBlog_silence\fR, \fBactive_transfers\fR; \fBreap_events\fR on pools).
 .TP
 .I /var/log/pelago/*.log
 Per-vault reconciler and migration logs.

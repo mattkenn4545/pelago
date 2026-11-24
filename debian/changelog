@@ -1,3 +1,29 @@
+pelago (0.7.0) unstable; urgency=medium
+
+  * Replace whole-directory replica mirroring with a file-level 3-way
+    reconciliation engine backed by SQLite replica_manifest (schema v2),
+    union-merging split mergerfs writes, converging identical-BLAKE2b mtime
+    drift without conflict, and healing partial replica loss instead of
+    deleting surviving copies.
+  * Preserve divergent file content and file-vs-dir/symlink type collisions
+    inside replicated vault-root .pelago-conflicts/ archives tracked in
+    replica_conflicts, and add 'pelago conflicts' (list, show, restore,
+    dismiss, prune) plus open conflict badges in 'pelago status',
+    'pelago pool status', and 'pelago-top'.
+  * Add on-demand BLAKE2b bit-rot verification and repair via 'pelago scrub
+    [<vault> | --all] [--repair] [--seed-missing] [--json]'.
+  * Enforce never-clobber destination commit invariants using
+    renameat2(RENAME_NOREPLACE) with conflict-preserving union-merge fallback
+    across rebalance, drain, consolidation, replication, and migration paths.
+  * Keep REPLICATION > 1 directory units visible when exclude_glob matches
+    nested files, applying exclude_glob and F_SETLEASE open-writer checks
+    per file rather than hiding entire parent directories.
+  * Optimize staged tree small-file copy throughput by deferring per-file
+    fdatasync/parent fsync until bottom-up directory fsync before atomic
+    commit while retaining 64 MiB POSIX_FADV_DONTNEED + fdatasync windows.
+
+ -- Matthew Kennedy <mattkenn4545@gmail.com>  Mon, 23 Nov 2026 20:20:18 -0800
+
 pelago (0.6.0) trixie; urgency=medium
 
   * Rewrite core runtime in modular standard-library Python 3.11+ while

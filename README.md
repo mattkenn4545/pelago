@@ -1,6 +1,6 @@
 # pelago
 
-[![Version](https://img.shields.io/badge/version-0.6.0-blue.svg)](debian/changelog)
+[![Version](https://img.shields.io/badge/version-0.7.0-blue.svg)](debian/changelog)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Debian%20%2F%20Ubuntu-red.svg)](debian/control)
 [![Built With](https://img.shields.io/badge/stack-Python%203.11%2B%20%E2%80%A2%20ext4%20%E2%80%A2%20mergerfs%20%E2%80%A2%20systemd-informational.svg)](#architecture)
@@ -22,12 +22,14 @@ Losing any single physical drive loses **only** the data stored on that drive wh
   - [Split-Level Co-Location (`[colocate]`)](#split-level-co-location-colocate)
   - [Balancing Strategies (`balance_strategy`)](#balancing-strategies-balance_strategy)
   - [Per-Vault Replication (`replication`)](#per-vault-replication-replication)
+  - [3-Way Replica Consistency & Conflict Handling](#3-way-replica-consistency--conflict-handling)
+  - [Bit-Rot Scrubbing (`scrub`)](#bit-rot-scrubbing-scrub)
   - [Safe Disk Lifecycle (`cordon`, `drain`, `remove-disk`)](#safe-disk-lifecycle-cordon-drain-remove-disk)
   - [Phased Migration with External `=RO` Branches](#phased-migration-with-external-ro-branches)
 - [Preview Changes Safely with `--simulate` & `--json`](#preview-changes-safely-with---simulate--json)
 - [Command Reference](#command-reference)
 - [Workload Presets](#workload-presets)
-- [Upgrading from `0.5.5` (`.conf` to `.toml`)](#upgrading-from-055-conf-to-toml)
+- [Upgrading from `0.6.0` & `0.5.5`](#upgrading-from-100--055)
 - [Packages & Building from Source](#packages--building-from-source)
 - [Documentation & Project Links](#documentation--project-links)
 - [Legacy `chia-plot-vault` Upgrade & Purge](#legacy-chia-plot-vault-upgrade--purge)
@@ -47,7 +49,7 @@ Home labs and bulk-storage servers often face an awkward trade-off:
 - **Mixed-size JBOD native**: Combine any drive capacities without parity tax or rebuild storms.
 - **Workload isolation on shared disks**: Run a `replication = 2` photo vault, a `replication = 1` media vault, and a `replication = -1` ephemeral scratch/plot vault on the **same** physical drives.
 - **Folder-aware placement & rebalancing**: Keep `series/` spanning all drives while guaranteeing each `series/<showname>/` stays intact on one drive.
-- **Zero third-party Python or legacy CLI bloat**: Native Python 3.11+ syscalls (`os.getxattr`/`setxattr`, `renameat2`, `F_SETLEASE`, `POSIX_FADV_DONTNEED`, inline BLAKE2b verification, SQLite state under `/var/lib/pelago/`, and `systemd-run` migration) eliminate `attr`, `rsync`, and `screen` runtime dependencies.
+- **Zero third-party Python or legacy CLI bloat**: Native Python 3.11+ syscalls (`os.getxattr`/`setxattr`, `renameat2(RENAME_NOREPLACE)`, `F_SETLEASE`, `POSIX_FADV_DONTNEED`, inline BLAKE2b verification, SQLite state under `/var/lib/pelago/`, and `systemd-run` migration) eliminate `attr`, `rsync`, and `screen` runtime dependencies.
 - **Predictable operations**: Preview any action—including exact unit moves, projected per-drive free space, and machine-readable `--json` plans—with `--simulate` (`--dry-run`) before changing anything.
 
 ---
@@ -59,11 +61,13 @@ Home labs and bulk-storage servers often face an awkward trade-off:
 - **Shared Backing-Drive Pools (`pool`)**: Mount physical drives once under `/mnt/<pool>-disks/diskXX` and bind multiple vaults via `branch_subdir`.
 - **Priority-Ordered Pool Reconciliation (`pelago-pool-reconcile@<pool>.timer`)**: Runs one prioritized `pelago pool reconcile <pool>` pass across member vaults with a single shared `PoolSnapshot`, eliminating lock contention (`pelago-reconcile@<vault>.timer` remains available for standalone vaults).
 - **Unified Parallel Staging & `F_SETLEASE` Guard**: Parallel spindle-aware write-through staging with warm TTL retention, SQLite `staging_catalog`, hysteresis eviction, Stage 4 mtime backfill, and kernel `F_SETLEASE` open-writer protection.
-- **Per-Vault Replication (`replication = -1|0|1|2+`)**: Choose `-1` (ephemeral & autonomously reapable), `0` (ephemeral, skip drain), `1` (single copy), or `2+` (unit-level mirroring with file-level incremental stale replica sync).
+- **Per-Vault 3-Way Replication (`replication = -1|0|1|2+`)**: Choose `-1` (ephemeral & autonomously reapable), `0` (ephemeral, skip drain), `1` (single copy), or `2+` (file-level 3-way reconciliation via SQLite `replica_manifest`, union-merging split `mergerfs` directory writes, healing missing copies, preserving divergent edits/type collisions in replicated `.pelago-conflicts/` archives, and enforcing per-file `exclude_glob` + `F_SETLEASE` guards).
+- **Never-Clobber Destination Commits & Staged Small-File Acceleration**: Destination commits default to `renameat2(RENAME_NOREPLACE)` with conflict-preserving union-merge fallback across equalize, drain, consolidation, replication, and migration paths; staged tree copies batch small-file `fsync` barriers until bottom-up directory `fsync` before atomic commit.
+- **Bit-Rot Scrubbing & Conflict Lifecycle (`scrub`, `conflicts`)**: Stream-verify on-disk replicas against `replica_manifest` BLAKE2b digests and peer replicas (`pelago scrub --repair` / `--seed-missing`), and inspect, restore, dismiss, or prune preserved conflicts via `pelago conflicts`.
 - **Live Hotplug & Disk Lifecycle**: `hot-add`, `hot-remove`, `cordon` (`=NC`), `uncordon` (`=RW`), `drain` (`=RO`), and non-blocking `remove-disk` orchestrated safely with reversible `seteuid`/`setegid` privilege transitions.
 - **Zero-Downtime Migration & Read-Only Seed Paths**: Drain legacy paths via `pelago migrate` (`systemd-run` transient units, live `pelago-top` progress/ETA, and `post-drain.d` hooks) or attach read-only directories via `pelago seed-add`.
 - **Incremental Outbound Mirrors**: File-level incremental `mirror`, `additive`, and `archive` syncs outside pool mutation locks with `.pelago-mirror-id` sentinels, non-root mount verification, and `max_delete_pct` / offline-disk prune protection.
-- **Live TUI & JSON Observability**: Direct-ANSI `pelago-top` (`<0.2%` CPU via `/proc/diskstats` and SQLite `active_transfers`) plus `--json` output across `status`, `pool status`, `pool reconcile`, `rebalance --plan`, `config migrate`, and `top --once`.
+- **Live TUI & JSON Observability**: Direct-ANSI `pelago-top` (`<0.2%` CPU via `/proc/diskstats` and SQLite `active_transfers`) with open conflict badges (`[N conflict(s)]` / `open_conflicts`) surfaced in `pelago-top`, `pelago status`, `pelago pool status`, and `pelago rebalance --plan`, plus `--json` output across `status`, `pool status`, `pool reconcile`, `rebalance --plan`, `conflicts`, `scrub`, `config migrate`, and `top --once`.
 - **Debian-Native & Upgrade-Safe**: Built as `Architecture: all`, `lintian`-clean `.deb` packages (`Rules-Requires-Root: no`) that preserve active mounts and running services across package upgrades.
 
 ---
@@ -153,7 +157,7 @@ exclude_glob = ["*.tmp"]
 ```
 
 - **At write time**: `pelago` mirrors spanning directories (`depth < target_depth`, e.g., `series/`, `movies/`) across all active `RW` branches and translates `balance_strategy`, `cache_mode`, `drop_cache_on_close`, `min_free_gib`, and co-location depth into `mergerfs` mount options (`category.create=mspmfs` for `equal-free`, `msppfrd` for `equal-used-pct`, `ff` when staging is active, etc.).
-- **At rebalance & migration time**: Directories shallower than the target depth are never moved as a block; directories at the target depth (`series/<showname>`) are transferred with native chunked Python I/O, inline BLAKE2b checksum verification (`verify_checksum = true`), `POSIX_FADV_DONTNEED`, and `renameat2(RENAME_EXCHANGE)` atomic swaps. Any split unit is consolidated back onto a single drive.
+- **At rebalance & migration time**: Directories shallower than the target depth are never moved as a block; directories at the target depth (`series/<showname>`) are transferred with native chunked Python I/O, inline BLAKE2b checksum verification (`verify_checksum = true`), `POSIX_FADV_DONTNEED`, staged tree small-file `fsync` batching, and never-clobber destination commits (`renameat2(RENAME_NOREPLACE)`, falling back to conflict-preserving union-merge with `.pelago-conflicts/` archival if a destination already exists). Any split unit is consolidated back onto a single drive.
 
 ### Balancing Strategies (`balance_strategy`)
 
@@ -171,9 +175,40 @@ exclude_glob = ["*.tmp"]
 | `replication = -1` | Ephemeral & **autonomously reapable** (default for `chia-plots`); skipped on `drain`, and oldest units can be reaped when `replication >= 1` vaults fall below `min_free_gib` or lack replication/drain space |
 | `replication = 0` | Ephemeral / expendable data; skipped during `pool drain` / `remove-disk` evacuation, never reaped for space |
 | `replication = 1` | Default single-copy JBOD storage; moves units off draining drives to healthy `RW` drives |
-| `replication = N` (`>= 2`) | Maintains `N` copies of each atomic unit on distinct drives, repairing stale replicas via file-level incremental sync and pruning excess `RW` copies |
+| `replication = N` (`>= 2`) | Maintains `N` file-level replicas across distinct healthy drives via SQLite `replica_manifest`, union-merging split directory writes, healing missing copies, archiving divergent edits in `.pelago-conflicts/`, and pruning verified excess `RW` copies |
 
 When vaults on the same `pool` use different `balance_strategy` values, **`rebalance.priority`** (default `50`; `20` for `chia-plots`) elects the pool's primary strategy owner, while **`rebalance.scope`** (`auto` \| `pool` \| `vault` \| `yield`) prevents tug-of-war: conflicting usage-based vaults (`equal-used`, `equal-used-pct`) automatically switch to `vault` scope (equalizing only their own bytes), and conflicting `equal-free` vaults `yield` background equalization while keeping their write-time `mergerfs` policy.
+
+### 3-Way Replica Consistency & Conflict Handling
+
+For `replication > 1` vaults, Pelago tracks the last-synced state of every replicated file and symlink inside `/var/lib/pelago/vaults/<vault>.db` (`replica_manifest`, schema v2) so split writes under `mergerfs` (`category.create=mspmfs` / `mfs`, `category.action=epall`) never trigger blind whole-directory overwrites:
+
+- **3-Way Reconciliation & Bootstrap**: Periodic passes compare `(size_bytes, mtime_ns)` cleanly without hashing unchanged files (and bootstrap existing `0.6.0` vaults seamlessly). When branches diverge, Pelago streams BLAKE2b digests only on divergent paths: identical digests converge `mtime_ns` with zero conflict, single-sided edits vs. `replica_manifest` fast-forward cleanly, and unique files in pre-existing directories union-merge across replicas.
+- **Healing Over Auto-Delete**: Normal deletes through `/mnt/<vault>` (`category.action=epall`) remove files across all online branches atomically. If a file disappears from only a subset of online branches (drive replacement, interrupted write, or `fsck` loss), Pelago treats it as replica loss and heals from surviving healthy copies—pruning `replica_manifest` only when absent from all scanned online branches.
+- **Per-File `exclude_glob` & `F_SETLEASE` Guards**: Under `replication > 1`, `exclude_glob` patterns (e.g., `*.tmp`) never hide parent directory units from scanning; matching files and active open writers (`F_SETLEASE` + `/proc`) are skipped individually per file instead of skipping or overwriting an entire directory. Single-copy (`replication == 1`) vaults retain global all-branch exclusion before moving or consolidating directory units.
+- **Never-Clobber Destination Commits**: `_commit_staged_dir()` defaults to `renameat2(RENAME_NOREPLACE)`, and both planning and execution check on-disk existence before choosing destinations across `EQUALIZE`, `DRAIN`, `CONSOLIDATE`, `REPLICATE`, and `MIGRATE`—falling back to conflict-preserving union-merge whenever a destination already exists.
+- **`.pelago-conflicts/` Preservation & `pelago conflicts`**: On true content divergence or file/dir/symlink type collisions, Pelago retains the newest version (`mtime_ns`, tie-broken by largest `size_bytes`, then lexicographical disk name) at the canonical path across target replicas and archives every losing copy atomically into vault-root `.pelago-conflicts/<YYYYMMDD-HHMMSS>-<tok>/<disk>/<rel_path>` (replicated across up to `target_replicas` healthy drives and recorded in `replica_conflicts`). Conflict archives have **no automatic expiration**, and unresolved counts appear as warning badges in `pelago status`, `pelago pool status`, `pelago rebalance --plan`, and `pelago-top` (`open_conflicts` in `--json`):
+
+```bash
+pelago conflicts list --all                         # list open conflicts across vaults
+pelago conflicts show <conflict_id> -v images       # inspect winner/loser metadata & BLAKE2b hashes
+pelago conflicts restore <conflict_id> -v images --to-canonical   # restore losing copy (archives winner first)
+pelago conflicts restore <conflict_id> -v images --path /tmp/copy # restore to a separate path
+pelago conflicts dismiss <conflict_id> -v images --delete-archive # dismiss & delete archive files
+pelago conflicts prune -v images --older-than 30d --resolved-only # prune resolved/dismissed records
+```
+
+### Bit-Rot Scrubbing (`scrub`)
+
+Run on-demand BLAKE2b bit-rot verification against `replica_manifest` and peer replicas without polluting the page cache (`POSIX_FADV_DONTNEED`):
+
+```bash
+pelago scrub images                                 # verify all manifested replicas (exit 2 if issues remain)
+pelago scrub --all --repair                         # archive corrupt copies to .pelago-conflicts/ & heal from verified peers
+pelago scrub images --seed-missing                  # backfill missing baseline BLAKE2b digests for healthy matching replicas
+```
+
+With `--repair`, Pelago archives corrupted replicas into `.pelago-conflicts/` and restores from verified healthy peers; if no verified healthy copy exists, it records a conflict alert rather than guessing destructively.
 
 ### Safe Disk Lifecycle (`cordon`, `drain`, `remove-disk`)
 
@@ -219,12 +254,14 @@ $ pelago rebalance media --plan --json
 
 | Command | Description |
 | :--- | :--- |
-| `pelago status [<vault> \| --all] [--json]` | Show mount state, branches, free space, unit counts, staging queues, active transfers, and reconcile timer status |
-| `pelago top [<vault>] [-p <pool>] [-i <sec>] [--once] [--json]` | Launch `pelago-top` live terminal dashboard (or single-shot text/JSON snapshot) |
+| `pelago status [<vault> \| --all] [--json]` | Show mount state, branches, free space, unit counts, staging queues, open conflict alerts (`open_conflicts`), active transfers, and reconcile timer status |
+| `pelago top [<vault>] [-p <pool>] [-i <sec>] [--once] [--json]` | Launch `pelago-top` live terminal dashboard with open conflict badges (or single-shot text/JSON snapshot) |
 | `pelago presets` | List available workload presets |
 | `pelago init <vault> [options]` | Create vault `.toml` config (`--preset`, `--pool`, `--strategy`, `--colocate-depth`, `--replication`, `--mount`, `--user`) |
 | `pelago setup [<vault>]` | Partition/format unlabeled disks, render systemd mounts, sync live xattrs, and enable `pelago-pool-reconcile@.timer` / `pelago-reconcile@.timer` |
-| `pelago rebalance [<vault>] [--plan \| --status \| --once \| --sync-dirs \| --mirrors-only [--force-prune]] [--json]` | Inspect imbalance, run reconciliation, or sync outbound mirrors incrementally without pool locks (alias: `reconcile`) |
+| `pelago rebalance [<vault>] [--plan \| --status \| --once \| --sync-dirs \| --mirrors-only [--force-prune]] [--json]` | Inspect imbalance, run 3-way reconciliation/equalization, or sync outbound mirrors incrementally without pool locks (alias: `reconcile`) |
+| `pelago conflicts [list\|show\|restore\|dismiss\|prune] [options]` | Inspect, restore, dismiss, or prune preserved `.pelago-conflicts/` replica conflicts (`--json`, `--simulate`) |
+| `pelago scrub [<vault> \| --all] [--repair] [--seed-missing] [--json]` | Stream-verify on-disk replicas with BLAKE2b against `replica_manifest`, heal bit-rot from healthy peers (`--repair`), and backfill digests (`--seed-missing`) |
 | `pelago migrate [<vault>] [--start-background \| --status \| --foreground]` | Drain `migration.sources` into the vault via `systemd-run` (`pelago-migrate-<vault>`) and run `post-drain.d` hooks |
 | `pelago hot-add [<vault>] <diskXX>` | Mount and live-attach a drive branch to mergerfs |
 | `pelago hot-remove [<vault>] <diskXX>` | Live-detach and unmount a drive (preserving shared pool mounts still used by sibling vaults) |
@@ -236,7 +273,7 @@ $ pelago rebalance media --plan --json
 | `pelago stage-remove [<vault>] <path> [--skip-flush]` | Flush staged units into the vault pool and detach staging |
 | `pelago stage-evict [<vault>] [--all \| --older-than <dur> \| --target-free <size>]` | Safely evict verified backed warm files from staging (`F_SETLEASE` open-writer + live HDD checks) |
 | `pelago config migrate [--all \| <path>...] [--dry-run] [--quiet] [--overwrite] [--json]` | Inertly convert legacy 0.5.x Bash `.conf` files into `.toml` (`*.conf.bak` retained) |
-| `pelago pool status [<pool> \| --all] [--json]` | Show pool disk health, slot states (`normal`, `cordoned`, `drained`, `removing`), and member vaults |
+| `pelago pool status [<pool> \| --all] [--json]` | Show pool disk health, slot states (`normal`, `cordoned`, `drained`, `removing`), member vaults, and open conflict totals (`open_conflicts`) |
 | `pelago pool init <pool>` | Create a shared pool configuration in `/etc/pelago/pools.d/<pool>.toml` |
 | `pelago pool setup <pool>` | Partition, format, and mount all physical disks in a pool |
 | `pelago pool reconcile [<pool>] [--plan] [--force-prune] [--json]` | Run priority-ordered reconciliation across all member vaults using a single shared `PoolSnapshot` |
@@ -287,9 +324,10 @@ Installed under `/usr/share/pelago/presets/`:
 
 ---
 
-## Upgrading from `0.5.5` (`.conf` to `.toml`)
+## Upgrading from `0.6.0` & `0.5.5`
 
-Upgrading `pelago` (`0.5.5` → `0.6.0`) automatically converts `/etc/pelago/pools.d/*.conf` and `/etc/pelago/vaults.d/*.conf` to `*.toml` (preserving originals as `*.conf.bak`), migrates shared-pool `pelago-reconcile@<vault>.timer` units to `pelago-pool-reconcile@<pool>.timer` without stopping active mounts or running services, and auto-imports legacy state/logs into `/var/lib/pelago/` SQLite databases on first run. To preview conversion ahead of time:
+- **From `0.6.0` → `0.7.0`**: Existing vault SQLite databases under `/var/lib/pelago/vaults/*.db` (`schema_version = 1`) auto-migrate idempotently to `schema_version = 2` (`replica_manifest` and `replica_conflicts`) on first run. On first `0.7.0` reconciliation, matching replicas populate `replica_manifest` without blind re-copying; run `pelago scrub <vault> --seed-missing` afterward if you want to backfill baseline BLAKE2b digests across all existing replicated files.
+- **From `0.5.5` (`.conf` to `.toml`)**: Upgrading automatically converts `/etc/pelago/pools.d/*.conf` and `/etc/pelago/vaults.d/*.conf` to `*.toml` (preserving originals as `*.conf.bak`), migrates shared-pool `pelago-reconcile@<vault>.timer` units to `pelago-pool-reconcile@<pool>.timer` without stopping active mounts or running services, and auto-imports legacy state/logs into `/var/lib/pelago/` SQLite databases on first run. To preview conversion ahead of time:
 
 ```bash
 pelago config migrate --all --dry-run

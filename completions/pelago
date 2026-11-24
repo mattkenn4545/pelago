@@ -4,7 +4,7 @@ _pelago() {
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
 
-  local subcommands="status top init setup rebalance reconcile migrate hot-add hot-remove seed-add seed-remove branch-add branch-remove mirror-add mirror-remove stage-add stage-remove stage-evict pool config presets help"
+  local subcommands="status top init setup rebalance reconcile migrate hot-add hot-remove seed-add seed-remove branch-add branch-remove mirror-add mirror-remove stage-add stage-remove stage-evict conflicts scrub pool config presets help"
   local vaults=""
   if [[ -d /etc/pelago/vaults.d ]]; then
     vaults="$(find /etc/pelago/vaults.d -maxdepth 1 -type f -name '*.toml' -printf '%f\n' 2>/dev/null | sed 's/\.toml$//' | tr '\n' ' ')"
@@ -45,7 +45,7 @@ _pelago() {
 
   for (( i = 1; i < COMP_CWORD; i++ )); do
     case "${COMP_WORDS[i]}" in
-      status|top|init|setup|rebalance|reconcile|migrate|hot-add|hot-remove|seed-add|seed-remove|branch-add|branch-remove|mirror-add|mirror-remove|stage-add|stage-remove|stage-evict|pool|config|presets|help)
+      status|top|init|setup|rebalance|reconcile|migrate|hot-add|hot-remove|seed-add|seed-remove|branch-add|branch-remove|mirror-add|mirror-remove|stage-add|stage-remove|stage-evict|conflicts|scrub|pool|config|presets|help)
         subcmd="${COMP_WORDS[i]}"
         break
         ;;
@@ -54,6 +54,16 @@ _pelago() {
 
   if [[ -z "${subcmd}" ]]; then
     mapfile -t COMPREPLY < <(compgen -W "${subcommands} -v --vault --simulate --dry-run --json -V --version -h --help" -- "${cur}")
+    return 0
+  fi
+
+  if [[ "${prev}" == "--status" && "${subcmd}" == "conflicts" ]]; then
+    mapfile -t COMPREPLY < <(compgen -W "open resolved dismissed all" -- "${cur}")
+    return 0
+  fi
+
+  if [[ "${prev}" == "--path" && "${subcmd}" == "conflicts" ]]; then
+    mapfile -t COMPREPLY < <(compgen -f -- "${cur}")
     return 0
   fi
 
@@ -91,6 +101,40 @@ _pelago() {
       ;;
     stage-evict)
       mapfile -t COMPREPLY < <(compgen -W "${vaults} --vault --all --older-than --target-free --force --dry-run --simulate --help" -- "${cur}")
+      ;;
+    conflicts)
+      local conflict_act="" j
+      for (( j = 1; j < COMP_CWORD; j++ )); do
+        case "${COMP_WORDS[j]}" in
+          list|show|restore|dismiss|prune)
+            conflict_act="${COMP_WORDS[j]}"
+            break
+            ;;
+        esac
+      done
+      case "${conflict_act}" in
+        list)
+          mapfile -t COMPREPLY < <(compgen -W "${vaults} -v --vault --all --status --json -h --help" -- "${cur}")
+          ;;
+        show)
+          mapfile -t COMPREPLY < <(compgen -W "-v --vault --json -h --help" -- "${cur}")
+          ;;
+        restore)
+          mapfile -t COMPREPLY < <(compgen -W "-v --vault --to-canonical --path --simulate --dry-run --json -h --help" -- "${cur}")
+          ;;
+        dismiss)
+          mapfile -t COMPREPLY < <(compgen -W "-v --vault --all --delete-archive --simulate --dry-run --json -h --help" -- "${cur}")
+          ;;
+        prune)
+          mapfile -t COMPREPLY < <(compgen -W "${vaults} -v --vault --older-than --resolved-only --all --simulate --dry-run --json -h --help" -- "${cur}")
+          ;;
+        *)
+          mapfile -t COMPREPLY < <(compgen -W "list show restore dismiss prune ${vaults} -v --vault --all --status --json -h --help" -- "${cur}")
+          ;;
+      esac
+      ;;
+    scrub)
+      mapfile -t COMPREPLY < <(compgen -W "${vaults} -v --vault --all --repair --seed-missing --simulate --dry-run --json -h --help" -- "${cur}")
       ;;
     hot-add|hot-remove)
       local disks=""
