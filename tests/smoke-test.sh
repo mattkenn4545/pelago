@@ -2772,6 +2772,255 @@ PY
 
 unset PELAGO_TEST_MODE
 
+echo "=== 8s. Pelago 1.1.0 replica consistency, 17:17:45 reproducer, 3-way fast-forward, conflicts lifecycle & scrub ==="
+s8_root="${tmpdir}/s8"
+s8_d1="${s8_root}/disks/disk01/images"
+s8_d2="${s8_root}/disks/disk02/images"
+mkdir -p "${s8_d1}" "${s8_d2}" "${s8_root}/mnt/s8_img"
+
+cat > "${PELAGO_POOL_DIR}/s8_pool.toml" <<EOF
+name = "s8_pool"
+disk_mount_base = "${s8_root}/disks"
+disk_label_prefix = "s8-"
+ext4_mkfs_args = ["-m", "0"]
+
+[[disks]]
+slot = "01"
+device = "/dev/disk/by-id/ata-S81"
+state = "normal"
+
+[[disks]]
+slot = "02"
+device = "/dev/disk/by-id/ata-S82"
+state = "normal"
+EOF
+
+"${PELAGO}" init s8_img --preset general --pool s8_pool --mount "${s8_root}/mnt/s8_img" --colocate-depth 1 --replication 2 >/dev/null
+toml_set "${PELAGO_CONF_DIR}/s8_img.toml" "" "branch_subdir" '"images"'
+toml_set "${PELAGO_CONF_DIR}/s8_img.toml" "colocate" "exclude_glob" '["*.tmp"]'
+toml_set "${PELAGO_CONF_DIR}/s8_img.toml" "storage" "min_free_bytes" "100"
+toml_set "${PELAGO_CONF_DIR}/s8_img.toml" "rebalance" "threshold_bytes" "10"
+
+printf '1000000 100000\n' > "${s8_d1}/.pelago-test-df"
+printf '1000000 100000\n' > "${s8_d2}/.pelago-test-df"
+
+export PELAGO_TEST_MODE=1
+export PELAGO_TEST_AUTO_BRANCHES=1
+S8_T0=1700000000
+
+# (a) Exact 17:17:45 excluded-file collision reproducer
+mkdir -p "${s8_d1}/Important" "${s8_d2}/Important/legacy" "${s8_d2}/Important/sub"
+printf 'partial-d1-note\n' > "${s8_d1}/Important/note.txt"
+printf 'crystal-payload-from-d2-larger\n' > "${s8_d2}/Important/unique_crystal.dat"
+printf 'word-lock-temp\n' > "${s8_d2}/Important/legacy/~WRL1471.tmp"
+printf 'deep-nested-from-d2\n' > "${s8_d2}/Important/sub/deep.txt"
+touch -d "@$((S8_T0 + 5))" "${s8_d1}/Important/note.txt"
+touch -d "@${S8_T0}" \
+  "${s8_d2}/Important/unique_crystal.dat" \
+  "${s8_d2}/Important/legacy/~WRL1471.tmp" \
+  "${s8_d2}/Important/sub/deep.txt"
+
+PELAGO_TEST_NOW=$((S8_T0 + 10)) "${PELAGO}" rebalance s8_img --once >/dev/null
+
+# Zero files deleted on disk02; ~WRL1471.tmp untouched ONLY on disk02; non-excluded union-merged to BOTH disks
+assert_exists "${s8_d1}/Important/note.txt"
+assert_exists "${s8_d2}/Important/note.txt"
+assert_exists "${s8_d1}/Important/unique_crystal.dat"
+assert_exists "${s8_d2}/Important/unique_crystal.dat"
+assert_exists "${s8_d1}/Important/sub/deep.txt"
+assert_exists "${s8_d2}/Important/sub/deep.txt"
+assert_exists "${s8_d2}/Important/legacy/~WRL1471.tmp"
+assert_not_exists "${s8_d1}/Important/legacy/~WRL1471.tmp"
+cmp -s "${s8_d1}/Important/note.txt" "${s8_d2}/Important/note.txt" || fail "8s(a) note.txt mismatch across replicas"
+cmp -s "${s8_d1}/Important/unique_crystal.dat" "${s8_d2}/Important/unique_crystal.dat" || fail "8s(a) unique_crystal.dat mismatch across replicas"
+cmp -s "${s8_d1}/Important/sub/deep.txt" "${s8_d2}/Important/sub/deep.txt" || fail "8s(a) deep.txt mismatch across replicas"
+[[ "$(cat "${s8_d2}/Important/legacy/~WRL1471.tmp")" == "word-lock-temp" ]] || fail "8s(a) ~WRL1471.tmp was modified"
+[[ "$(stat -c '%Y' "${s8_d2}/Important/legacy/~WRL1471.tmp")" == "${S8_T0}" ]] || fail "8s(a) ~WRL1471.tmp mtime altered"
+"${PELAGO}" status s8_img --json | python3 -c 'import json,sys; assert json.load(sys.stdin)["open_conflicts"]==0'
+
+# (b) Split mergerfs creates + single-side edit 3-way fast-forward via replica_manifest
+printf 'new-create-on-d2\n' > "${s8_d2}/Important/new_from_d2.txt"
+touch -d "@$((S8_T0 + 20))" "${s8_d2}/Important/new_from_d2.txt"
+printf 'note-edited-only-on-d1\n' > "${s8_d1}/Important/note.txt"
+touch -d "@$((S8_T0 + 25))" "${s8_d1}/Important/note.txt"
+
+PELAGO_TEST_NOW=$((S8_T0 + 30)) "${PELAGO}" rebalance s8_img --once >/dev/null
+assert_exists "${s8_d1}/Important/new_from_d2.txt"
+assert_exists "${s8_d2}/Important/new_from_d2.txt"
+cmp -s "${s8_d1}/Important/new_from_d2.txt" "${s8_d2}/Important/new_from_d2.txt" || fail "8s(b) split create mismatch"
+[[ "$(cat "${s8_d1}/Important/note.txt")" == "note-edited-only-on-d1" ]] || fail "8s(b) note.txt d1 unexpected"
+[[ "$(cat "${s8_d2}/Important/note.txt")" == "note-edited-only-on-d1" ]] || fail "8s(b) note.txt d2 failed fast-forward"
+"${PELAGO}" status s8_img --json | python3 -c 'import json,sys; assert json.load(sys.stdin)["open_conflicts"]==0'
+"${PELAGO}" conflicts list s8_img --status all --json | python3 -c 'import json,sys; assert json.load(sys.stdin)["total"]==0'
+
+# (c) Divergent content conflict + .pelago-conflicts/ + pelago conflicts lifecycle + status/top badges
+# Exercise dismiss --delete-archive & prune on a dedicated scratch conflict to verify full .pelago-conflicts/ cleanup
+mkdir -p "${s8_d1}/ScratchConf" "${s8_d2}/ScratchConf"
+printf 'scratch-win\n' > "${s8_d1}/ScratchConf/c.txt"
+printf 'scratch-lose\n' > "${s8_d2}/ScratchConf/c.txt"
+touch -d "@$((S8_T0 + 50))" "${s8_d1}/ScratchConf/c.txt"
+touch -d "@$((S8_T0 + 40))" "${s8_d2}/ScratchConf/c.txt"
+PELAGO_TEST_NOW=$((S8_T0 + 55)) "${PELAGO}" rebalance s8_img --once >/dev/null
+cid_dis="$("${PELAGO}" conflicts list s8_img --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["open_conflicts"]==1; print(d["conflicts"][0]["conflict_id"])')"
+"${PELAGO}" conflicts dismiss "${cid_dis}" --delete-archive -v s8_img --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["dismissed_count"]==1 and d["deleted_archive_files"]==2, d'
+"${PELAGO}" conflicts prune -v s8_img --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["pruned_count"]==1, d'
+assert_not_exists "${s8_d1}/.pelago-conflicts"
+assert_not_exists "${s8_d2}/.pelago-conflicts"
+rm -f "${s8_d1}/ScratchConf/c.txt" "${s8_d2}/ScratchConf/c.txt"
+rmdir "${s8_d1}/ScratchConf" "${s8_d2}/ScratchConf"
+PELAGO_TEST_NOW=$((S8_T0 + 60)) "${PELAGO}" rebalance s8_img --once >/dev/null
+
+# Main divergent conflict on manifested Important/note.txt
+printf 'note-winner-d1\n' > "${s8_d1}/Important/note.txt"
+touch -d "@$((S8_T0 + 200))" "${s8_d1}/Important/note.txt"
+printf 'note-loser-d2\n' > "${s8_d2}/Important/note.txt"
+touch -d "@$((S8_T0 + 100))" "${s8_d2}/Important/note.txt"
+
+PELAGO_TEST_NOW=$((S8_T0 + 210)) "${PELAGO}" rebalance s8_img --once >/dev/null
+[[ "$(cat "${s8_d1}/Important/note.txt")" == "note-winner-d1" ]] || fail "8s(c) winner missing on d1"
+[[ "$(cat "${s8_d2}/Important/note.txt")" == "note-winner-d1" ]] || fail "8s(c) winner missing on d2"
+
+st_c_json="$("${PELAGO}" status s8_img --json)"
+st_c_txt="$("${PELAGO}" status s8_img)"
+pst_c_json="$("${PELAGO}" pool status s8_pool --json)"
+pst_c_txt="$("${PELAGO}" pool status s8_pool)"
+plan_c_json="$("${PELAGO}" rebalance s8_img --plan --json)"
+plan_c_txt="$("${PELAGO}" rebalance s8_img --plan)"
+top_c_json="$("${REPO_ROOT}/bin/pelago-top" s8_img --once --json)"
+top_c_txt="$("${REPO_ROOT}/bin/pelago-top" s8_img --once)"
+python3 - "${st_c_json}" "${pst_c_json}" "${plan_c_json}" "${top_c_json}" <<'PY'
+import json, sys
+sj, pj, plj, tj = (json.loads(a) for a in sys.argv[1:5])
+assert sj["open_conflicts"] == 1, sj
+assert pj["open_conflicts"] == 1, pj
+assert plj["open_conflicts"] == 1, plj
+assert tj["open_conflicts"] == 1, tj
+PY
+grep -Fq "[CONFLICTS]" <<< "${st_c_txt}" || fail "8s(c) status missing [CONFLICTS]: ${st_c_txt}"
+grep -Fq "[CONFLICTS]" <<< "${pst_c_txt}" || fail "8s(c) pool status missing [CONFLICTS]: ${pst_c_txt}"
+grep -Fq "[CONFLICTS]" <<< "${plan_c_txt}" || fail "8s(c) rebalance --plan missing [CONFLICTS]: ${plan_c_txt}"
+grep -Fq "[CONFLICTS]" <<< "${top_c_txt}" || fail "8s(c) pelago-top missing [CONFLICTS]: ${top_c_txt}"
+
+clist_json="$("${PELAGO}" conflicts list s8_img --json)"
+read -r s8_cid s8_arch_rel < <(python3 - "${clist_json}" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["open_conflicts"] == 1 and d["total"] == 1, d
+c = d["conflicts"][0]
+assert c["canonical_rel"] == "Important/note.txt", c
+assert c["winner_disk"] == "disk01" and c["loser_disk"] == "disk02", c
+assert set(c["archive_disks"]) == {"disk01", "disk02"}, c
+print(c["conflict_id"], c["archive_rel"])
+PY
+)
+assert_exists "${s8_d1}/${s8_arch_rel}"
+assert_exists "${s8_d2}/${s8_arch_rel}"
+[[ "$(cat "${s8_d1}/${s8_arch_rel}")" == "note-loser-d2" ]] || fail "8s(c) loser archive missing on d1"
+[[ "$(cat "${s8_d2}/${s8_arch_rel}")" == "note-loser-d2" ]] || fail "8s(c) loser archive missing on d2"
+
+show_txt="$("${PELAGO}" conflicts show "${s8_cid}" -v s8_img)"
+grep -Fq "Conflict ID      : ${s8_cid}" <<< "${show_txt}" || fail "8s(c) show missing conflict ID: ${show_txt}"
+grep -Fq "Important/note.txt" <<< "${show_txt}" || fail "8s(c) show missing canonical path: ${show_txt}"
+"${PELAGO}" conflicts show "${s8_cid}" --vault s8_img --json | python3 -m json.tool >/dev/null
+
+restore_json="$("${PELAGO}" conflicts restore "${s8_cid}" --to-canonical -v s8_img --json)"
+s8_prev_arch="$(python3 - "${restore_json}" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["status"] == "resolved", d
+assert set(d["restored_to"]) == {"disk01", "disk02"}, d
+assert len(d["archived_canonical"]) == 1, d
+print(d["archived_canonical"][0])
+PY
+)"
+[[ "$(cat "${s8_d1}/Important/note.txt")" == "note-loser-d2" ]] || fail "8s(c) restored content missing on d1"
+[[ "$(cat "${s8_d2}/Important/note.txt")" == "note-loser-d2" ]] || fail "8s(c) restored content missing on d2"
+[[ "$(cat "${s8_d1}/${s8_prev_arch}")" == "note-winner-d1" ]] || fail "8s(c) previous canonical backup missing on d1"
+[[ "$(cat "${s8_d2}/${s8_prev_arch}")" == "note-winner-d1" ]] || fail "8s(c) previous canonical backup missing on d2"
+
+"${PELAGO}" status s8_img --json | python3 -c 'import json,sys; assert json.load(sys.stdin)["open_conflicts"]==0'
+"${REPO_ROOT}/bin/pelago-top" s8_img --once --json | python3 -c 'import json,sys; assert json.load(sys.stdin)["open_conflicts"]==0'
+"${PELAGO}" conflicts prune -v s8_img --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["pruned_count"]==1 and d["deleted_archive_files"]==2, d'
+assert_not_exists "${s8_d1}/${s8_arch_rel}"
+assert_not_exists "${s8_d2}/${s8_arch_rel}"
+"${PELAGO}" conflicts list s8_img --status all --json | python3 -c 'import json,sys; assert json.load(sys.stdin)["total"]==0'
+
+# (d) Single-branch wipe healing vs epall prune
+rm -rf "${s8_d1}/Important"
+PELAGO_TEST_NOW=$((S8_T0 + 250)) "${PELAGO}" rebalance s8_img --once >/dev/null
+assert_exists "${s8_d1}/Important/note.txt"
+assert_exists "${s8_d1}/Important/unique_crystal.dat"
+assert_exists "${s8_d1}/Important/sub/deep.txt"
+assert_exists "${s8_d1}/Important/new_from_d2.txt"
+assert_exists "${s8_d2}/Important/note.txt"
+assert_exists "${s8_d2}/Important/unique_crystal.dat"
+assert_exists "${s8_d2}/Important/sub/deep.txt"
+assert_exists "${s8_d2}/Important/legacy/~WRL1471.tmp"
+assert_not_exists "${s8_d1}/Important/legacy/~WRL1471.tmp"
+cmp -s "${s8_d1}/Important/note.txt" "${s8_d2}/Important/note.txt" || fail "8s(d) healed note.txt mismatch"
+cmp -s "${s8_d1}/Important/unique_crystal.dat" "${s8_d2}/Important/unique_crystal.dat" || fail "8s(d) healed unique_crystal.dat mismatch"
+cmp -s "${s8_d1}/Important/sub/deep.txt" "${s8_d2}/Important/sub/deep.txt" || fail "8s(d) healed sub/deep.txt mismatch"
+
+# epall delete across ALL online branches -> manifest entry pruned cleanly
+rm -f "${s8_d1}/Important/new_from_d2.txt" "${s8_d2}/Important/new_from_d2.txt"
+PELAGO_TEST_NOW=$((S8_T0 + 260)) "${PELAGO}" rebalance s8_img --once >/dev/null
+assert_not_exists "${s8_d1}/Important/new_from_d2.txt"
+assert_not_exists "${s8_d2}/Important/new_from_d2.txt"
+python3 - "${PELAGO_STATE_DIR}/vaults/s8_img.db" <<'PY'
+import sqlite3, sys
+conn = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+row = conn.execute(
+    "SELECT 1 FROM replica_manifest WHERE unit_rel=? AND file_rel=?",
+    ("Important", "new_from_d2.txt"),
+).fetchone()
+conn.close()
+assert row is None, f"Expected manifest row pruned, got {row}"
+PY
+
+# (e) Bit-rot detection & auto-healing (pelago scrub) preserving size & mtime_ns
+python3 - "${s8_d1}/Important/unique_crystal.dat" <<'PY'
+import os, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+st = p.stat()
+raw = bytearray(p.read_bytes())
+raw[0] ^= 0x01
+p.write_bytes(bytes(raw))
+os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+PY
+[[ "$(stat -c '%s:%Y' "${s8_d1}/Important/unique_crystal.dat")" == "$(stat -c '%s:%Y' "${s8_d2}/Important/unique_crystal.dat")" ]] || fail "8s(e) expected identical size and mtime after 1-byte flip"
+
+scrub_det_rc=0
+scrub_det_json="$("${PELAGO}" scrub s8_img --json)" || scrub_det_rc=$?
+[[ "${scrub_det_rc}" -eq 2 ]] || fail "8s(e) expected scrub exit code 2 on bit-rot, got ${scrub_det_rc}: ${scrub_det_json}"
+python3 - "${scrub_det_json}" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["corrupt_count"] == 1 and d["repaired_count"] == 0, d
+assert any(
+    i["issue_type"] == "corrupt" and i["disk_name"] == "disk01" and i["file_rel"] == "unique_crystal.dat"
+    for i in d["issues"]
+), d
+PY
+
+scrub_rep_rc=0
+scrub_rep_json="$("${PELAGO}" scrub s8_img --repair --json)" || scrub_rep_rc=$?
+[[ "${scrub_rep_rc}" -eq 0 ]] || fail "8s(e) expected scrub --repair exit code 0, got ${scrub_rep_rc}: ${scrub_rep_json}"
+python3 - "${scrub_rep_json}" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["repaired_count"] >= 1, d
+PY
+cmp -s "${s8_d1}/Important/unique_crystal.dat" "${s8_d2}/Important/unique_crystal.dat" || fail "8s(e) repaired file mismatch"
+"${PELAGO}" conflicts list s8_img --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["open_conflicts"]==1 and d["conflicts"][0]["reason"]=="scrub-corrupt", d'
+"${PELAGO}" conflicts dismiss --all --delete-archive -v s8_img --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["dismissed_count"]==1, d'
+"${PELAGO}" conflicts prune -v s8_img --json | python3 -c 'import json,sys; assert json.load(sys.stdin)["pruned_count"]==1'
+
+scrub_clean_rc=0
+"${PELAGO}" scrub s8_img >/dev/null || scrub_clean_rc=$?
+[[ "${scrub_clean_rc}" -eq 0 ]] || fail "8s(e) expected clean scrub exit code 0, got ${scrub_clean_rc}"
+
+unset PELAGO_TEST_MODE PELAGO_TEST_AUTO_BRANCHES
+
 echo "=== 9. Debian packaging & systemd safety integration verification ==="
 bash "${REPO_ROOT}/tests/packaging-test.sh"
 
