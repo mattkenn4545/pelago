@@ -52,6 +52,8 @@ for unit_svc in "${SVC_FILE}" "${POOL_SVC_FILE}"; do
     fail "${uname} is missing Nice=19"
   grep -Eq '^[[:space:]]*IOSchedulingClass=idle' "${unit_svc}" || \
     fail "${uname} is missing IOSchedulingClass=idle"
+  grep -Eq '^[[:space:]]*IOWeight=10' "${unit_svc}" || \
+    fail "${uname} is missing IOWeight=10"
   grep -Eq '^[[:space:]]*Documentation=man:pelago\(1\)' "${unit_svc}" || \
     fail "${uname} is missing Documentation=man:pelago(1)"
   if grep -Eq '^[[:space:]]*(BindsTo|PartOf)=' "${unit_svc}"; then

@@ -1,3 +1,26 @@
+pelago (0.8.0) unstable; urgency=medium
+
+  * Scale branch scanning for 1M+ files via SQLite dir_cache (mtime_ns/
+    ctime_ns change-skipping plus rolling full-walk over
+    integrity.full_scan_interval) and add --full-scan to rebalance,
+    reconcile, and 'pelago pool reconcile'.
+  * Eliminate O(U * F) bottlenecks in _sync_replicas() using pre-grouped
+    unit plans, dirty-only directory-mtime sync, per-unit streaming, and
+    chunked SQLite schema v3 transactions (verified_at and dir_cache).
+  * Add autonomous Ceph-style deadline bit-rot baselining and rolling
+    verification ([integrity], auto_repair, single-copy replication=1
+    tracking, and inline BLAKE2b digest capture on copy/migrate) decoupled
+    after pool_lock release, with [INTEGRITY-OVERDUE] and
+    [INTEGRITY-BUDGET] alerts in status, plan, and pelago-top.
+  * Enforce low-impact background I/O via IOWeight=10 in systemd reconciler
+    units, ioprio_set(IDLE) syscall, POSIX_FADV_DONTNEED, and cooperative
+    /proc/diskstats in-flight yielding (integrity.io_yield_busy).
+  * Harden SQLite persistence with PRAGMA synchronous = FULL, isolate
+    corrupt vault databases per vault ([DB-ERROR]) across reconcile, status,
+    and pelago-top, and add 'pelago db status' and 'pelago db repair'.
+
+ -- Matthew Kennedy <mattkenn4545@gmail.com>  Tue, 24 Nov 2026 09:42:00 -0800
+
 pelago (0.7.0) unstable; urgency=medium
 
   * Replace whole-directory replica mirroring with a file-level 3-way

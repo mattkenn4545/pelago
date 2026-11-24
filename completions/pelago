@@ -4,7 +4,7 @@ _pelago() {
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
 
-  local subcommands="status top init setup rebalance reconcile migrate hot-add hot-remove seed-add seed-remove branch-add branch-remove mirror-add mirror-remove stage-add stage-remove stage-evict conflicts scrub pool config presets help"
+  local subcommands="status top init setup rebalance reconcile migrate hot-add hot-remove seed-add seed-remove branch-add branch-remove mirror-add mirror-remove stage-add stage-remove stage-evict conflicts scrub db pool config presets help"
   local vaults=""
   if [[ -d /etc/pelago/vaults.d ]]; then
     vaults="$(find /etc/pelago/vaults.d -maxdepth 1 -type f -name '*.toml' -printf '%f\n' 2>/dev/null | sed 's/\.toml$//' | tr '\n' ' ')"
@@ -45,7 +45,7 @@ _pelago() {
 
   for (( i = 1; i < COMP_CWORD; i++ )); do
     case "${COMP_WORDS[i]}" in
-      status|top|init|setup|rebalance|reconcile|migrate|hot-add|hot-remove|seed-add|seed-remove|branch-add|branch-remove|mirror-add|mirror-remove|stage-add|stage-remove|stage-evict|conflicts|scrub|pool|config|presets|help)
+      status|top|init|setup|rebalance|reconcile|migrate|hot-add|hot-remove|seed-add|seed-remove|branch-add|branch-remove|mirror-add|mirror-remove|stage-add|stage-remove|stage-evict|conflicts|scrub|db|pool|config|presets|help)
         subcmd="${COMP_WORDS[i]}"
         break
         ;;
@@ -78,7 +78,7 @@ _pelago() {
       mapfile -t COMPREPLY < <(compgen -W "--preset -p --pool --mount --disks-base --user --strategy -s --colocate-depth --replication --priority --rebalance-scope --force --list-presets --simulate --dry-run --help" -- "${cur}")
       ;;
     pool)
-      mapfile -t COMPREPLY < <(compgen -W "status init setup hot-add hot-remove cordon uncordon drain remove-disk reconcile stage-add stage-remove mirror-add mirror-remove import ${pools} --all --ttl --min-free --high-water --low-water --backfill-age --backfill-max-pct --skip-flush --skip-drain --transient --mode --max-delete-pct --stale-after --include --require-mount --plan --force-prune --json --simulate --dry-run --help" -- "${cur}")
+      mapfile -t COMPREPLY < <(compgen -W "status init setup hot-add hot-remove cordon uncordon drain remove-disk reconcile stage-add stage-remove mirror-add mirror-remove import ${pools} --all --ttl --min-free --high-water --low-water --backfill-age --backfill-max-pct --skip-flush --skip-drain --transient --mode --max-delete-pct --stale-after --include --require-mount --plan --full-scan --force-prune --json --simulate --dry-run --help" -- "${cur}")
       ;;
     config)
       if [[ " ${COMP_WORDS[*]} " == *" migrate "* && "${cur}" != -* ]]; then
@@ -91,7 +91,7 @@ _pelago() {
       mapfile -t COMPREPLY < <(compgen -W "${vaults} --skip-fail-test --simulate --dry-run --help" -- "${cur}")
       ;;
     rebalance|reconcile)
-      mapfile -t COMPREPLY < <(compgen -W "${vaults} --plan --status --once --sync-dirs --mirrors-only --force-prune --incoming-size --verbose --pool --json --simulate --dry-run --help" -- "${cur}")
+      mapfile -t COMPREPLY < <(compgen -W "${vaults} --plan --status --once --sync-dirs --mirrors-only --full-scan --force-prune --incoming-size --verbose --pool --json --simulate --dry-run --help" -- "${cur}")
       ;;
     migrate)
       mapfile -t COMPREPLY < <(compgen -W "${vaults} --start-background --status --foreground --run --streams --skip-hooks --simulate --dry-run --help" -- "${cur}")
@@ -135,6 +135,28 @@ _pelago() {
       ;;
     scrub)
       mapfile -t COMPREPLY < <(compgen -W "${vaults} -v --vault --all --repair --seed-missing --simulate --dry-run --json -h --help" -- "${cur}")
+      ;;
+    db)
+      local db_act="" j
+      for (( j = 1; j < COMP_CWORD; j++ )); do
+        case "${COMP_WORDS[j]}" in
+          status|repair)
+            db_act="${COMP_WORDS[j]}"
+            break
+            ;;
+        esac
+      done
+      case "${db_act}" in
+        status)
+          mapfile -t COMPREPLY < <(compgen -W "${vaults} -v --vault --all --json -h --help" -- "${cur}")
+          ;;
+        repair)
+          mapfile -t COMPREPLY < <(compgen -W "${vaults} -v --vault --force --simulate --dry-run --json -h --help" -- "${cur}")
+          ;;
+        *)
+          mapfile -t COMPREPLY < <(compgen -W "status repair ${vaults} -v --vault --all --force --simulate --dry-run --json -h --help" -- "${cur}")
+          ;;
+      esac
       ;;
     hot-add|hot-remove)
       local disks=""
