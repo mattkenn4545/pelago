@@ -1,4 +1,4 @@
-"""Pool and vault reconciliation engine for Pelago 1.0.0."""
+"""Pool and vault reconciliation engine for Pelago 1.1.0."""
 
 from __future__ import annotations
 
@@ -17,23 +17,31 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
+from typing import Literal, Protocol
 
-from pelago import get_log_dir, get_share_dir
+from pelago import get_conf_dir, get_log_dir, get_share_dir
 from pelago.conf import (
     ConfigError,
     atomic_write_text,
     build_mergerfs_options,
     derive_create_policy,
+    list_vaults,
     load_pool_config,
     load_vault_config,
     save_pool_config,
     vaults_in_pool,
 )
 from pelago.copier import (
+    CONFLICT_DIR_NAME,
     DEFAULT_SYNC_EXCLUDES,
     NON_POSIX_MTIME_TOLERANCE_NS,
+    TransferCancelledError,
+    archive_to_conflicts,
+    compute_file_blake2b,
+    copy_file_verified,
     copy_tree_verified,
     execute_transfer_job,
+    replicate_conflict_archive,
     safe_remove_copied_file,
     safe_remove_copied_tree,
     sync_dir_incremental,
@@ -50,10 +58,15 @@ from pelago.models import (
     PoolConfig,
     PoolSnapshot,
     ReapEvent,
+    ReplicaConflict,
+    ReplicaManifestEntry,
+    ScrubIssue,
+    ScrubReport,
     SplitClass,
     TransferJob,
     TransferKind,
     TransferResult,
+    UnitEntryInfo,
     UnitInfo,
     VaultConfig,
     format_bytes,
@@ -77,15 +90,21 @@ from pelago.planner import (
 )
 from pelago.scanner import (
     branch_disk_name,
+    branch_unit_exists,
+    classify_path,
     classify_path_detail,
     classify_unit_for_relpath,
     compute_tree_digest,
+    file_matches_filters,
     find_open_writers,
     has_open_writer,
     is_ignored_entry_name,
+    normalize_relpath,
     scan_branch_units,
     scan_files_in_root,
     scan_pool_snapshot,
+    scan_unit_entries,
+    unit_has_excluded_on_any_branch,
 )
 from pelago.scheduler import OnCompleteFn, SpindleScheduler
 from pelago.state_db import (
@@ -114,6 +133,8 @@ __all__ = [
     "reconcile_pool",
     "reconcile_vault",
     "run_rebalance_cli",
+    "run_scrub_cli",
+    "scrub_vault",
 ]
 
 _NS_PER_SEC = 1_000_000_000
@@ -191,12 +212,14 @@ class _VaultLogger:
         *,
         simulate: bool,
         verbose: bool = False,
+        quiet_stdout: bool = False,
     ) -> None:
         self.vault = vault
         self.backend = backend
         self.db = db
         self.simulate = simulate
         self.verbose = verbose
+        self.quiet_stdout = quiet_stdout
         self.quiet_after = vault.rebalance.log_quiet_after_seconds
         self.log_path = get_log_dir() / f"{vault.name}.log"
         self.had_change = False
@@ -206,7 +229,8 @@ class _VaultLogger:
 
     def _emit_line(self, line: str, *, to_file: bool = True) -> None:
         disp = safe_display(line)
-        print(disp, flush=True)
+        if not self.quiet_stdout:
+            print(disp, flush=True)
         if not to_file or self.simulate:
             return
         try:
@@ -253,7 +277,8 @@ class _VaultLogger:
         """Emit an active state-changing log line."""
         with self._lock:
             if self.simulate:
-                print(safe_display(f"[SIMULATE] {msg}"), flush=True)
+                if not self.quiet_stdout:
+                    print(safe_display(f"[SIMULATE] {msg}"), flush=True)
                 return
             self._mark_active_locked()
             self._emit_line(f"[{_format_ts(self.backend.now())}] {msg}")
@@ -262,7 +287,8 @@ class _VaultLogger:
         """Buffer a passive/unchanged log line for [NO-CHANGE] silencing."""
         with self._lock:
             if self.simulate:
-                print(safe_display(f"[SIMULATE] {msg}"), flush=True)
+                if not self.quiet_stdout:
+                    print(safe_display(f"[SIMULATE] {msg}"), flush=True)
                 return
             if self.had_change:
                 self._emit_line(f"[{_format_ts(self.backend.now())}] {msg}")
@@ -582,6 +608,11 @@ def _prepare_user_paths(vault: VaultConfig, backend: SystemBackend) -> None:
         pass
 
 
+_ExecJobFn = Callable[
+    [TransferJob, threading.Event, Callable[[int, int], None] | None], TransferResult
+]
+
+
 def _run_scheduled_jobs(
     scheduler: SpindleScheduler,
     jobs: Sequence[TransferJob],
@@ -590,13 +621,26 @@ def _run_scheduled_jobs(
     simulate: bool,
     preempt_cb: Callable[[], bool] | None = None,
     on_complete: OnCompleteFn | None = None,
+    exec_fn: _ExecJobFn | None = None,
 ) -> list[TransferResult]:
     """Run jobs via SpindleScheduler while publishing live active_transfers to VaultStateDB."""
     if not jobs:
         return []
     if simulate:
+        if exec_fn is None:
+            return scheduler.run(
+                jobs,
+                on_complete=on_complete,
+                preempt_cb=preempt_cb,
+                install_signal_handlers=False,
+            )
+
+        def _sim_worker(job: TransferJob, cancel_ev: threading.Event) -> TransferResult:
+            return exec_fn(job, cancel_ev, None)
+
         return scheduler.run(
             jobs,
+            worker_fn=_sim_worker,
             on_complete=on_complete,
             preempt_cb=preempt_cb,
             install_signal_handlers=False,
@@ -651,6 +695,8 @@ def _run_scheduled_jobs(
                     db.update_transfer_progress(job.job_id, done)
 
         try:
+            if exec_fn is not None:
+                return exec_fn(job, cancel_ev, _prog if db is not None else None)
             return execute_transfer_job(
                 job,
                 backend=scheduler.backend,
@@ -668,6 +714,498 @@ def _run_scheduled_jobs(
         on_complete=on_complete,
         preempt_cb=preempt_cb,
     )
+
+
+def _disk_labels_from_roots(
+    roots: Sequence[str],
+    branch_subdir: str,
+) -> str:
+    labels: list[str] = []
+    seen: set[str] = set()
+    for r in roots:
+        lbl = branch_disk_name(r, branch_subdir) or os.path.basename(r.rstrip("/"))
+        if lbl and lbl not in seen:
+            seen.add(lbl)
+            labels.append(lbl)
+    return ",".join(labels)
+
+
+def _select_conflict_archive_roots(
+    primary_br: BranchInfo,
+    healthy_rw: Sequence[BranchInfo],
+    target_replicas: int,
+) -> list[str]:
+    """Select up to target_replicas writable branch roots to replicate a conflict archive."""
+    cap = max(1, target_replicas)
+    rw_paths = [b.path for b in healthy_rw]
+    out: list[str] = []
+    if primary_br.path in rw_paths:
+        out.append(primary_br.path)
+    for b in sorted(healthy_rw, key=lambda x: (x.disk_name, x.path)):
+        if b.path not in out:
+            out.append(b.path)
+        if len(out) >= cap:
+            break
+    if not out and not primary_br.is_seed and primary_br.mode != "RO":
+        out.append(primary_br.path)
+    return out[:cap]
+
+
+class _LogSink(Protocol):
+    """Minimal structured logger interface accepted by conflict recorder."""
+
+    def log(self, message: str, /) -> None: ...
+
+
+def _make_conflict_recorder(
+    vault: VaultConfig,
+    snapshot: PoolSnapshot,
+    backend: SystemBackend,
+    db: VaultStateDB | None,
+    logger: _LogSink | None,
+    *,
+    simulate: bool,
+    default_branch_root: str = "",
+) -> Callable[[ReplicaConflict], None]:
+    """Build a thread-safe ReplicaConflict recorder + multi-disk archive replicator."""
+    healthy_rw = active_rw_branches(vault, snapshot)
+    healthy_ro = [
+        b
+        for b in snapshot.vault_branches.get(vault.name, ())
+        if b.mode == "RO" and not b.is_drained and not b.is_removing and not b.is_staging
+    ]
+    target_replicas = min(vault.storage.replication, len(healthy_rw) + len(healthy_ro))
+
+    def _record(conf: ReplicaConflict) -> None:
+        final_conf = conf
+        if vault.storage.replication > 1 and target_replicas >= 1 and conf.archive_rel and healthy_rw:
+            src_abs: Path | None = None
+            cand_roots: list[str] = []
+            if default_branch_root:
+                cand_roots.append(default_branch_root)
+            for b in healthy_rw:
+                if b.path not in cand_roots:
+                    cand_roots.append(b.path)
+            for cr in cand_roots:
+                cand_p = Path(cr) / conf.archive_rel
+                if backend.path_exists(cand_p):
+                    src_abs = cand_p
+                    break
+            if src_abs is not None:
+                tgt_roots = [b.path for b in healthy_rw][:target_replicas]
+                if (
+                    default_branch_root
+                    and os.path.normpath(os.fspath(src_abs)).startswith(
+                        os.path.normpath(default_branch_root).rstrip("/") + "/"
+                    )
+                    and default_branch_root not in tgt_roots
+                ):
+                    tgt_roots = [default_branch_root, *tgt_roots][:target_replicas]
+                with suppress(OSError):
+                    arch_roots = replicate_conflict_archive(
+                        src_abs,
+                        conf.archive_rel,
+                        tgt_roots,
+                        backend=backend,
+                        verify_checksum=vault.rebalance.verify_checksum,
+                        non_posix=any(backend.is_non_posix(r) for r in tgt_roots),
+                    )
+                    if arch_roots:
+                        final_conf = replace(
+                            conf,
+                            archive_disks_csv=_disk_labels_from_roots(
+                                arch_roots, vault.branch_subdir
+                            ),
+                        )
+        if db is not None and not simulate:
+            with suppress(OSError, Exception):
+                db.record_replica_conflict(final_conf)
+        if logger is not None:
+            loc = (
+                f"{safe_display(final_conf.unit_rel)}/{safe_display(final_conf.file_rel)}"
+                if final_conf.file_rel and final_conf.file_rel != "."
+                else safe_display(final_conf.unit_rel or final_conf.file_rel)
+            )
+            logger.log(
+                f"[CONFLICT] Preserved colliding {loc} -> {safe_display(final_conf.archive_rel)} "
+                f"({final_conf.reason})"
+            )
+
+    return _record
+
+
+def _execute_never_clobber_file_job(
+    job: TransferJob,
+    *,
+    backend: SystemBackend,
+    cancel_event: threading.Event | None,
+    progress_cb: Callable[[int, int], None] | None,
+    conflict_recorder: Callable[[ReplicaConflict], None] | None,
+    branch_subdir: str,
+    started_at: float,
+) -> TransferResult:
+    """Copy/move a single file safely using noreplace + .pelago-conflicts/ preservation."""
+    src_path = Path(job.src_path)
+    dst_path = Path(job.dst_path)
+    rel_for_conflict = job.rel_path.strip("/") if job.rel_path else dst_path.name
+    branch_root = Path(job.dst_branch) if job.dst_branch else dst_path.parent
+    conflict_root = branch_root / CONFLICT_DIR_NAME
+    dst_disk_lbl = (
+        branch_disk_name(job.dst_branch, branch_subdir)
+        if job.dst_branch
+        else (os.path.basename(job.dst_disk.rstrip("/")) if job.dst_disk else branch_root.name)
+    )
+    src_disk_lbl = (
+        branch_disk_name(job.src_branch, branch_subdir)
+        if job.src_branch
+        else (os.path.basename(job.src_disk.rstrip("/")) if job.src_disk else src_path.parent.name)
+    )
+    unit_rel_c, file_rel_c = (
+        (rel_for_conflict, ".")
+        if "/" not in rel_for_conflict
+        else (rel_for_conflict.rsplit("/", 1)[0], rel_for_conflict.rsplit("/", 1)[1])
+    )
+    sim_backend = _sim_overlay(backend)
+
+    def _emit_conflict(
+        *,
+        reason: str,
+        arch_rel: str,
+        win_sz: int,
+        win_mt: int,
+        win_b2: str,
+        lose_sz: int,
+        lose_mt: int,
+        lose_b2: str,
+    ) -> None:
+        if conflict_recorder is None:
+            return
+        conflict_recorder(
+            ReplicaConflict(
+                conflict_id=f"conf-{uuid.uuid4().hex[:12]}",
+                unit_rel=unit_rel_c,
+                file_rel=file_rel_c,
+                reason=reason,
+                winner_disk=src_disk_lbl,
+                winner_size=win_sz,
+                winner_mtime_ns=win_mt,
+                winner_blake2b=win_b2,
+                loser_disk=dst_disk_lbl,
+                loser_size=lose_sz,
+                loser_mtime_ns=lose_mt,
+                loser_blake2b=lose_b2,
+                archive_rel=arch_rel,
+                archive_disks_csv=dst_disk_lbl,
+                detected_at=float(backend.now()),
+                status="open",
+            )
+        )
+
+    for attempt in range(2):
+        if not backend.path_exists(dst_path):
+            try:
+                fres = copy_file_verified(
+                    src_path,
+                    dst_path,
+                    backend=backend,
+                    verify_checksum=job.verify_checksum,
+                    non_posix=job.non_posix,
+                    cancel_event=cancel_event,
+                    progress_cb=progress_cb,
+                    noreplace=True,
+                )
+            except FileExistsError:
+                if attempt == 0:
+                    continue
+                raise
+            if job.remove_source:
+                safe_remove_copied_file(
+                    src_path,
+                    dst_path,
+                    non_posix=job.non_posix,
+                    backend=backend,
+                )
+            return TransferResult(
+                job=job,
+                success=True,
+                bytes_copied=fres.bytes_copied,
+                files_copied=1,
+                elapsed_seconds=time.monotonic() - started_at,
+            )
+
+        if sim_backend is not None:
+            norm_src = sim_backend._norm(src_path)
+            if os.path.lexists(src_path) and not sim_backend._is_under_deleted(norm_src):
+                s_st = os.lstat(src_path)
+                src_size = s_st.st_size
+                src_mtime_ns = s_st.st_mtime_ns
+                src_on_disk = True
+            elif norm_src in sim_backend.virtual_files:
+                src_size = sim_backend.virtual_files[norm_src]
+                src_mtime_ns = int(sim_backend.now() * _NS_PER_SEC)
+                src_on_disk = False
+            else:
+                raise FileNotFoundError(
+                    errno.ENOENT, os.strerror(errno.ENOENT), os.fspath(src_path)
+                )
+
+            norm_dst = sim_backend._norm(dst_path)
+            dst_on_disk = (
+                norm_dst not in sim_backend.virtual_files
+                and os.path.lexists(dst_path)
+                and not sim_backend._is_under_deleted(norm_dst)
+                and os.path.isfile(dst_path)
+                and not os.path.islink(dst_path)
+            )
+            reason = "type-conflict"
+            lose_sz = 0
+            lose_mt = 0
+            if sim_backend.is_file(dst_path) and dst_on_disk:
+                reason = "content-conflict"
+                d_st = os.lstat(dst_path)
+                lose_sz = d_st.st_size
+                lose_mt = d_st.st_mtime_ns
+                if (
+                    src_on_disk
+                    and src_size == d_st.st_size
+                    and compute_file_blake2b(src_path, cancel_event=cancel_event)
+                    == compute_file_blake2b(dst_path, cancel_event=cancel_event)
+                ):
+                    if job.remove_source:
+                        safe_remove_copied_file(
+                            src_path,
+                            dst_path,
+                            non_posix=job.non_posix,
+                            backend=backend,
+                        )
+                    return TransferResult(
+                        job=job,
+                        success=True,
+                        bytes_copied=0,
+                        files_copied=0,
+                        elapsed_seconds=time.monotonic() - started_at,
+                    )
+                same_mtime = d_st.st_mtime_ns == src_mtime_ns or (
+                    job.non_posix
+                    and abs(d_st.st_mtime_ns - src_mtime_ns) <= NON_POSIX_MTIME_TOLERANCE_NS
+                )
+                if (d_st.st_mtime_ns > src_mtime_ns and not (job.non_posix and same_mtime)) or (
+                    same_mtime and d_st.st_size > src_size
+                ):
+                    return TransferResult(
+                        job=job,
+                        success=True,
+                        bytes_copied=0,
+                        files_copied=0,
+                        elapsed_seconds=time.monotonic() - started_at,
+                    )
+
+            _abs_arch, arch_rel = archive_to_conflicts(
+                dst_path,
+                branch_root,
+                rel_for_conflict,
+                disk_label=dst_disk_lbl,
+                conflict_root=conflict_root,
+                backend=backend,
+                verify_checksum=job.verify_checksum,
+                non_posix=job.non_posix,
+            )
+            _emit_conflict(
+                reason=reason,
+                arch_rel=arch_rel,
+                win_sz=src_size,
+                win_mt=src_mtime_ns,
+                win_b2="",
+                lose_sz=lose_sz,
+                lose_mt=lose_mt,
+                lose_b2="",
+            )
+            sim_backend.mkdir(dst_path.parent, parents=True, exist_ok=True)
+            sim_backend.simulate_copy(src_path, dst_path, src_size)
+            if progress_cb is not None:
+                progress_cb(src_size, src_size)
+            if job.remove_source:
+                safe_remove_copied_file(
+                    src_path,
+                    dst_path,
+                    non_posix=job.non_posix,
+                    backend=backend,
+                )
+            return TransferResult(
+                job=job,
+                success=True,
+                bytes_copied=src_size,
+                files_copied=1,
+                elapsed_seconds=time.monotonic() - started_at,
+            )
+
+        s_st = os.lstat(src_path)
+        d_st = os.lstat(dst_path)
+        if not stat.S_ISREG(d_st.st_mode):
+            _abs_arch, arch_rel = archive_to_conflicts(
+                dst_path,
+                branch_root,
+                rel_for_conflict,
+                disk_label=dst_disk_lbl,
+                conflict_root=conflict_root,
+                backend=backend,
+                verify_checksum=job.verify_checksum,
+                non_posix=job.non_posix,
+            )
+            _emit_conflict(
+                reason="type-conflict",
+                arch_rel=arch_rel,
+                win_sz=s_st.st_size,
+                win_mt=s_st.st_mtime_ns,
+                win_b2="",
+                lose_sz=0,
+                lose_mt=d_st.st_mtime_ns,
+                lose_b2="",
+            )
+            continue
+
+        s_b2 = compute_file_blake2b(src_path, cancel_event=cancel_event)
+        d_b2 = compute_file_blake2b(dst_path, cancel_event=cancel_event)
+        if s_st.st_size == d_st.st_size and s_b2 == d_b2:
+            if s_st.st_mtime_ns > d_st.st_mtime_ns:
+                with suppress(OSError):
+                    os.utime(dst_path, ns=(s_st.st_atime_ns, s_st.st_mtime_ns))
+            if job.remove_source:
+                safe_remove_copied_file(
+                    src_path,
+                    dst_path,
+                    non_posix=job.non_posix,
+                    backend=backend,
+                )
+            return TransferResult(
+                job=job,
+                success=True,
+                bytes_copied=0,
+                files_copied=0,
+                elapsed_seconds=time.monotonic() - started_at,
+            )
+
+        same_mtime = d_st.st_mtime_ns == s_st.st_mtime_ns or (
+            job.non_posix
+            and abs(d_st.st_mtime_ns - s_st.st_mtime_ns) <= NON_POSIX_MTIME_TOLERANCE_NS
+        )
+        if (d_st.st_mtime_ns > s_st.st_mtime_ns and not (job.non_posix and same_mtime)) or (
+            same_mtime and d_st.st_size > s_st.st_size
+        ):
+            # Destination wins: keep dst and preserve differing source file.
+            return TransferResult(
+                job=job,
+                success=True,
+                bytes_copied=0,
+                files_copied=0,
+                elapsed_seconds=time.monotonic() - started_at,
+            )
+
+        _abs_arch, arch_rel = archive_to_conflicts(
+            dst_path,
+            branch_root,
+            rel_for_conflict,
+            disk_label=dst_disk_lbl,
+            conflict_root=conflict_root,
+            backend=backend,
+            verify_checksum=job.verify_checksum,
+            non_posix=job.non_posix,
+        )
+        _emit_conflict(
+            reason="content-conflict",
+            arch_rel=arch_rel,
+            win_sz=s_st.st_size,
+            win_mt=s_st.st_mtime_ns,
+            win_b2=s_b2,
+            lose_sz=d_st.st_size,
+            lose_mt=d_st.st_mtime_ns,
+            lose_b2=d_b2,
+        )
+
+    raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), os.fspath(dst_path))
+
+
+def _execute_never_clobber_job(
+    job: TransferJob,
+    *,
+    backend: SystemBackend,
+    cancel_event: threading.Event | None,
+    progress_cb: Callable[[int, int], None] | None,
+    conflict_recorder: Callable[[ReplicaConflict], None] | None,
+    branch_subdir: str,
+) -> TransferResult:
+    """Execute EQUALIZE/EVACUATE/CONSOLIDATE/MIGRATE jobs with never-clobber & DB conflict logging."""
+    t0 = time.monotonic()
+    try:
+        if job.unit_type == "dir":
+            dst_disk_lbl = (
+                branch_disk_name(job.dst_branch, branch_subdir)
+                if job.dst_branch
+                else (
+                    os.path.basename(job.dst_disk.rstrip("/"))
+                    if job.dst_disk
+                    else Path(job.dst_path).parent.name
+                )
+            )
+            conflict_arch_root = (
+                Path(job.dst_branch) / CONFLICT_DIR_NAME if job.dst_branch else None
+            )
+            tres = copy_tree_verified(
+                job.src_path,
+                job.dst_path,
+                backend=backend,
+                verify_checksum=job.verify_checksum,
+                non_posix=job.non_posix,
+                cancel_event=cancel_event,
+                progress_cb=progress_cb,
+                update_only=job.update_only,
+                atomic_swap=False,
+                allow_overwrite=False,
+                conflict_archive_root=conflict_arch_root,
+                conflict_disk_label=dst_disk_lbl,
+                conflict_recorder=conflict_recorder,
+                conflict_unit_rel=job.rel_path,
+            )
+            if job.remove_source:
+                safe_remove_copied_tree(
+                    job.src_path,
+                    job.dst_path,
+                    non_posix=job.non_posix,
+                    backend=backend,
+                )
+            return TransferResult(
+                job=job,
+                success=True,
+                bytes_copied=tres.bytes_copied,
+                files_copied=tres.files_copied,
+                elapsed_seconds=time.monotonic() - t0,
+            )
+
+        return _execute_never_clobber_file_job(
+            job,
+            backend=backend,
+            cancel_event=cancel_event,
+            progress_cb=progress_cb,
+            conflict_recorder=conflict_recorder,
+            branch_subdir=branch_subdir,
+            started_at=t0,
+        )
+    except TransferCancelledError:
+        return TransferResult(
+            job=job,
+            success=False,
+            elapsed_seconds=time.monotonic() - t0,
+            cancelled=True,
+            error="cancelled",
+        )
+    except OSError as exc:
+        return TransferResult(
+            job=job,
+            success=False,
+            elapsed_seconds=time.monotonic() - t0,
+            cancelled=False,
+            error=str(exc),
+        )
 
 
 def _can_preempt(vault: VaultConfig, backend: SystemBackend, *, simulate: bool) -> bool:
@@ -1286,8 +1824,15 @@ def _consolidate_split_units(
 
     sim_backend = _sim_overlay(backend)
     min_free = vault.effective_min_free_bytes
+    all_branch_paths = [
+        b.path for b in snapshot.vault_branches.get(vault.name, ()) if not b.is_staging
+    ]
 
     for rel in splits:
+        if unit_has_excluded_on_any_branch(
+            all_branch_paths, rel, vault.colocate, backend=backend
+        ):
+            continue
         rw = active_rw_branches(vault, snapshot)
         frags: list[tuple[BranchInfo, UnitInfo]] = []
         skip_su = False
@@ -1441,6 +1986,17 @@ def _consolidate_split_units(
                     non_posix=dst_np,
                 )
 
+            conflict_recorder = _make_conflict_recorder(
+                vault,
+                snapshot,
+                backend,
+                db,
+                logger,
+                simulate=simulate,
+                default_branch_root=best_dst.path,
+            )
+            conflict_arch_root = Path(best_dst.path) / CONFLICT_DIR_NAME
+
             copied_so_far = 0
             for f_br, f_u in src_frags:
                 src_np = backend.is_non_posix(f_br.path)
@@ -1452,6 +2008,11 @@ def _consolidate_split_units(
                     non_posix=src_np or dst_np,
                     update_only=True,
                     atomic_swap=False,
+                    allow_overwrite=False,
+                    conflict_archive_root=conflict_arch_root,
+                    conflict_disk_label=best_dst.disk_name,
+                    conflict_recorder=conflict_recorder,
+                    conflict_unit_rel=rel,
                 )
                 copied_so_far += f_u.size_bytes
                 if db is not None:
@@ -1464,25 +2025,111 @@ def _consolidate_split_units(
             for f_br, f_u in src_frags:
                 src_np = backend.is_non_posix(f_br.path)
                 frag_manifest = dict(dst_manifest)
+                frag_root = Path(f_br.path) / rel
                 for rpath, pre_fi in frag_pre_manifests.get(f_br.path, {}).items():
                     d_fi = dst_manifest.get(rpath)
-                    if d_fi is None:
-                        continue
-                    if (
-                        not pre_fi.is_symlink
-                        and not d_fi.is_symlink
-                        and d_fi.mtime_ns > pre_fi.mtime_ns
-                    ) or (
-                        pre_fi.is_symlink
-                        and d_fi.is_symlink
-                        and d_fi.mtime_ns > pre_fi.mtime_ns
+                    same_or_newer_mt = (
+                        d_fi is not None
+                        and (
+                            d_fi.mtime_ns >= pre_fi.mtime_ns
+                            or (
+                                (src_np or dst_np)
+                                and abs(d_fi.mtime_ns - pre_fi.mtime_ns)
+                                <= NON_POSIX_MTIME_TOLERANCE_NS
+                            )
+                        )
+                    )
+                    if d_fi is not None and same_or_newer_mt and (
+                        (
+                            not pre_fi.is_symlink
+                            and not d_fi.is_symlink
+                            and pre_fi.size_bytes == d_fi.size_bytes
+                            and (
+                                not vault.rebalance.verify_checksum
+                                or compute_file_blake2b(frag_root / rpath)
+                                == compute_file_blake2b(dst_unit_path / rpath)
+                            )
+                        )
+                        or (
+                            pre_fi.is_symlink
+                            and d_fi.is_symlink
+                            and pre_fi.symlink_target == d_fi.symlink_target
+                        )
                     ):
-                        # update_only intentionally retained a newer file/symlink on dst;
-                        # permit removal iff source fragment matches pre-copy metadata.
                         frag_manifest[rpath] = pre_fi
+                        continue
+
+                    # Superseded differing file/symlink or type-collision: preserve in .pelago-conflicts/
+                    # ONLY if source entry still matches pre-copy metadata (never discard concurrent edits).
+                    src_entry_p = frag_root / rpath
+                    try:
+                        cur_st = os.lstat(src_entry_p)
+                    except OSError:
+                        continue
+                    unchanged = False
+                    if pre_fi.is_symlink and stat.S_ISLNK(cur_st.st_mode):
+                        with suppress(OSError):
+                            unchanged = (
+                                cur_st.st_mtime_ns == pre_fi.mtime_ns
+                                and os.readlink(src_entry_p) == pre_fi.symlink_target
+                            )
+                    elif not pre_fi.is_symlink and stat.S_ISREG(cur_st.st_mode):
+                        unchanged = (
+                            cur_st.st_size == pre_fi.size_bytes
+                            and cur_st.st_mtime_ns == pre_fi.mtime_ns
+                        )
+                    if not unchanged:
+                        continue
+
+                    if d_fi is None or (d_fi.is_symlink != pre_fi.is_symlink):
+                        reason_c = "type-conflict"
+                    else:
+                        reason_c = "content-conflict"
+                    full_rel_c = f"{rel}/{rpath}" if rel else rpath
+                    loser_b2 = (
+                        compute_file_blake2b(src_entry_p)
+                        if (not pre_fi.is_symlink and stat.S_ISREG(cur_st.st_mode))
+                        else ""
+                    )
+                    winner_b2 = (
+                        compute_file_blake2b(dst_unit_path / rpath)
+                        if (d_fi is not None and not d_fi.is_symlink)
+                        else ""
+                    )
+                    _abs_a, rel_a = archive_to_conflicts(
+                        src_entry_p,
+                        Path(best_dst.path),
+                        full_rel_c,
+                        disk_label=f_br.disk_name,
+                        conflict_root=conflict_arch_root,
+                        backend=backend,
+                        verify_checksum=vault.rebalance.verify_checksum,
+                        non_posix=src_np or dst_np,
+                    )
+                    conflict_recorder(
+                        ReplicaConflict(
+                            conflict_id=f"conf-{uuid.uuid4().hex[:12]}",
+                            unit_rel=rel,
+                            file_rel=rpath,
+                            reason=reason_c,
+                            winner_disk=best_dst.disk_name,
+                            winner_size=d_fi.size_bytes if d_fi is not None else 0,
+                            winner_mtime_ns=d_fi.mtime_ns if d_fi is not None else 0,
+                            winner_blake2b=winner_b2,
+                            loser_disk=f_br.disk_name,
+                            loser_size=pre_fi.size_bytes,
+                            loser_mtime_ns=pre_fi.mtime_ns,
+                            loser_blake2b=loser_b2,
+                            archive_rel=rel_a,
+                            archive_disks_csv=best_dst.disk_name,
+                            detected_at=float(backend.now()),
+                            status="open",
+                        )
+                    )
+                    frag_manifest[rpath] = pre_fi
 
                 rem_res = safe_remove_copied_tree(
-                    Path(f_br.path) / rel,
+                    frag_root,
                     manifest=frag_manifest,
                     non_posix=src_np or dst_np,
                     backend=backend,
@@ -1642,6 +2289,383 @@ def _replica_sig(branch_path: str, unit: UnitInfo, *, non_posix: bool) -> str:
     return compute_tree_digest(Path(branch_path) / unit.rel_path, include_mtime_ns=not non_posix)
 
 
+_TYPE_PRIORITY: dict[str, int] = {"file": 3, "dir": 2, "symlink": 1}
+
+
+def _meta_matches(
+    sz1: int,
+    mt1: int,
+    sz2: int,
+    mt2: int,
+    *,
+    non_posix: bool,
+) -> bool:
+    if sz1 != sz2:
+        return False
+    if non_posix:
+        return abs(mt1 - mt2) <= NON_POSIX_MTIME_TOLERANCE_NS
+    return mt1 == mt2
+
+
+def _unit_root_info(
+    unit_abs: str | Path,
+    sim_backend: SimulateOverlayBackend | None,
+) -> tuple[Literal["file", "dir", "symlink", ""], int, int]:
+    """Return (entry_type, size_bytes, mtime_ns) for a unit root path."""
+    unit_str = os.fspath(unit_abs)
+    if sim_backend is not None:
+        norm_u = sim_backend._norm(unit_str)
+        now_ns = int(sim_backend.now() * _NS_PER_SEC)
+        if norm_u in sim_backend.virtual_files:
+            return "file", sim_backend.virtual_files[norm_u], now_ns
+        if sim_backend._is_under_deleted(norm_u):
+            return "", 0, 0
+        if norm_u in sim_backend.created_dirs:
+            return "dir", 0, now_ns
+        prefix = norm_u.rstrip("/") + "/"
+        if any(vp.startswith(prefix) for vp in sim_backend.virtual_files) or any(
+            cd.startswith(prefix) for cd in sim_backend.created_dirs
+        ):
+            return "dir", 0, now_ns
+    try:
+        st = os.lstat(unit_str)
+    except OSError:
+        return "", 0, 0
+    if stat.S_ISDIR(st.st_mode):
+        return "dir", 0, st.st_mtime_ns
+    if stat.S_ISLNK(st.st_mode):
+        return "symlink", st.st_size, st.st_mtime_ns
+    if stat.S_ISREG(st.st_mode):
+        return "file", st.st_size, st.st_mtime_ns
+    return "", 0, 0
+
+
+def _discover_vault_unit_rels(
+    vault: VaultConfig,
+    relevant_branches: Sequence[BranchInfo],
+    snapshot: PoolSnapshot,
+    db: VaultStateDB | None,
+    backend: SystemBackend,
+) -> list[str]:
+    """Discover all pre-existing unit relpaths across branches, overlay, and replica_manifest."""
+    all_rels: set[str] = set()
+    sim_backend = _sim_overlay(backend)
+    cfg = vault.colocate
+
+    for br in relevant_branches:
+        for rel in snapshot.branch_units.get((vault.name, br.path), {}):
+            all_rels.add(rel)
+
+        # Also catch 0-byte unit files, unit symlinks, empty UNIT dirs, and overlay-only units.
+        broot = Path(br.path)
+        if sim_backend is not None:
+            norm_br = sim_backend._norm(br.path)
+            prefix = norm_br.rstrip("/") + "/"
+            for v_path in sim_backend.virtual_files:
+                if not v_path.startswith(prefix):
+                    continue
+                rel = normalize_relpath(v_path[len(prefix) :])
+                if not rel:
+                    continue
+                parts = rel.split("/")
+                if any(is_ignored_entry_name(p) for p in parts):
+                    continue
+                utype, u_rel = classify_unit_for_relpath(rel, cfg)
+                if utype == "file" and not file_matches_filters(parts[-1], cfg):
+                    continue
+                all_rels.add(u_rel)
+
+        if not os.path.isdir(broot):
+            continue
+        if cfg.depth == 0 and not cfg.rules:
+            stack: list[tuple[Path, str]] = [(broot, "")]
+            while stack:
+                cur_abs, cur_rel = stack.pop()
+                try:
+                    with os.scandir(cur_abs) as it:
+                        entries = list(it)
+                except OSError:
+                    continue
+                for entry in entries:
+                    if is_ignored_entry_name(entry.name):
+                        continue
+                    child_rel = f"{cur_rel}/{entry.name}" if cur_rel else entry.name
+                    if sim_backend is not None and sim_backend._is_under_deleted(
+                        sim_backend._norm(entry.path)
+                    ):
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        stack.append((Path(entry.path), child_rel))
+                    elif (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)) and file_matches_filters(
+                        entry.name, cfg
+                    ):
+                        all_rels.add(child_rel)
+            continue
+
+        span_stack: list[tuple[Path, str]] = [(broot, "")]
+        while span_stack:
+            cur_abs, cur_rel = span_stack.pop()
+            try:
+                with os.scandir(cur_abs) as it:
+                    entries = list(it)
+            except OSError:
+                continue
+            for entry in entries:
+                if is_ignored_entry_name(entry.name):
+                    continue
+                child_rel = f"{cur_rel}/{entry.name}" if cur_rel else entry.name
+                if sim_backend is not None and sim_backend._is_under_deleted(
+                    sim_backend._norm(entry.path)
+                ):
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                    if file_matches_filters(entry.name, cfg):
+                        all_rels.add(child_rel)
+                elif stat.S_ISDIR(st.st_mode):
+                    cls = classify_path(child_rel, cfg)
+                    if cls == SplitClass.SPAN:
+                        span_stack.append((Path(entry.path), child_rel))
+                    elif cls == SplitClass.FILE_LEVEL:
+                        f_stack: list[tuple[Path, str]] = [(Path(entry.path), child_rel)]
+                        while f_stack:
+                            fa, fr = f_stack.pop()
+                            try:
+                                with os.scandir(fa) as fit:
+                                    f_entries = list(fit)
+                            except OSError:
+                                continue
+                            for fe in f_entries:
+                                if is_ignored_entry_name(fe.name):
+                                    continue
+                                f_child = f"{fr}/{fe.name}"
+                                if sim_backend is not None and sim_backend._is_under_deleted(
+                                    sim_backend._norm(fe.path)
+                                ):
+                                    continue
+                                try:
+                                    fst = fe.stat(follow_symlinks=False)
+                                except OSError:
+                                    continue
+                                if stat.S_ISDIR(fst.st_mode):
+                                    f_stack.append((Path(fe.path), f_child))
+                                elif (
+                                    stat.S_ISREG(fst.st_mode) or stat.S_ISLNK(fst.st_mode)
+                                ) and file_matches_filters(fe.name, cfg):
+                                    all_rels.add(f_child)
+                    else:
+                        if _dir_has_files_or_symlinks(Path(entry.path)):
+                            all_rels.add(child_rel)
+
+    if db is not None:
+        for m in db.list_replica_manifest():
+            all_rels.add(m.unit_rel)
+
+    return sorted(all_rels, key=fs_key)
+
+
+def _dir_has_open_writer(
+    dir_abs: Path,
+    branch_path: str,
+    vault_mount: str,
+    backend: SystemBackend,
+) -> bool:
+    """Return True if any regular file inside dir_abs has an active open writer."""
+    if not os.path.isdir(dir_abs) or os.path.islink(dir_abs):
+        return False
+    stack: list[Path] = [dir_abs]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for entry in entries:
+            if is_ignored_entry_name(entry.name):
+                continue
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                stack.append(Path(entry.path))
+            elif stat.S_ISREG(st.st_mode) and has_open_writer(
+                entry.path,
+                staging_root=branch_path,
+                vault_mount=vault_mount,
+                backend=backend,
+            ):
+                return True
+    return False
+
+
+def _entry_is_excluded(
+    file_rel: str,
+    entry: UnitEntryInfo,
+    branch_entries: dict[str, UnitEntryInfo],
+) -> bool:
+    if entry.is_excluded:
+        return True
+    if file_rel == "." or "/" not in file_rel:
+        return False
+    cur = ""
+    for seg in file_rel.split("/")[:-1]:
+        cur = f"{cur}/{seg}" if cur else seg
+        anc = branch_entries.get(cur)
+        if anc is not None and anc.is_excluded:
+            return True
+    return False
+
+
+def _place_symlink_safe(
+    target: str,
+    dst_path: Path,
+    *,
+    mtime_ns: int,
+    non_posix: bool,
+    backend: SystemBackend,
+    replace_expected_target: str | None = None,
+) -> bool:
+    """Create or safely replace a symlink without clobbering unexpected entries."""
+    if non_posix:
+        return False
+    sim_backend = _sim_overlay(backend)
+    if sim_backend is not None:
+        sim_backend.mkdir(dst_path.parent, parents=True, exist_ok=True)
+        sim_backend.simulate_copy(dst_path, dst_path, 0)
+        return True
+
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    if replace_expected_target is None:
+        if os.path.lexists(dst_path):
+            if os.path.islink(dst_path):
+                with suppress(OSError):
+                    if os.readlink(dst_path) == target:
+                        return True
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), os.fspath(dst_path))
+        os.symlink(target, dst_path)
+    else:
+        if os.path.lexists(dst_path):
+            if not os.path.islink(dst_path):
+                raise FileExistsError(
+                    errno.EEXIST, os.strerror(errno.EEXIST), os.fspath(dst_path)
+                )
+            if os.readlink(dst_path) != replace_expected_target:
+                raise FileExistsError(
+                    errno.EEXIST, os.strerror(errno.EEXIST), os.fspath(dst_path)
+                )
+        tmp_lnk = dst_path.parent / f".pelago-tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+        try:
+            os.symlink(target, tmp_lnk)
+            os.replace(tmp_lnk, dst_path)
+        finally:
+            if os.path.lexists(tmp_lnk):
+                with suppress(OSError):
+                    os.unlink(tmp_lnk)
+
+    if mtime_ns > 0:
+        with suppress(OSError):
+            os.utime(dst_path, ns=(mtime_ns, mtime_ns), follow_symlinks=False)
+    return True
+
+
+def _recompute_branch_unit_info(
+    vault: VaultConfig,
+    br: BranchInfo,
+    unit_rel: str,
+    root_type: Literal["file", "dir", "symlink", ""],
+    backend: SystemBackend,
+    sim_backend: SimulateOverlayBackend | None,
+) -> UnitInfo | None:
+    """Build updated UnitInfo for snapshot from on-disk/overlay entries."""
+    if not root_type:
+        return None
+    entries = scan_unit_entries(
+        os.path.join(br.path, unit_rel),
+        vault.colocate,
+        unit_rel=unit_rel,
+        branch_path=br.path,
+        backend=backend,
+    )
+    if sim_backend is not None:
+        # Remove deleted entries under virtual deletes cleanly
+        norm_u = sim_backend._norm(os.path.join(br.path, unit_rel))
+        if sim_backend._is_under_deleted(norm_u) and norm_u not in sim_backend.virtual_files:
+            return None
+    if root_type in ("file", "symlink"):
+        ent = entries.get(".")
+        if ent is None or ent.is_excluded:
+            return None
+        return UnitInfo(
+            unit_type="file",
+            rel_path=unit_rel,
+            size_bytes=ent.size_bytes if root_type == "file" else 0,
+            file_count=1,
+            max_mtime_ns=ent.mtime_ns,
+            has_excluded=False,
+            branch_path=br.path,
+            disk_name=br.disk_name,
+        )
+    tot_sz = 0
+    f_cnt = 0
+    max_mt = 0
+    has_exc = False
+    for sub_rel, ent in entries.items():
+        if _entry_is_excluded(sub_rel, ent, entries):
+            has_exc = True
+        if ent.entry_type == "file":
+            tot_sz += ent.size_bytes
+            f_cnt += 1
+            max_mt = max(max_mt, ent.mtime_ns)
+    if f_cnt == 0 and not has_exc:
+        return None
+    return UnitInfo(
+        unit_type="dir",
+        rel_path=unit_rel,
+        size_bytes=tot_sz,
+        file_count=f_cnt,
+        max_mtime_ns=max_mt,
+        has_excluded=has_exc,
+        branch_path=br.path,
+        disk_name=br.disk_name,
+    )
+
+
+@dataclass(slots=True)
+class _ResolvedFilePlan:
+    unit_rel: str
+    file_rel: str
+    full_rel: str
+    entry_type: Literal["file", "symlink"]
+    win_br: BranchInfo
+    win_entry: UnitEntryInfo
+    blake2b: str
+    symlink_target: str
+    present_paths: set[str]
+    outdated_targets: dict[str, tuple[int, int]]
+    target_branches: list[BranchInfo]
+    manifest_row: ReplicaManifestEntry | None
+    has_pending_copy: bool = False
+    needs_manifest_upsert: bool = False
+
+
+@dataclass(slots=True)
+class _PlannedCopyOp:
+    file_plan: _ResolvedFilePlan
+    dst_br: BranchInfo
+    mode: Literal["create", "fast_forward"]
+    exp_dst_size: int = 0
+    exp_dst_mtime_ns: int = 0
+
+
 def _collect_unit_replica_ctx(
     vault: VaultConfig,
     snapshot: PoolSnapshot,
@@ -1657,7 +2681,7 @@ def _collect_unit_replica_ctx(
         if br.is_staging and br.path.rstrip("/") not in nonwarm_set:
             continue
         unit = snapshot.branch_units.get((vault.name, br.path), {}).get(rel_path)
-        if unit is None or unit.has_excluded:
+        if unit is None or (unit.has_excluded and (vault.storage.replication <= 1 or unit.unit_type == "file")):
             continue
         is_healthy_rw = (
             br.mode == "RW"
@@ -1709,165 +2733,781 @@ def _sync_replicas(
             )
             return True
 
-    rw = active_rw_branches(vault, snapshot)
-    ro = [
+    if vault.storage.replication <= 1:
+        return True
+
+    healthy_rw = active_rw_branches(vault, snapshot)
+    healthy_ro = [
         b
         for b in snapshot.vault_branches.get(vault.name, ())
         if b.mode == "RO" and not b.is_drained and not b.is_removing and not b.is_staging
     ]
-    if vault.storage.replication <= 1 or len(rw) + len(ro) < 2:
+    total_healthy = len(healthy_rw) + len(healthy_ro)
+    if total_healthy < 1:
         return True
 
-    rep_summary = analyze_replicas(vault, snapshot)
     nonwarm_set = _nonwarm_staging_set(vault)
-
-    all_rels: set[str] = set()
-    for br in snapshot.vault_branches.get(vault.name, ()):
-        if br.is_staging and br.path.rstrip("/") not in nonwarm_set:
-            continue
-        for rel, u in snapshot.branch_units.get((vault.name, br.path), {}).items():
-            if not u.has_excluded:
-                all_rels.add(rel)
-
-    if not rep_summary.needs_sync and not any(
-        rel in snapshot.branch_units.get((vault.name, b.path), {})
-        for b in snapshot.vault_branches.get(vault.name, ())
-        if b.is_cordoned or b.is_drained or b.is_removing or b.path.rstrip("/") in nonwarm_set
-        for rel in all_rels
-    ):
+    relevant_branches = [
+        br
+        for br in snapshot.vault_branches.get(vault.name, ())
+        if not (br.is_staging and br.path.rstrip("/") not in nonwarm_set)
+    ]
+    if len(relevant_branches) < 2 and (db is None or not db.list_replica_manifest()):
         return True
 
-    sorted_rels = sorted(all_rels, key=fs_key)
-    changes = 0
+    target_replicas = min(vault.storage.replication, total_healthy)
+    healthy_rw_paths = {b.path for b in healthy_rw}
+    healthy_ro_paths = {b.path for b in healthy_ro}
+    healthy_paths = healthy_rw_paths | healthy_ro_paths
     sim_backend = _sim_overlay(backend)
     min_free = vault.effective_min_free_bytes
     role = resolve_vault_role(vault, pool_vaults)
 
-    # Phase A: Update stale replicas on healthy RW branches (incremental dir sync!)
-    stale_jobs: list[tuple[TransferJob, BranchInfo, UnitInfo]] = []
-    for rel in sorted_rels:
-        ctx = _collect_unit_replica_ctx(vault, snapshot, rel)
-        if ctx is None:
-            continue
-        auth_unit, healthy_rw, _healthy_ro, auth_br = ctx
-        auth_sig = _replica_sig(
-            auth_br.path, auth_unit, non_posix=backend.is_non_posix(auth_br.path)
+    sorted_rels = _discover_vault_unit_rels(vault, relevant_branches, snapshot, db, backend)
+    if not sorted_rels:
+        return True
+
+    changes = 0
+    manifest_deletes: list[tuple[str, str]] = []
+    manifest_upserts: dict[tuple[str, str], ReplicaManifestEntry] = {}
+    all_file_plans: dict[tuple[str, str], _ResolvedFilePlan] = {}
+    pending_copies: list[_PlannedCopyOp] = []
+    unit_target_branches: dict[str, list[BranchInfo]] = {}
+    unit_root_types: dict[str, Literal["file", "dir", "symlink", ""]] = {}
+    unit_dirs_to_sync: dict[str, dict[str, tuple[int, os.stat_result | None]]] = {}
+    unit_has_skipped_or_blocked: set[str] = set()
+    unit_initial_healthy: dict[str, list[BranchInfo]] = {}
+    sim_archived_paths: set[str] = set()
+
+    def _archive_and_record_conflict(
+        *,
+        unit_rel_c: str,
+        file_rel_c: str,
+        full_rel_c: str,
+        reason: str,
+        win_br: BranchInfo,
+        win_size: int,
+        win_mtime_ns: int,
+        win_b2: str,
+        lose_br: BranchInfo,
+        lose_size: int,
+        lose_mtime_ns: int,
+        lose_b2: str,
+    ) -> bool:
+        nonlocal changes
+        src_entry_p = Path(lose_br.path) / full_rel_c
+        writable_arch_root = (
+            Path(lose_br.path)
+            if lose_br.path in healthy_rw_paths
+            else (Path(healthy_rw[0].path) if healthy_rw else Path(lose_br.path))
         )
-        for rw_br in healthy_rw:
-            if rw_br.path == auth_br.path:
-                continue
-            rw_unit = snapshot.branch_units.get((vault.name, rw_br.path), {}).get(rel)
-            if rw_unit is None:
-                continue
-            rw_np = backend.is_non_posix(rw_br.path)
-            rw_sig = _replica_sig(rw_br.path, rw_unit, non_posix=rw_np)
-            if rw_sig != auth_sig:
-                logger.log(
-                    f"[REPLICATE-SYNC] Updating stale {auth_unit.unit_type} replica "
-                    f"{rw_br.disk_name}:{rel} from {auth_br.disk_name}"
-                )
-                job = TransferJob(
-                    job_id=f"rep-sync-{vault.name}-{uuid.uuid4().hex[:8]}",
-                    kind=TransferKind.REPLICATE,
-                    vault=vault.name,
-                    src_path=os.path.join(auth_br.path, rel),
-                    dst_path=os.path.join(rw_br.path, rel),
-                    rel_path=rel,
-                    unit_type=auth_unit.unit_type,
-                    size_bytes=auth_unit.size_bytes,
-                    src_disk="" if auth_br.is_staging else auth_br.disk_root,
-                    dst_disk=rw_br.disk_root,
-                    src_branch=auth_br.path,
-                    dst_branch=rw_br.path,
+        ts_lbl = datetime.fromtimestamp(backend.now()).strftime("%Y%m%d-%H%M%S")
+        tok = uuid.uuid4().hex[:4]
+        try:
+            abs_arch, arch_rel = archive_to_conflicts(
+                src_entry_p,
+                writable_arch_root,
+                full_rel_c,
+                disk_label=lose_br.disk_name,
+                timestamp_label=ts_lbl,
+                token=tok,
+                conflict_root=writable_arch_root / CONFLICT_DIR_NAME,
+                backend=backend,
+                verify_checksum=vault.rebalance.verify_checksum,
+                non_posix=backend.is_non_posix(lose_br.path)
+                or backend.is_non_posix(writable_arch_root),
+            )
+        except OSError as exc:
+            logger.log(
+                f"[ERROR] Failed archiving conflict for '{safe_display(full_rel_c)}' "
+                f"on {lose_br.disk_name}: {exc}"
+            )
+            return False
+
+        if sim_backend is not None:
+            sim_archived_paths.add(sim_backend._norm(src_entry_p))
+
+        arch_roots_sel = _select_conflict_archive_roots(
+            lose_br if lose_br.path in healthy_rw_paths else healthy_rw[0] if healthy_rw else lose_br,
+            healthy_rw,
+            target_replicas,
+        )
+        arch_roots: tuple[str, ...] = (os.fspath(writable_arch_root),)
+        if arch_roots_sel:
+            with suppress(OSError):
+                rep_roots = replicate_conflict_archive(
+                    abs_arch,
+                    arch_rel,
+                    arch_roots_sel,
+                    backend=backend,
                     verify_checksum=vault.rebalance.verify_checksum,
-                    non_posix=backend.is_non_posix(auth_br.path) or rw_np,
-                    atomic_swap=False,
-                    update_only=False,
-                    remove_source=False,
+                    non_posix=any(backend.is_non_posix(r) for r in arch_roots_sel),
                 )
-                stale_jobs.append((job, rw_br, auth_unit))
+                if rep_roots:
+                    arch_roots = rep_roots
 
-    if stale_jobs:
-        results = _run_scheduled_jobs(
-            scheduler,
-            [item[0] for item in stale_jobs],
-            db,
-            simulate=simulate,
-            preempt_cb=preempt_cb,
+        arch_csv = _disk_labels_from_roots(arch_roots, vault.branch_subdir)
+        if db is not None and not simulate:
+            db.record_replica_conflict(
+                ReplicaConflict(
+                    conflict_id=f"conf-{uuid.uuid4().hex[:12]}",
+                    unit_rel=unit_rel_c,
+                    file_rel=file_rel_c,
+                    reason=reason,
+                    winner_disk=win_br.disk_name,
+                    winner_size=win_size,
+                    winner_mtime_ns=win_mtime_ns,
+                    winner_blake2b=win_b2,
+                    loser_disk=lose_br.disk_name,
+                    loser_size=lose_size,
+                    loser_mtime_ns=lose_mtime_ns,
+                    loser_blake2b=lose_b2,
+                    archive_rel=arch_rel,
+                    archive_disks_csv=arch_csv,
+                    detected_at=float(backend.now()),
+                    status="open",
+                )
+            )
+        logger.log(
+            f"[CONFLICT] {lose_br.disk_name}:{safe_display(full_rel_c)} "
+            f"({reason}; winner={win_br.disk_name}) -> archived at {safe_display(arch_rel)}"
         )
-        unit_by_id = {item[0].job_id: (item[1], item[2]) for item in stale_jobs}
-        for res in results:
-            if not res.success:
-                if res.cancelled:
-                    return True
-                logger.log(f"[ERROR] Failed syncing stale replica '{res.job.rel_path}': {res.error}")
-                return False
-            dst_br, auth_u = unit_by_id[res.job.job_id]
-            snapshot.apply_copy(vault.name, dst_br.path, auth_u, dst_br.disk_root)
-            if simulate:
-                counters.copy_count += 1
-                counters.copy_bytes += auth_u.size_bytes
-            changes += 1
+        changes += 1
+        return True
 
-    # Phase B: Replicate under-replicated units up to target_replicas in parallel
-    target_replicas = rep_summary.target_replicas
-    if target_replicas >= 1:
-        pending_units: dict[str, tuple[UnitInfo, BranchInfo, list[BranchInfo]]] = {}
-        for rel in sorted_rels:
-            ctx = _collect_unit_replica_ctx(vault, snapshot, rel)
-            if ctx is None:
+    def _safe_hash_disk(path: Path) -> tuple[bool, str]:
+        if sim_backend is not None:
+            norm_p = sim_backend._norm(path)
+            if norm_p in sim_backend.virtual_files or sim_backend._is_under_deleted(norm_p):
+                return False, ""
+        if not os.path.isfile(path) or os.path.islink(path):
+            return False, ""
+        return True, compute_file_blake2b(path)
+
+    for unit_rel in sorted_rels:
+        existing_branches = [
+            br
+            for br in relevant_branches
+            if branch_unit_exists(br.path, unit_rel, backend=backend)
+        ]
+        unit_manifest = db.get_replica_manifest_for_unit(unit_rel) if db is not None else {}
+
+        if not existing_branches:
+            for f_rel in unit_manifest:
+                manifest_deletes.append((unit_rel, f_rel))
+            continue
+
+        existing_healthy = [br for br in existing_branches if br.path in healthy_paths]
+        unit_initial_healthy[unit_rel] = list(existing_healthy)
+
+        # Inspect unit root types to detect root-level file-vs-dir-vs-symlink collisions.
+        root_infos: list[tuple[BranchInfo, Literal["file", "dir", "symlink"], int, int]] = []
+        for br in existing_branches:
+            rtype, rsz, rmt = _unit_root_info(Path(br.path) / unit_rel, sim_backend)
+            if rtype:
+                root_infos.append((br, rtype, rsz, rmt))
+        if not root_infos:
+            continue
+
+        distinct_root_types = {item[1] for item in root_infos}
+        winning_root_type: Literal["file", "dir", "symlink"] = root_infos[0][1]
+        skip_unit = False
+
+        if len(distinct_root_types) > 1:
+            # Estimate effective directory size/mtime for deterministic tie-breaking.
+            scored_roots: list[tuple[BranchInfo, Literal["file", "dir", "symlink"], int, int]] = []
+            for br, rtype, rsz, rmt in root_infos:
+                if rtype == "dir":
+                    u_info = snapshot.branch_units.get((vault.name, br.path), {}).get(unit_rel)
+                    eff_sz = u_info.size_bytes if u_info is not None else 0
+                    eff_mt = max(rmt, u_info.max_mtime_ns if u_info is not None else 0)
+                    scored_roots.append((br, rtype, eff_sz, eff_mt))
+                else:
+                    scored_roots.append((br, rtype, rsz, rmt))
+
+            win_br_r, winning_root_type, win_sz_r, win_mt_r = min(
+                scored_roots,
+                key=lambda item: (
+                    -item[3],
+                    -_TYPE_PRIORITY[item[1]],
+                    -item[2],
+                    item[0].disk_name,
+                ),
+            )
+            win_b2_r = ""
+            if winning_root_type == "file":
+                ok_h, h_val = _safe_hash_disk(Path(win_br_r.path) / unit_rel)
+                if ok_h:
+                    win_b2_r = h_val
+
+            for lose_br, lose_type, lose_sz, lose_mt in scored_roots:
+                if lose_type == winning_root_type:
+                    continue
+                if lose_br.mode == "RO" or lose_br.is_seed or lose_br.is_cordoned:
+                    skip_unit = True
+                    unit_has_skipped_or_blocked.add(unit_rel)
+                    continue
+                if lose_type == "dir" and _dir_has_open_writer(
+                    Path(lose_br.path) / unit_rel, lose_br.path, vault.mount, backend
+                ):
+                    logger.log(
+                        f"[SKIP] Deferring type-conflict on {lose_br.disk_name}:{safe_display(unit_rel)} "
+                        "(active open writer)."
+                    )
+                    skip_unit = True
+                    unit_has_skipped_or_blocked.add(unit_rel)
+                    continue
+                lose_b2_r = ""
+                if lose_type == "file":
+                    ok_lh, lh_val = _safe_hash_disk(Path(lose_br.path) / unit_rel)
+                    if ok_lh:
+                        lose_b2_r = lh_val
+                if not _archive_and_record_conflict(
+                    unit_rel_c=unit_rel,
+                    file_rel_c=".",
+                    full_rel_c=unit_rel,
+                    reason="type-conflict",
+                    win_br=win_br_r,
+                    win_size=win_sz_r,
+                    win_mtime_ns=win_mt_r,
+                    win_b2=win_b2_r,
+                    lose_br=lose_br,
+                    lose_size=lose_sz,
+                    lose_mtime_ns=lose_mt,
+                    lose_b2=lose_b2_r,
+                ):
+                    return False
+
+            if skip_unit:
                 continue
-            auth_unit, healthy_rw, healthy_ro, auth_br = ctx
-            if len(healthy_rw) + len(healthy_ro) < target_replicas:
-                pending_units[rel] = (auth_unit, auth_br, healthy_rw)
 
-        inflight_dsts: set[tuple[str, str]] = set()
-        nospc_warned: set[str] = set()
+            if winning_root_type in ("file", "symlink"):
+                for f_rel in unit_manifest:
+                    if f_rel != ".":
+                        manifest_deletes.append((unit_rel, f_rel))
+            else:
+                if "." in unit_manifest:
+                    manifest_deletes.append((unit_rel, "."))
+                for lose_br, lose_type, _lsz, _lmt in scored_roots:
+                    if lose_type != "dir" and lose_br.path in healthy_rw_paths:
+                        if sim_backend is not None:
+                            sim_backend.mkdir(
+                                Path(lose_br.path) / unit_rel, parents=True, exist_ok=True
+                            )
+                        else:
+                            os.makedirs(Path(lose_br.path) / unit_rel, exist_ok=True)
 
-        def _pick_next_repl_jobs(busy: set[str]) -> list[TransferJob]:
-            picked: list[TransferJob] = []
-            sim_busy = set(busy)
-            for rel in sorted_rels:
-                entry = pending_units.get(rel)
-                if entry is None:
+        unit_root_types[unit_rel] = winning_root_type
+
+        # Scan entries per branch after root-type normalization.
+        branch_entries: dict[str, dict[str, UnitEntryInfo]] = {}
+        for br in existing_branches:
+            unit_p = Path(br.path) / unit_rel
+            if sim_backend is not None and sim_backend._norm(unit_p) in sim_archived_paths:
+                branch_entries[br.path] = {}
+                continue
+            if not branch_unit_exists(br.path, unit_rel, backend=backend):
+                branch_entries[br.path] = {}
+                continue
+            branch_entries[br.path] = scan_unit_entries(
+                unit_p,
+                vault.colocate,
+                unit_rel=unit_rel,
+                branch_path=br.path,
+                backend=backend,
+            )
+
+        all_file_rels = sorted(
+            set(unit_manifest.keys())
+            | {k for emap in branch_entries.values() for k in emap},
+            key=lambda k: (0 if k == "." else 1, k.count("/"), fs_key(k)),
+        )
+
+        global_blocked_prefixes: set[str] = set()
+        excluded_dir_prefixes: set[str] = set()
+        branch_blocked_prefixes: dict[str, set[str]] = {}
+        unit_file_plans: list[_ResolvedFilePlan] = []
+        unit_dirs: dict[str, tuple[int, os.stat_result | None]] = {}
+
+        if winning_root_type == "dir":
+            best_root_mt = 0
+            best_root_st: os.stat_result | None = None
+            for br in existing_branches:
+                u_abs = Path(br.path) / unit_rel
+                if os.path.isdir(u_abs) and not os.path.islink(u_abs):
+                    with suppress(OSError):
+                        rst = os.lstat(u_abs)
+                        if rst.st_mtime_ns >= best_root_mt:
+                            best_root_mt = rst.st_mtime_ns
+                            best_root_st = rst
+            unit_dirs[""] = (best_root_mt, best_root_st)
+
+        def _starts_with_any(rel_p: str, prefixes: set[str]) -> bool:
+            return any(rel_p.startswith(pref) for pref in prefixes)
+
+        for file_rel in all_file_rels:
+            if winning_root_type != "dir" and file_rel != ".":
+                continue
+            if _starts_with_any(file_rel, global_blocked_prefixes):
+                if file_rel in unit_manifest:
+                    manifest_deletes.append((unit_rel, file_rel))
+                continue
+            if _starts_with_any(file_rel, excluded_dir_prefixes):
+                unit_has_skipped_or_blocked.add(unit_rel)
+                continue
+
+            full_rel = f"{unit_rel}/{file_rel}" if file_rel != "." else unit_rel
+            present_entries: list[tuple[BranchInfo, UnitEntryInfo]] = []
+            for br in existing_branches:
+                b_blk = branch_blocked_prefixes.get(br.path)
+                if b_blk and _starts_with_any(file_rel, b_blk):
                     continue
-                auth_unit, auth_br, _cur_rw = entry
-                ctx_now = _collect_unit_replica_ctx(vault, snapshot, rel)
-                if ctx_now is None:
-                    pending_units.pop(rel, None)
+                ent = branch_entries.get(br.path, {}).get(file_rel)
+                if ent is not None:
+                    present_entries.append((br, ent))
+
+            # Rule (a): Per-file exclusion & active open-writer guard
+            excluded_hit = any(
+                _entry_is_excluded(file_rel, ent, branch_entries.get(br.path, {}))
+                for br, ent in present_entries
+            )
+            if excluded_hit:
+                unit_has_skipped_or_blocked.add(unit_rel)
+                if any(ent.entry_type == "dir" for _, ent in present_entries):
+                    excluded_dir_prefixes.add(f"{file_rel}/")
+                continue
+
+            open_hit = False
+            for br, ent in present_entries:
+                if ent.entry_type == "file":
+                    abs_f = Path(br.path) / full_rel
+                    if has_open_writer(
+                        abs_f,
+                        staging_root=br.path,
+                        vault_mount=vault.mount,
+                        backend=backend,
+                    ):
+                        open_hit = True
+                        break
+            if open_hit:
+                unit_has_skipped_or_blocked.add(unit_rel)
+                continue
+
+            # Rule (b): Confirmed epall delete (absent on ALL online branches)
+            if not present_entries:
+                if file_rel in unit_manifest:
+                    manifest_deletes.append((unit_rel, file_rel))
+                continue
+
+            manifest_row = unit_manifest.get(file_rel)
+
+            # Rule (c): Type collision at file_rel
+            entry_types = {ent.entry_type for _, ent in present_entries}
+            if len(entry_types) > 1:
+                win_br_e, win_ent_e = min(
+                    present_entries,
+                    key=lambda item: (
+                        -item[1].mtime_ns,
+                        -_TYPE_PRIORITY[item[1].entry_type],
+                        -item[1].size_bytes,
+                        item[0].disk_name,
+                    ),
+                )
+                win_b2_e = ""
+                if win_ent_e.entry_type == "file":
+                    ok_w, w_val = _safe_hash_disk(Path(win_br_e.path) / full_rel)
+                    if ok_w:
+                        win_b2_e = w_val
+
+                type_blocked = False
+                kept_entries: list[tuple[BranchInfo, UnitEntryInfo]] = []
+                for br, ent in present_entries:
+                    if ent.entry_type == win_ent_e.entry_type:
+                        kept_entries.append((br, ent))
+                        continue
+                    if br.mode == "RO" or br.is_seed or br.is_cordoned:
+                        type_blocked = True
+                        unit_has_skipped_or_blocked.add(unit_rel)
+                        continue
+                    if ent.entry_type == "dir" and _dir_has_open_writer(
+                        Path(br.path) / full_rel, br.path, vault.mount, backend
+                    ):
+                        logger.log(
+                            f"[SKIP] Deferring type-conflict on {br.disk_name}:{safe_display(full_rel)} "
+                            "(active open writer)."
+                        )
+                        type_blocked = True
+                        unit_has_skipped_or_blocked.add(unit_rel)
+                        continue
+                    lose_b2_e = ""
+                    if ent.entry_type == "file":
+                        ok_l, l_val = _safe_hash_disk(Path(br.path) / full_rel)
+                        if ok_l:
+                            lose_b2_e = l_val
+                    if not _archive_and_record_conflict(
+                        unit_rel_c=unit_rel,
+                        file_rel_c=file_rel,
+                        full_rel_c=full_rel,
+                        reason="type-conflict",
+                        win_br=win_br_e,
+                        win_size=win_ent_e.size_bytes if win_ent_e.entry_type == "file" else 0,
+                        win_mtime_ns=win_ent_e.mtime_ns,
+                        win_b2=win_b2_e,
+                        lose_br=br,
+                        lose_size=ent.size_bytes if ent.entry_type == "file" else 0,
+                        lose_mtime_ns=ent.mtime_ns,
+                        lose_b2=lose_b2_e,
+                    ):
+                        return False
+                    if ent.entry_type == "dir":
+                        branch_blocked_prefixes.setdefault(br.path, set()).add(f"{file_rel}/")
+
+                if type_blocked or not kept_entries:
                     continue
-                auth_unit, healthy_rw_now, healthy_ro_now, auth_br = ctx_now
-                have_cnt = len(healthy_rw_now) + len(healthy_ro_now)
-                inflight_cnt = sum(1 for u, _b in inflight_dsts if u == rel)
-                if have_cnt + inflight_cnt >= target_replicas:
-                    if have_cnt >= target_replicas:
-                        pending_units.pop(rel, None)
+                if win_ent_e.entry_type in ("file", "symlink"):
+                    global_blocked_prefixes.add(f"{file_rel}/")
+                present_entries = kept_entries
+
+            resolved_type = present_entries[0][1].entry_type
+            if resolved_type == "dir":
+                max_dir_mt = max(ent.mtime_ns for _, ent in present_entries)
+                dir_st: os.stat_result | None = None
+                for br, ent in present_entries:
+                    d_abs = Path(br.path) / full_rel
+                    if os.path.isdir(d_abs) and not os.path.islink(d_abs):
+                        with suppress(OSError):
+                            st_cand = os.lstat(d_abs)
+                            if dir_st is None or ent.mtime_ns == max_dir_mt:
+                                dir_st = st_cand
+                unit_dirs[file_rel] = (max_dir_mt, dir_st)
+                continue
+
+            if resolved_type == "symlink":
+                distinct_targets = {ent.symlink_target for _, ent in present_entries}
+                present_set = {br.path for br, _ in present_entries}
+                outdated_links: dict[str, tuple[int, int]] = {}
+                if len(distinct_targets) == 1:
+                    win_br_s, win_ent_s = min(
+                        present_entries,
+                        key=lambda item: (
+                            0 if item[0].path in healthy_paths else 1,
+                            -item[1].mtime_ns,
+                            item[0].disk_name,
+                        ),
+                    )
+                else:
+                    # 3-way symlink check against manifest
+                    ff_sym_ok = False
+                    if manifest_row is not None and manifest_row.entry_type == "symlink":
+                        unmod_s = [
+                            (b, e)
+                            for b, e in present_entries
+                            if e.symlink_target == manifest_row.symlink_target
+                        ]
+                        mod_s = [
+                            (b, e)
+                            for b, e in present_entries
+                            if e.symlink_target != manifest_row.symlink_target
+                        ]
+                        mod_targets = {e.symlink_target for _, e in mod_s}
+                        if unmod_s and len(mod_targets) == 1:
+                            ff_sym_ok = True
+                            win_br_s, win_ent_s = min(
+                                mod_s,
+                                key=lambda item: (
+                                    0 if item[0].path in healthy_paths else 1,
+                                    -item[1].mtime_ns,
+                                    item[0].disk_name,
+                                ),
+                            )
+                            for ub, ue in unmod_s:
+                                if ub.path in healthy_rw_paths:
+                                    outdated_links[ub.path] = (ue.size_bytes, ue.mtime_ns)
+                    if not ff_sym_ok:
+                        win_br_s, win_ent_s = min(
+                            present_entries,
+                            key=lambda item: (-item[1].mtime_ns, -item[1].size_bytes, item[0].disk_name),
+                        )
+                        for lose_br, lose_ent in present_entries:
+                            if (
+                                lose_br.path == win_br_s.path
+                                or lose_ent.symlink_target == win_ent_s.symlink_target
+                            ):
+                                continue
+                            if lose_br.mode == "RO" or lose_br.is_seed or lose_br.is_cordoned:
+                                unit_has_skipped_or_blocked.add(unit_rel)
+                                continue
+                            if not _archive_and_record_conflict(
+                                unit_rel_c=unit_rel,
+                                file_rel_c=file_rel,
+                                full_rel_c=full_rel,
+                                reason="content-conflict",
+                                win_br=win_br_s,
+                                win_size=0,
+                                win_mtime_ns=win_ent_s.mtime_ns,
+                                win_b2="",
+                                lose_br=lose_br,
+                                lose_size=0,
+                                lose_mtime_ns=lose_ent.mtime_ns,
+                                lose_b2="",
+                            ):
+                                return False
+                            present_set.discard(lose_br.path)
+
+                unit_file_plans.append(
+                    _ResolvedFilePlan(
+                        unit_rel=unit_rel,
+                        file_rel=file_rel,
+                        full_rel=full_rel,
+                        entry_type="symlink",
+                        win_br=win_br_s,
+                        win_entry=win_ent_s,
+                        blake2b="",
+                        symlink_target=win_ent_s.symlink_target,
+                        present_paths=present_set,
+                        outdated_targets=outdated_links,
+                        target_branches=[],
+                        manifest_row=manifest_row,
+                    )
+                )
+                continue
+
+            # Regular file 3-way resolution
+            any_np = any(backend.is_non_posix(br.path) for br, _ in present_entries)
+            _ref_br, ref_ent = present_entries[0]
+            all_meta_same = all(
+                _meta_matches(
+                    ent.size_bytes,
+                    ent.mtime_ns,
+                    ref_ent.size_bytes,
+                    ref_ent.mtime_ns,
+                    non_posix=any_np or backend.is_non_posix(br.path),
+                )
+                for br, ent in present_entries[1:]
+            )
+
+            present_set_f = {br.path for br, _ in present_entries}
+            outdated_f: dict[str, tuple[int, int]] = {}
+            resolved_b2 = ""
+
+            if all_meta_same:
+                win_br_f, win_ent_f = min(
+                    present_entries,
+                    key=lambda item: (
+                        0 if item[0].path in healthy_paths else 1,
+                        0 if not item[0].is_staging else 1,
+                        -item[1].mtime_ns,
+                        item[0].disk_name,
+                    ),
+                )
+                if (
+                    manifest_row is not None
+                    and manifest_row.entry_type == "file"
+                    and manifest_row.blake2b
+                    and _meta_matches(
+                        manifest_row.size_bytes,
+                        manifest_row.mtime_ns,
+                        win_ent_f.size_bytes,
+                        win_ent_f.mtime_ns,
+                        non_posix=any_np,
+                    )
+                ):
+                    resolved_b2 = manifest_row.blake2b
+            else:
+                # Metadata differs -> hash present copies on disk
+                hashed_entries: list[tuple[BranchInfo, UnitEntryInfo, str, bool]] = []
+                hash_err = False
+                for br, ent in present_entries:
+                    abs_f = Path(br.path) / full_rel
+                    try:
+                        on_disk_ok, b2 = _safe_hash_disk(abs_f)
+                    except OSError as exc:
+                        logger.log(
+                            f"[SKIP] Skipping '{safe_display(full_rel)}' on {br.disk_name}: {exc}"
+                        )
+                        hash_err = True
+                        break
+                    sig_b2 = b2 if on_disk_ok else f"__sim_sz_{ent.size_bytes}_{ent.mtime_ns}"
+                    hashed_entries.append((br, ent, sig_b2, on_disk_ok))
+                if hash_err:
+                    unit_has_skipped_or_blocked.add(unit_rel)
                     continue
 
-                src_disk = "" if auth_br.is_staging else auth_br.disk_root
-                if src_disk and src_disk in sim_busy:
-                    continue
+                distinct_sigs = {item[2] for item in hashed_entries}
+                if len(distinct_sigs) == 1:
+                    # Identical BLAKE2b across copies -> converge mtime_ns cleanly (ZERO conflict!)
+                    max_mt = max(item[1].mtime_ns for item in hashed_entries)
+                    win_br_f, win_ent_raw, win_sig, win_on_disk = min(
+                        hashed_entries,
+                        key=lambda item: (
+                            0 if item[0].path in healthy_paths else 1,
+                            -item[1].mtime_ns,
+                            item[0].disk_name,
+                        ),
+                    )
+                    win_ent_f = replace(win_ent_raw, mtime_ns=max_mt)
+                    resolved_b2 = win_sig if win_on_disk else ""
+                    win_atime_ns = max_mt
+                    if win_on_disk:
+                        with suppress(OSError):
+                            win_atime_ns = os.lstat(Path(win_br_f.path) / full_rel).st_atime_ns
+                    for br, ent, _sig, on_disk_ok in hashed_entries:
+                        if br.path not in healthy_rw_paths or not on_disk_ok:
+                            continue
+                        br_np = any_np or backend.is_non_posix(br.path)
+                        tol = NON_POSIX_MTIME_TOLERANCE_NS if br_np else 0
+                        if abs(ent.mtime_ns - max_mt) > tol:
+                            if not simulate:
+                                with suppress(OSError):
+                                    os.utime(
+                                        Path(br.path) / full_rel,
+                                        ns=(win_atime_ns, max_mt),
+                                    )
+                            logger.log(
+                                f"[MTIME-SYNC] Converged mtime on {br.disk_name}:{safe_display(full_rel)} "
+                                "(identical BLAKE2b)."
+                            )
+                            changes += 1
+                else:
+                    # Hashes differ -> check 3-way fast-forward against replica_manifest
+                    ff_ok = False
+                    if manifest_row is not None and manifest_row.entry_type == "file":
+                        unmod_f: list[tuple[BranchInfo, UnitEntryInfo, str, bool]] = []
+                        mod_f: list[tuple[BranchInfo, UnitEntryInfo, str, bool]] = []
+                        for br, ent, sig, on_disk_ok in hashed_entries:
+                            if manifest_row.blake2b and on_disk_ok:
+                                is_unmod = (
+                                    ent.size_bytes == manifest_row.size_bytes
+                                    and sig == manifest_row.blake2b
+                                )
+                            else:
+                                is_unmod = _meta_matches(
+                                    ent.size_bytes,
+                                    ent.mtime_ns,
+                                    manifest_row.size_bytes,
+                                    manifest_row.mtime_ns,
+                                    non_posix=any_np or backend.is_non_posix(br.path),
+                                )
+                            if is_unmod:
+                                unmod_f.append((br, ent, sig, on_disk_ok))
+                            else:
+                                mod_f.append((br, ent, sig, on_disk_ok))
 
-                excluded_brs = {b.path for b in healthy_rw_now} | {
-                    b for u, b in inflight_dsts if u == rel
-                }
+                        mod_sigs = {item[2] for item in mod_f}
+                        if unmod_f and len(mod_sigs) == 1:
+                            ff_ok = True
+                            win_br_f, win_ent_f, win_sig, win_on_disk = min(
+                                mod_f,
+                                key=lambda item: (
+                                    0 if item[0].path in healthy_paths else 1,
+                                    -item[1].mtime_ns,
+                                    item[0].disk_name,
+                                ),
+                            )
+                            resolved_b2 = win_sig if win_on_disk else ""
+                            for ubr, uent, _usig, _uod in unmod_f:
+                                if ubr.path in healthy_rw_paths:
+                                    outdated_f[ubr.path] = (uent.size_bytes, uent.mtime_ns)
+
+                    if not ff_ok:
+                        # True divergent content conflict
+                        win_br_f, win_ent_f, win_sig, win_on_disk = min(
+                            hashed_entries,
+                            key=lambda item: (
+                                -item[1].mtime_ns,
+                                -item[1].size_bytes,
+                                item[0].disk_name,
+                            ),
+                        )
+                        resolved_b2 = win_sig if win_on_disk else ""
+                        for lose_br, lose_ent, lose_sig, lose_on_disk in hashed_entries:
+                            if lose_br.path == win_br_f.path:
+                                continue
+                            if (
+                                lose_sig == win_sig
+                                and lose_ent.size_bytes == win_ent_f.size_bytes
+                            ):
+                                if (
+                                    not simulate
+                                    and lose_on_disk
+                                    and lose_br.path in healthy_rw_paths
+                                    and lose_ent.mtime_ns != win_ent_f.mtime_ns
+                                ):
+                                    with suppress(OSError):
+                                        os.utime(
+                                            Path(lose_br.path) / full_rel,
+                                            ns=(win_ent_f.mtime_ns, win_ent_f.mtime_ns),
+                                        )
+                                continue
+                            if (
+                                lose_br.mode == "RO"
+                                or lose_br.is_seed
+                                or lose_br.is_cordoned
+                            ):
+                                unit_has_skipped_or_blocked.add(unit_rel)
+                                continue
+                            if not _archive_and_record_conflict(
+                                unit_rel_c=unit_rel,
+                                file_rel_c=file_rel,
+                                full_rel_c=full_rel,
+                                reason="content-conflict",
+                                win_br=win_br_f,
+                                win_size=win_ent_f.size_bytes,
+                                win_mtime_ns=win_ent_f.mtime_ns,
+                                win_b2=resolved_b2,
+                                lose_br=lose_br,
+                                lose_size=lose_ent.size_bytes,
+                                lose_mtime_ns=lose_ent.mtime_ns,
+                                lose_b2=lose_sig if lose_on_disk else "",
+                            ):
+                                return False
+                            present_set_f.discard(lose_br.path)
+
+            unit_file_plans.append(
+                _ResolvedFilePlan(
+                    unit_rel=unit_rel,
+                    file_rel=file_rel,
+                    full_rel=full_rel,
+                    entry_type="file",
+                    win_br=win_br_f,
+                    win_entry=win_ent_f,
+                    blake2b=resolved_b2,
+                    symlink_target="",
+                    present_paths=present_set_f,
+                    outdated_targets=outdated_f,
+                    target_branches=[],
+                    manifest_row=manifest_row,
+                )
+            )
+
+        # Select target branches for unit_rel:
+        # Keep ALL existing healthy branches holding unit_rel; pick clean additional branches ONLY if < target_replicas.
+        chosen_targets = list(existing_healthy)
+        if len(chosen_targets) < target_replicas and unit_file_plans:
+            needed_new_bytes = sum(
+                fp.win_entry.size_bytes for fp in unit_file_plans if fp.entry_type == "file"
+            )
+            while len(chosen_targets) < target_replicas:
+                excluded_brs = {b.path for b in chosen_targets}
                 dst_br = pick_destination_branch_for_size(
                     vault,
                     snapshot,
-                    auth_unit.size_bytes,
+                    needed_new_bytes,
+                    rel_path=unit_rel,
                     excluded_branches=excluded_brs,
-                    busy_disks=sim_busy,
                     role=role,
                     pool_vaults=pool_vaults,
+                    backend=backend,
                 )
-                if dst_br is None and vault.pool:
+                if dst_br is None and vault.pool and priv_mgr.active_worker_threads == 0:
                     avail_cands = [
                         b
                         for b in active_rw_branches(vault, snapshot)
-                        if b.path not in excluded_brs and b.disk_root not in sim_busy
+                        if b.path not in excluded_brs
+                        and not branch_unit_exists(b.path, unit_rel, backend=backend)
                     ]
                     cand_br = max(avail_cands, key=lambda b: b.avail_bytes, default=None)
-                    if cand_br is not None and priv_mgr.active_worker_threads == 0:
+                    if cand_br is not None:
                         slot = cand_br.slot or cand_br.disk_name.removeprefix("disk")
                         if _reap_space_on_disk(
                             vault,
@@ -1875,7 +3515,7 @@ def _sync_replicas(
                             snapshot,
                             cand_br.disk_root,
                             slot,
-                            auth_unit.size_bytes + min_free,
+                            needed_new_bytes + min_free,
                             cand_br.avail_bytes,
                             f"replication target={target_replicas}",
                             target_branch=cand_br.path,
@@ -1890,149 +3530,733 @@ def _sync_replicas(
                                     b
                                     for b in active_rw_branches(vault, snapshot)
                                     if b.path == cand_br.path
-                                    and b.avail_bytes >= auth_unit.size_bytes + min_free
+                                    and b.avail_bytes >= needed_new_bytes + min_free
+                                    and not branch_unit_exists(b.path, unit_rel, backend=backend)
                                 ),
                                 None,
                             )
-
                 if dst_br is None:
-                    if rel not in nospc_warned and not inflight_dsts:
-                        nospc_warned.add(rel)
-                        logger.log_passive(
-                            "WARN",
-                            f"[WARN] Insufficient free space to replicate '{rel}' "
-                            f"to {target_replicas} copies.",
-                            key=f"REPL-NOSPC:{rel}",
+                    logger.log_passive(
+                        "WARN",
+                        f"[WARN] Insufficient free space to replicate '{safe_display(unit_rel)}' "
+                        f"to {target_replicas} copies.",
+                        key=f"REPL-NOSPC:{unit_rel}",
+                    )
+                    break
+                chosen_targets.append(dst_br)
+
+        unit_target_branches[unit_rel] = chosen_targets
+        if unit_dirs:
+            unit_dirs_to_sync[unit_rel] = unit_dirs
+
+        # Queue per-file copies and immediate symlink syncs across writable target branches
+        for fp in unit_file_plans:
+            fp.target_branches = list(chosen_targets)
+            all_file_plans[(fp.unit_rel, fp.file_rel)] = fp
+
+            if fp.entry_type == "symlink":
+                for dst_br in chosen_targets:
+                    if dst_br.path not in healthy_rw_paths:
+                        continue
+                    dst_np = backend.is_non_posix(dst_br.path)
+                    if dst_np:
+                        continue
+                    need_link = (dst_br.path not in fp.present_paths) or (
+                        dst_br.path in fp.outdated_targets
+                    )
+                    if not need_link:
+                        continue
+                    exp_old_tgt = (
+                        fp.win_entry.symlink_target
+                        if dst_br.path not in fp.outdated_targets
+                        else (fp.manifest_row.symlink_target if fp.manifest_row else None)
+                    )
+                    try:
+                        placed = _place_symlink_safe(
+                            fp.symlink_target,
+                            Path(dst_br.path) / fp.full_rel,
+                            mtime_ns=fp.win_entry.mtime_ns,
+                            non_posix=dst_np,
+                            backend=backend,
+                            replace_expected_target=(
+                                exp_old_tgt if dst_br.path in fp.outdated_targets else None
+                            ),
                         )
+                        if placed:
+                            fp.present_paths.add(dst_br.path)
+                            fp.outdated_targets.pop(dst_br.path, None)
+                            logger.log(
+                                f"[REPLICATE] Synced symlink {fp.win_br.disk_name}:{safe_display(fp.full_rel)} "
+                                f"-> {dst_br.disk_name}"
+                            )
+                            if simulate:
+                                counters.copy_count += 1
+                            changes += 1
+                    except FileExistsError:
+                        unit_has_skipped_or_blocked.add(unit_rel)
+                continue
+
+            for dst_br in chosen_targets:
+                if dst_br.path not in healthy_rw_paths:
                     continue
+                if dst_br.path in fp.outdated_targets:
+                    exp_sz, exp_mt = fp.outdated_targets[dst_br.path]
+                    pending_copies.append(
+                        _PlannedCopyOp(
+                            file_plan=fp,
+                            dst_br=dst_br,
+                            mode="fast_forward",
+                            exp_dst_size=exp_sz,
+                            exp_dst_mtime_ns=exp_mt,
+                        )
+                    )
+                    fp.has_pending_copy = True
+                elif dst_br.path not in fp.present_paths:
+                    pending_copies.append(
+                        _PlannedCopyOp(
+                            file_plan=fp,
+                            dst_br=dst_br,
+                            mode="create",
+                        )
+                    )
+                    fp.has_pending_copy = True
 
+    # Delete confirmed epall-removed entries from replica_manifest
+    if manifest_deletes and db is not None and not simulate:
+        db.delete_replica_manifest_entries(manifest_deletes)
+
+    # Step B: Execute file copy ops in disjoint-spindle waves with -1 pool reaping
+    copied_hashes: dict[str, str] = {}
+    failed_dests: set[tuple[str, str, str]] = set()
+    raced_skips: set[tuple[str, str, str]] = set()
+    op_by_job_id: dict[str, _PlannedCopyOp] = {}
+
+    def _run_file_copy_job(
+        job: TransferJob,
+        cancel_ev: threading.Event,
+        prog_cb: Callable[[int, int], None] | None,
+    ) -> TransferResult:
+        t0 = time.monotonic()
+        op = op_by_job_id[job.job_id]
+        fp = op.file_plan
+        src_p = Path(job.src_path)
+        dst_p = Path(job.dst_path)
+
+        try:
+            if sim_backend is not None:
+                sim_backend.mkdir(dst_p.parent, parents=True, exist_ok=True)
+                sim_backend.simulate_copy(src_p, dst_p, job.size_bytes)
+                if prog_cb is not None:
+                    prog_cb(job.size_bytes, job.size_bytes)
+                return TransferResult(
+                    job=job,
+                    success=True,
+                    bytes_copied=job.size_bytes,
+                    files_copied=1,
+                    elapsed_seconds=time.monotonic() - t0,
+                )
+
+            if op.mode == "create":
+                try:
+                    fres = copy_file_verified(
+                        src_p,
+                        dst_p,
+                        backend=backend,
+                        verify_checksum=job.verify_checksum,
+                        expected_blake2b=fp.blake2b or None,
+                        non_posix=job.non_posix,
+                        cancel_event=cancel_ev,
+                        progress_cb=prog_cb,
+                        noreplace=True,
+                    )
+                    if fres.blake2b:
+                        copied_hashes[job.job_id] = fres.blake2b
+                    return TransferResult(
+                        job=job,
+                        success=True,
+                        bytes_copied=fres.bytes_copied,
+                        files_copied=1,
+                        elapsed_seconds=time.monotonic() - t0,
+                    )
+                except FileExistsError:
+                    # Mid-copy race at destination: never overwrite blindly.
+                    raced_skips.add((fp.unit_rel, fp.file_rel, op.dst_br.path))
+                    unit_has_skipped_or_blocked.add(fp.unit_rel)
+                    logger.log(
+                        f"[SKIP] Destination '{safe_display(fp.full_rel)}' appeared on "
+                        f"{op.dst_br.disk_name} mid-sync; deferring to next pass."
+                    )
+                    return TransferResult(
+                        job=job,
+                        success=True,
+                        bytes_copied=0,
+                        files_copied=0,
+                        elapsed_seconds=time.monotonic() - t0,
+                    )
+
+            # mode == "fast_forward": copy to temporary stage file, verify dst didn't change, replace
+            dst_p.parent.mkdir(parents=True, exist_ok=True)
+            stage_f = dst_p.parent / f".pelago-tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
+            try:
+                fres = copy_file_verified(
+                    src_p,
+                    stage_f,
+                    backend=backend,
+                    verify_checksum=job.verify_checksum,
+                    expected_blake2b=fp.blake2b or None,
+                    non_posix=job.non_posix,
+                    cancel_event=cancel_ev,
+                    progress_cb=prog_cb,
+                    atomic=False,
+                    sync_file=True,
+                    sync_parent_dir=False,
+                )
+                try:
+                    cur_dst_st = os.lstat(dst_p)
+                except OSError:
+                    cur_dst_st = None
+                if (
+                    cur_dst_st is None
+                    or not stat.S_ISREG(cur_dst_st.st_mode)
+                    or cur_dst_st.st_size != op.exp_dst_size
+                    or cur_dst_st.st_mtime_ns != op.exp_dst_mtime_ns
+                    or has_open_writer(
+                        dst_p,
+                        staging_root=op.dst_br.path,
+                        vault_mount=vault.mount,
+                        backend=backend,
+                    )
+                ):
+                    raced_skips.add((fp.unit_rel, fp.file_rel, op.dst_br.path))
+                    unit_has_skipped_or_blocked.add(fp.unit_rel)
+                    logger.log(
+                        f"[SKIP] Destination '{safe_display(fp.full_rel)}' changed on "
+                        f"{op.dst_br.disk_name} mid-sync; preserving concurrent write."
+                    )
+                    return TransferResult(
+                        job=job,
+                        success=True,
+                        bytes_copied=0,
+                        files_copied=0,
+                        elapsed_seconds=time.monotonic() - t0,
+                    )
+                os.replace(stage_f, dst_p)
+                with suppress(OSError):
+                    dfd = os.open(dst_p.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+                    try:
+                        os.fsync(dfd)
+                    finally:
+                        os.close(dfd)
+                if fres.blake2b:
+                    copied_hashes[job.job_id] = fres.blake2b
+                return TransferResult(
+                    job=job,
+                    success=True,
+                    bytes_copied=fres.bytes_copied,
+                    files_copied=1,
+                    elapsed_seconds=time.monotonic() - t0,
+                )
+            finally:
+                if os.path.lexists(stage_f):
+                    with suppress(OSError):
+                        os.unlink(stage_f)
+        except TransferCancelledError:
+            return TransferResult(
+                job=job,
+                success=False,
+                elapsed_seconds=time.monotonic() - t0,
+                cancelled=True,
+                error="cancelled",
+            )
+        except OSError as exc:
+            return TransferResult(
+                job=job,
+                success=False,
+                elapsed_seconds=time.monotonic() - t0,
+                cancelled=False,
+                error=str(exc),
+            )
+
+    remaining_ops = list(pending_copies)
+    while remaining_ops:
+        wave_jobs: list[TransferJob] = []
+        wave_reservations: dict[str, tuple[BranchInfo, int]] = {}
+        busy_disks: set[str] = set()
+        inflight_file_keys: set[str] = set()
+        next_remaining: list[_PlannedCopyOp] = []
+
+        for op in remaining_ops:
+            fp = op.file_plan
+            src_disk = "" if fp.win_br.is_staging else fp.win_br.disk_root
+            dst_disk = op.dst_br.disk_root
+            if (
+                (src_disk and src_disk in busy_disks)
+                or dst_disk in busy_disks
+                or fp.full_rel in inflight_file_keys
+            ):
+                next_remaining.append(op)
+                continue
+
+            net_needed = (
+                fp.win_entry.size_bytes
+                if op.mode == "create"
+                else max(0, fp.win_entry.size_bytes - op.exp_dst_size)
+            )
+            cur_br = next(
+                (b for b in active_rw_branches(vault, snapshot) if b.path == op.dst_br.path),
+                op.dst_br,
+            )
+            cur_st = snapshot.disk_stats.get(dst_disk)
+            cur_avail = cur_st.avail_bytes if cur_st is not None else cur_br.avail_bytes
+            if (
+                cur_avail < net_needed + min_free
+                and vault.pool
+                and priv_mgr.active_worker_threads == 0
+            ):
+                slot = cur_br.slot or cur_br.disk_name.removeprefix("disk")
+                _reap_space_on_disk(
+                    vault,
+                    pool_vaults,
+                    snapshot,
+                    dst_disk,
+                    slot,
+                    net_needed + min_free,
+                    cur_avail,
+                    f"replication target={target_replicas}",
+                    target_branch=op.dst_br.path,
+                    backend=backend,
+                    priv_mgr=priv_mgr,
+                    logger=logger,
+                    counters=counters,
+                    simulate=simulate,
+                )
+                cur_st = snapshot.disk_stats.get(dst_disk)
+                cur_avail = cur_st.avail_bytes if cur_st is not None else cur_br.avail_bytes
+
+            if cur_avail < net_needed + min_free:
+                failed_dests.add((fp.unit_rel, fp.file_rel, op.dst_br.path))
+                unit_has_skipped_or_blocked.add(fp.unit_rel)
+                logger.log_passive(
+                    "WARN",
+                    f"[WARN] Insufficient free space on {op.dst_br.disk_name} to replicate "
+                    f"'{safe_display(fp.full_rel)}'.",
+                    key=f"REPL-NOSPC:{fp.unit_rel}",
+                )
+                continue
+
+            if op.mode == "fast_forward":
                 logger.log(
-                    f"[REPLICATE] Copying {auth_unit.unit_type} "
-                    f"{auth_br.disk_name}:{rel} ({format_bytes(auth_unit.size_bytes)}) "
-                    f"-> {dst_br.disk_name}"
+                    f"[REPLICATE-SYNC] Updating {op.dst_br.disk_name}:{safe_display(fp.full_rel)} "
+                    f"from {fp.win_br.disk_name}"
                 )
-                if src_disk:
-                    sim_busy.add(src_disk)
-                sim_busy.add(dst_br.disk_root)
-                inflight_dsts.add((rel, dst_br.path))
-                snapshot.apply_copy(vault.name, dst_br.path, auth_unit, dst_br.disk_root)
-                picked.append(
-                    TransferJob(
-                        job_id=f"rep-{vault.name}-{uuid.uuid4().hex[:8]}",
-                        kind=TransferKind.REPLICATE,
-                        vault=vault.name,
-                        src_path=os.path.join(auth_br.path, rel),
-                        dst_path=os.path.join(dst_br.path, rel),
-                        rel_path=rel,
-                        unit_type=auth_unit.unit_type,
-                        size_bytes=auth_unit.size_bytes,
-                        src_disk=src_disk,
-                        dst_disk=dst_br.disk_root,
-                        src_branch=auth_br.path,
-                        dst_branch=dst_br.path,
-                        verify_checksum=vault.rebalance.verify_checksum,
-                        non_posix=backend.is_non_posix(auth_br.path)
-                        or backend.is_non_posix(dst_br.path),
-                        atomic_swap=True,
-                        update_only=False,
-                        remove_source=False,
-                    )
+            else:
+                logger.log(
+                    f"[REPLICATE] Copying file {fp.win_br.disk_name}:{safe_display(fp.full_rel)} "
+                    f"({format_bytes(fp.win_entry.size_bytes)}) -> {op.dst_br.disk_name}"
                 )
-            return picked
 
-        # Run waves (picking/reaping cleanly on coordinator between waves)
-        while pending_units:
-            initial_jobs = _pick_next_repl_jobs(set())
-            if not initial_jobs:
-                break
+            if src_disk:
+                busy_disks.add(src_disk)
+            busy_disks.add(dst_disk)
+            inflight_file_keys.add(fp.full_rel)
+            snapshot._adjust_disk_avail(dst_disk, -net_needed)
+            jid = f"rep-{vault.name}-{uuid.uuid4().hex[:8]}"
+            job = TransferJob(
+                job_id=jid,
+                kind=TransferKind.REPLICATE,
+                vault=vault.name,
+                src_path=os.path.join(fp.win_br.path, fp.full_rel),
+                dst_path=os.path.join(op.dst_br.path, fp.full_rel),
+                rel_path=fp.full_rel,
+                unit_type="file",
+                size_bytes=fp.win_entry.size_bytes,
+                src_disk=src_disk,
+                dst_disk=dst_disk,
+                src_branch=fp.win_br.path,
+                dst_branch=op.dst_br.path,
+                verify_checksum=vault.rebalance.verify_checksum,
+                non_posix=backend.is_non_posix(fp.win_br.path)
+                or backend.is_non_posix(op.dst_br.path),
+                atomic_swap=False,
+                update_only=False,
+                remove_source=False,
+            )
+            op_by_job_id[jid] = op
+            wave_reservations[jid] = (op.dst_br, net_needed)
+            wave_jobs.append(job)
 
-            def _on_repl_complete(res: TransferResult) -> Sequence[TransferJob] | None:
-                nonlocal changes
-                inflight_dsts.discard((res.job.rel_path, res.job.dst_branch))
-                if not res.success:
-                    snapshot.apply_delete(
-                        vault.name,
-                        res.job.dst_branch,
-                        res.job.rel_path,
-                        res.job.size_bytes,
-                        res.job.dst_disk,
-                    )
-                    return None
+        if not wave_jobs:
+            break
+
+        wave_results = _run_scheduled_jobs(
+            scheduler,
+            wave_jobs,
+            db,
+            simulate=simulate,
+            preempt_cb=preempt_cb,
+            exec_fn=_run_file_copy_job,
+        )
+        for jid, (res_br, res_bytes) in wave_reservations.items():
+            snapshot._adjust_disk_avail(res_br.disk_root, res_bytes)
+
+        for res in wave_results:
+            op = op_by_job_id[res.job.job_id]
+            fp = op.file_plan
+            if not res.success:
+                if res.cancelled:
+                    return True
+                logger.log(
+                    f"[ERROR] Replication failed for '{safe_display(res.job.rel_path)}': {res.error}"
+                )
+                return False
+            if (fp.unit_rel, fp.file_rel, op.dst_br.path) not in raced_skips:
+                fp.present_paths.add(op.dst_br.path)
+                fp.outdated_targets.pop(op.dst_br.path, None)
+                if res.job.job_id in copied_hashes and not fp.blake2b:
+                    fp.blake2b = copied_hashes[res.job.job_id]
                 if simulate:
                     counters.copy_count += 1
-                    counters.copy_bytes += res.job.size_bytes
-                changes += 1
-                # Refill for units that don't require root reap
-                if not vault.pool:
-                    return _pick_next_repl_jobs(scheduler.busy_disks)
-                return None
+                    counters.copy_bytes += res.bytes_copied
+                if res.files_copied > 0:
+                    changes += 1
 
-            wave_results = _run_scheduled_jobs(
-                scheduler,
-                initial_jobs,
-                db,
-                simulate=simulate,
-                preempt_cb=preempt_cb,
-                on_complete=_on_repl_complete,
-            )
-            for res in wave_results:
-                if not res.success:
-                    if res.cancelled:
-                        return True
-                    logger.log(f"[ERROR] Replication failed for '{res.job.rel_path}': {res.error}")
-                    return False
+        remaining_ops = next_remaining
 
-    # Phase C: Prune excess RW replicas only (never delete RO/seed or auth_br)
+    # Step C1: Ensure empty dirs exist across target_branches and sync directory mtimes bottom-up
+    for unit_rel, dirs_map in unit_dirs_to_sync.items():
+        tgt_brs = unit_target_branches.get(unit_rel, [])
+        has_payload = any(fp_u == unit_rel for fp_u, _ in all_file_plans)
+        if not has_payload:
+            continue
+        ordered_dirs = sorted(
+            dirs_map.keys(),
+            key=lambda d: (0 if d != "" else 1, -d.count("/"), fs_key(d)),
+        )
+        # Create missing dirs top-down first
+        for d_rel in reversed(ordered_dirs):
+            if d_rel == "":
+                continue
+            _mt, src_st = dirs_map[d_rel]
+            for t_br in tgt_brs:
+                if t_br.path not in healthy_rw_paths:
+                    continue
+                d_abs = Path(t_br.path) / unit_rel / d_rel
+                if sim_backend is not None:
+                    if not sim_backend.path_exists(d_abs):
+                        sim_backend.mkdir(d_abs, parents=True, exist_ok=True)
+                elif not os.path.lexists(d_abs):
+                    try:
+                        os.makedirs(d_abs, exist_ok=True)
+                        if src_st is not None:
+                            with suppress(OSError):
+                                os.chmod(d_abs, stat.S_IMODE(src_st.st_mode))
+                            if os.geteuid() == 0:
+                                with suppress(OSError):
+                                    os.chown(d_abs, src_st.st_uid, src_st.st_gid)
+                    except OSError:
+                        pass
+        # Sync directory mtimes bottom-up
+        if not simulate:
+            for d_rel in ordered_dirs:
+                target_mt, src_st = dirs_map[d_rel]
+                if target_mt <= 0:
+                    continue
+                target_at = src_st.st_atime_ns if src_st is not None else target_mt
+                for t_br in tgt_brs:
+                    if t_br.path not in healthy_rw_paths:
+                        continue
+                    d_abs = Path(t_br.path) / unit_rel / d_rel if d_rel else Path(t_br.path) / unit_rel
+                    if not os.path.isdir(d_abs) or os.path.islink(d_abs):
+                        continue
+                    try:
+                        dst_dir_st = os.lstat(d_abs)
+                        t_np = backend.is_non_posix(t_br.path)
+                        tol = NON_POSIX_MTIME_TOLERANCE_NS if t_np else 0
+                        if abs(dst_dir_st.st_mtime_ns - target_mt) > tol:
+                            os.utime(d_abs, ns=(target_at, target_mt))
+                    except OSError:
+                        pass
+
+    # Step C2: Update replica_manifest entries and snapshot accounting
+    now_ts = float(backend.now())
+    for fp in all_file_plans.values():
+        if fp.unit_rel in unit_has_skipped_or_blocked and any(
+            (fp.unit_rel, fp.file_rel, b.path) in raced_skips for b in fp.target_branches
+        ):
+            continue
+        present_healthy_disks = [
+            b.disk_name
+            for b in fp.target_branches
+            if b.path in fp.present_paths
+            and b.path not in fp.outdated_targets
+            and (fp.unit_rel, fp.file_rel, b.path) not in failed_dests
+            and (fp.unit_rel, fp.file_rel, b.path) not in raced_skips
+        ]
+        # Include non-target healthy copies that hold the winning version cleanly
+        for b in [*healthy_rw, *healthy_ro]:
+            if (
+                b.path in fp.present_paths
+                and b.path not in fp.outdated_targets
+                and b.disk_name not in present_healthy_disks
+            ):
+                present_healthy_disks.append(b.disk_name)
+        disks_csv = ",".join(dict.fromkeys(present_healthy_disks))
+        new_entry = ReplicaManifestEntry(
+            unit_rel=fp.unit_rel,
+            file_rel=fp.file_rel,
+            entry_type=fp.entry_type,
+            size_bytes=fp.win_entry.size_bytes if fp.entry_type == "file" else 0,
+            mtime_ns=fp.win_entry.mtime_ns,
+            blake2b=fp.blake2b,
+            symlink_target=fp.symlink_target,
+            disks_csv=disks_csv,
+            synced_at=now_ts,
+        )
+        m_old = fp.manifest_row
+        if (
+            m_old is None
+            or m_old.entry_type != new_entry.entry_type
+            or m_old.size_bytes != new_entry.size_bytes
+            or m_old.mtime_ns != new_entry.mtime_ns
+            or m_old.blake2b != new_entry.blake2b
+            or m_old.symlink_target != new_entry.symlink_target
+            or m_old.disks_csv != new_entry.disks_csv
+        ):
+            manifest_upserts[(fp.unit_rel, fp.file_rel)] = new_entry
+
+    if manifest_upserts and db is not None and not simulate:
+        db.upsert_replica_manifest_batch(list(manifest_upserts.values()))
+
+    # Refresh snapshot unit inventory accurately for modified units
+    for unit_rel, tgt_brs in unit_target_branches.items():
+        r_type = unit_root_types.get(unit_rel, "")
+        for br in tgt_brs:
+            u_new = _recompute_branch_unit_info(vault, br, unit_rel, r_type, backend, sim_backend)
+            if u_new is not None:
+                snapshot.apply_copy(vault.name, br.path, u_new, br.disk_root)
+
+    # Step C3: Phase C Excess-Replica Pruning (strictly after verified file-level sync)
     plan = compute_balance_plan(vault, snapshot, role=role, pool_vaults=pool_vaults)
     surplus_map = {t.branch_path: t.free_surplus_bytes for t in plan.targets}
 
-    for rel in sorted_rels:
-        ctx = _collect_unit_replica_ctx(vault, snapshot, rel)
-        if ctx is None:
+    for unit_rel in sorted_rels:
+        if target_replicas < 1:
+            break
+        unit_plans = [fp for (u, _), fp in all_file_plans.items() if u == unit_rel]
+        if not unit_plans:
             continue
-        auth_unit, healthy_rw, healthy_ro, auth_br = ctx
-        while len(healthy_rw) + len(healthy_ro) > target_replicas and healthy_rw:
-            candidates_rw = [b for b in healthy_rw if b.path != auth_br.path]
-            if not candidates_rw:
+        cur_healthy = [
+            b
+            for b in [*healthy_rw, *healthy_ro]
+            if branch_unit_exists(b.path, unit_rel, backend=backend)
+        ]
+        if len(cur_healthy) <= target_replicas:
+            continue
+
+        cur_rw = [b for b in cur_healthy if b.path in healthy_rw_paths]
+        pruned_disks: set[str] = set()
+        while len(cur_healthy) > target_replicas and cur_rw:
+            eligible_victims: list[BranchInfo] = []
+            for cand in cur_rw:
+                # Never prune a branch holding excluded entries, open writers, or raced/skipped entries.
+                cand_entries = scan_unit_entries(
+                    os.path.join(cand.path, unit_rel),
+                    vault.colocate,
+                    unit_rel=unit_rel,
+                    branch_path=cand.path,
+                    backend=backend,
+                )
+                if any(
+                    _entry_is_excluded(srel, ent, cand_entries)
+                    for srel, ent in cand_entries.items()
+                ):
+                    continue
+                if any(
+                    ent.entry_type == "file"
+                    and has_open_writer(
+                        os.path.join(cand.path, unit_rel, srel)
+                        if srel != "."
+                        else os.path.join(cand.path, unit_rel),
+                        staging_root=cand.path,
+                        vault_mount=vault.mount,
+                        backend=backend,
+                    )
+                    for srel, ent in cand_entries.items()
+                ):
+                    continue
+                # Verify >= target_replicas OTHER healthy branches hold verified matching copies
+                # of every file/symlink in unit_rel!
+                other_healthy = [b for b in cur_healthy if b.path != cand.path]
+                all_verified_elsewhere = True
+                for fp in unit_plans:
+                    if (fp.unit_rel, fp.file_rel, cand.path) in raced_skips:
+                        all_verified_elsewhere = False
+                        break
+                    verified_others = [
+                        b
+                        for b in other_healthy
+                        if b.path in fp.present_paths
+                        and b.path not in fp.outdated_targets
+                        and (fp.unit_rel, fp.file_rel, b.path) not in failed_dests
+                        and (fp.unit_rel, fp.file_rel, b.path) not in raced_skips
+                    ]
+                    if len(verified_others) < target_replicas:
+                        all_verified_elsewhere = False
+                        break
+                if all_verified_elsewhere:
+                    eligible_victims.append(cand)
+
+            if not eligible_victims:
                 break
-            victim = min(candidates_rw, key=lambda b: (surplus_map.get(b.path, 0), b.path))
-            logger.log(
-                f"[REPLICATE-PRUNE] Removing excess {auth_unit.unit_type} replica "
-                f"{victim.disk_name}:{rel} (target={target_replicas})"
+
+            victim = min(
+                eligible_victims,
+                key=lambda b: (surplus_map.get(b.path, 0), b.path),
             )
-            victim_path = Path(victim.path) / rel
+            r_type = unit_root_types.get(unit_rel, "dir")
+            auth_br = next(
+                (b for b in cur_healthy if b.path != victim.path),
+                victim,
+            )
+            v_unit_info = snapshot.branch_units.get((vault.name, victim.path), {}).get(unit_rel)
+            v_sz = v_unit_info.size_bytes if v_unit_info is not None else 0
+            u_type_lbl = "dir" if r_type == "dir" else "file"
+
+            logger.log(
+                f"[REPLICATE-PRUNE] Removing excess {u_type_lbl} replica "
+                f"{victim.disk_name}:{safe_display(unit_rel)} (target={target_replicas})"
+            )
+            victim_path = Path(victim.path) / unit_rel
             if simulate:
                 if sim_backend is not None:
-                    sim_backend.simulate_delete(
-                        victim_path, auth_unit.size_bytes, root=victim.disk_root
-                    )
+                    sim_backend.simulate_delete(victim_path, v_sz, root=victim.disk_root)
                 counters.delete_count += 1
-                counters.delete_bytes += auth_unit.size_bytes
+                counters.delete_bytes += v_sz
             else:
-                if auth_unit.unit_type == "dir":
+                if r_type == "dir":
                     safe_remove_copied_tree(
                         victim_path,
-                        Path(auth_br.path) / rel,
+                        Path(auth_br.path) / unit_rel,
                         non_posix=backend.is_non_posix(victim.path),
                         backend=backend,
                     )
+                elif r_type == "symlink":
+                    with suppress(OSError):
+                        os.unlink(victim_path)
                 else:
                     safe_remove_copied_file(
                         victim_path,
-                        Path(auth_br.path) / rel,
+                        Path(auth_br.path) / unit_rel,
                         non_posix=backend.is_non_posix(victim.path),
                         backend=backend,
                     )
-            snapshot.apply_delete(
-                vault.name, victim.path, rel, auth_unit.size_bytes, victim.disk_root
-            )
-            healthy_rw.remove(victim)
+            snapshot.apply_delete(vault.name, victim.path, unit_rel, v_sz, victim.disk_root)
+            cur_healthy.remove(victim)
+            cur_rw.remove(victim)
+            pruned_disks.add(victim.disk_name)
+            for fp in unit_plans:
+                fp.present_paths.discard(victim.path)
             changes += 1
+
+        if pruned_disks and db is not None and not simulate:
+            prune_updates: list[ReplicaManifestEntry] = []
+            for fp in unit_plans:
+                cur_m = db.get_replica_manifest(fp.unit_rel, fp.file_rel)
+                if cur_m is not None:
+                    kept_disks = [d for d in cur_m.disks if d not in pruned_disks]
+                    prune_updates.append(replace(cur_m, disks_csv=",".join(kept_disks)))
+            if prune_updates:
+                db.upsert_replica_manifest_batch(prune_updates)
 
     if changes > 0 and not simulate:
         _prune_empty_unit_shadows(vault, snapshot, simulate=False)
         _sync_spanning_dirs(vault, snapshot, simulate=False)
     return True
+
+
+def _verified_healthy_branches_for_unit(
+    vault: VaultConfig,
+    healthy_all: Sequence[BranchInfo],
+    dbr: BranchInfo,
+    unit: UnitInfo,
+    backend: SystemBackend,
+    sim_backend: SimulateOverlayBackend | None,
+) -> list[BranchInfo]:
+    """Return healthy branches holding a verified copy of every non-excluded entry in dbr's unit."""
+    if unit.unit_type == "file":
+        src_p = Path(dbr.path) / unit.rel_path
+        src_st: os.stat_result | None = None
+        if os.path.isfile(src_p) and not os.path.islink(src_p):
+            with suppress(OSError):
+                src_st = os.lstat(src_p)
+        verified: list[BranchInfo] = []
+        for hbr in healthy_all:
+            hp = Path(hbr.path) / unit.rel_path
+            if not backend.is_file(hp):
+                continue
+            if sim_backend is not None or src_st is None:
+                verified.append(hbr)
+                continue
+            try:
+                hst = os.lstat(hp)
+            except OSError:
+                continue
+            np_flag = backend.is_non_posix(dbr.path) or backend.is_non_posix(hbr.path)
+            if stat.S_ISREG(hst.st_mode) and _meta_matches(
+                src_st.st_size, src_st.st_mtime_ns, hst.st_size, hst.st_mtime_ns, non_posix=np_flag
+            ):
+                verified.append(hbr)
+        return verified
+
+    src_entries = scan_unit_entries(
+        Path(dbr.path) / unit.rel_path,
+        vault.colocate,
+        unit_rel=unit.rel_path,
+        branch_path=dbr.path,
+        backend=backend,
+    )
+    req_entries = {
+        srel: ent
+        for srel, ent in src_entries.items()
+        if ent.entry_type in ("file", "symlink") and not _entry_is_excluded(srel, ent, src_entries)
+    }
+    verified_dirs: list[BranchInfo] = []
+    for hbr in healthy_all:
+        if not backend.is_dir(Path(hbr.path) / unit.rel_path):
+            continue
+        if not req_entries:
+            verified_dirs.append(hbr)
+            continue
+        h_entries = scan_unit_entries(
+            Path(hbr.path) / unit.rel_path,
+            vault.colocate,
+            unit_rel=unit.rel_path,
+            branch_path=hbr.path,
+            backend=backend,
+        )
+        np_flag = backend.is_non_posix(dbr.path) or backend.is_non_posix(hbr.path)
+        all_match = True
+        for srel, sent in req_entries.items():
+            hent = h_entries.get(srel)
+            if hent is None or hent.entry_type != sent.entry_type:
+                all_match = False
+                break
+            if sent.entry_type == "symlink":
+                if hent.symlink_target != sent.symlink_target:
+                    all_match = False
+                    break
+            elif sim_backend is not None:
+                if hent.size_bytes != sent.size_bytes:
+                    all_match = False
+                    break
+            elif not _meta_matches(
+                sent.size_bytes, sent.mtime_ns, hent.size_bytes, hent.mtime_ns, non_posix=np_flag
+            ):
+                all_match = False
+                break
+        if all_match:
+            verified_dirs.append(hbr)
+    return verified_dirs
 
 
 def _drain_standalone_symlinks(
@@ -2110,9 +4334,11 @@ def _drain_standalone_symlinks(
                     vault,
                     snapshot,
                     0,
+                    rel_path=rel,
                     excluded_branches=used_paths,
                     role=role,  # type: ignore[arg-type]
                     pool_vaults=pool_vaults,
+                    backend=backend,
                 )
                 if dst_br is None:
                     break
@@ -2192,6 +4418,31 @@ def _drain_branches(
     drain_changes = 0
     min_free = vault.effective_min_free_bytes
     role = resolve_vault_role(vault, pool_vaults)
+    all_branch_paths = [
+        b.path for b in snapshot.vault_branches.get(vault.name, ()) if not b.is_staging
+    ]
+    conflict_recorder = _make_conflict_recorder(
+        vault,
+        snapshot,
+        backend,
+        db,
+        logger,
+        simulate=simulate,
+    )
+
+    def _drain_exec_fn(
+        job: TransferJob,
+        cancel_ev: threading.Event,
+        prog_cb: Callable[[int, int], None] | None,
+    ) -> TransferResult:
+        return _execute_never_clobber_job(
+            job,
+            backend=backend,
+            cancel_event=cancel_ev,
+            progress_cb=prog_cb,
+            conflict_recorder=conflict_recorder,
+            branch_subdir=vault.branch_subdir,
+        )
 
     def _scan_drained_units(dbr: BranchInfo) -> list[UnitInfo]:
         scanned = scan_branch_units(
@@ -2240,9 +4491,11 @@ def _drain_branches(
                                 vault,
                                 snapshot,
                                 0,
+                                rel_path=unit.rel_path,
                                 excluded_branches=used_p,
                                 role=role,
                                 pool_vaults=pool_vaults,
+                                backend=backend,
                             )
                             if dst_br is None:
                                 break
@@ -2268,9 +4521,16 @@ def _drain_branches(
                                 dst_branch=dst_br.path,
                                 verify_checksum=vault.rebalance.verify_checksum,
                                 non_posix=backend.is_non_posix(dbr.path) or backend.is_non_posix(dst_br.path),
-                                atomic_swap=True,
+                                atomic_swap=False,
                             )
-                            res = execute_transfer_job(job, backend=backend)
+                            res = _execute_never_clobber_job(
+                                job,
+                                backend=backend,
+                                cancel_event=None,
+                                progress_cb=None,
+                                conflict_recorder=conflict_recorder,
+                                branch_subdir=vault.branch_subdir,
+                            )
                             if res.success:
                                 existing_h.append(dst_br)
                                 snapshot.apply_copy(vault.name, dst_br.path, unit, dst_br.disk_root)
@@ -2312,11 +4572,12 @@ def _drain_branches(
                         )
                     continue
 
-                ctx = _collect_unit_replica_ctx(vault, snapshot, unit.rel_path)
-                healthy_cnt = len(ctx[1]) + len(ctx[2]) if ctx is not None else 0
+                verified_healthy = _verified_healthy_branches_for_unit(
+                    vault, healthy_all, dbr, unit, backend, sim_backend
+                )
+                healthy_cnt = len(verified_healthy)
                 if healthy_cnt >= tgt_r >= 1:
-                    assert ctx is not None
-                    auth_br = ctx[3]
+                    auth_br = verified_healthy[0]
                     logger.log(
                         f"[DRAIN] Removing drained {unit.unit_type} {dbr.disk_name}:{unit.rel_path} "
                         f"({healthy_cnt} healthy replica(s) verified)"
@@ -2371,8 +4632,13 @@ def _drain_branches(
         pending: list[tuple[BranchInfo, UnitInfo]] = []
         for dbr in drained:
             for unit in _scan_drained_units(dbr):
-                if not unit.has_excluded:
-                    pending.append((dbr, unit))
+                if unit.has_excluded:
+                    continue
+                if unit_has_excluded_on_any_branch(
+                    all_branch_paths, unit.rel_path, vault.colocate, backend=backend
+                ):
+                    continue
+                pending.append((dbr, unit))
 
         while pending:
             wave_jobs: list[tuple[TransferJob, BranchInfo, BranchInfo, UnitInfo]] = []
@@ -2387,16 +4653,25 @@ def _drain_branches(
                     vault,
                     snapshot,
                     unit.size_bytes,
+                    rel_path=unit.rel_path,
                     busy_disks=busy,
                     role=role,
                     pool_vaults=pool_vaults,
+                    backend=backend,
                 )
                 if dst_br is None and vault.pool:
                     cands = [
                         b
                         for b in active_rw_branches(vault, snapshot)
                         if b.disk_root not in busy
+                        and not branch_unit_exists(b.path, unit.rel_path, backend=backend)
                     ]
+                    if not cands:
+                        cands = [
+                            b
+                            for b in active_rw_branches(vault, snapshot)
+                            if b.disk_root not in busy
+                        ]
                     cand_br = max(cands, key=lambda b: b.avail_bytes, default=None)
                     if cand_br is not None:
                         slot = cand_br.slot or cand_br.disk_name.removeprefix("disk")
@@ -2425,6 +4700,20 @@ def _drain_branches(
                                 ),
                                 None,
                             )
+
+                if dst_br is None:
+                    # If clean branch lacked rel_path uniqueness (all RW branches already hold unit_rel),
+                    # safely fall back to union-merge + .pelago-conflicts/ preservation.
+                    dst_br = pick_destination_branch_for_size(
+                        vault,
+                        snapshot,
+                        unit.size_bytes,
+                        rel_path="",
+                        busy_disks=busy,
+                        role=role,
+                        pool_vaults=pool_vaults,
+                        backend=backend,
+                    )
 
                 if dst_br is None:
                     if not busy:
@@ -2460,7 +4749,7 @@ def _drain_branches(
                     dst_branch=dst_br.path,
                     verify_checksum=vault.rebalance.verify_checksum,
                     non_posix=backend.is_non_posix(dbr.path) or backend.is_non_posix(dst_br.path),
-                    atomic_swap=True,
+                    atomic_swap=False,
                     update_only=(unit.unit_type == "dir"),
                     remove_source=True,
                 )
@@ -2475,6 +4764,7 @@ def _drain_branches(
                 db,
                 simulate=simulate,
                 preempt_cb=preempt_cb,
+                exec_fn=_drain_exec_fn,
             )
             ctx_map = {item[0].job_id: (item[1], item[2], item[3]) for item in wave_jobs}
             for res in results:
@@ -2485,14 +4775,18 @@ def _drain_branches(
                         return True
                     logger.log(f"[ERROR] Drain failed for '{u.rel_path}': {res.error}")
                     return False
-                snapshot.apply_move(
-                    vault.name, src_b.path, dst_b.path, u, src_b.disk_root, dst_b.disk_root
-                )
+                if not backend.path_exists(res.job.src_path):
+                    snapshot.apply_move(
+                        vault.name, src_b.path, dst_b.path, u, src_b.disk_root, dst_b.disk_root
+                    )
+                else:
+                    snapshot.apply_copy(vault.name, dst_b.path, u, dst_b.disk_root)
                 if simulate:
                     counters.copy_count += 1
-                    counters.copy_bytes += u.size_bytes
-                    counters.delete_count += 1
-                    counters.delete_bytes += u.size_bytes
+                    counters.copy_bytes += res.bytes_copied
+                    if not backend.path_exists(res.job.src_path):
+                        counters.delete_count += 1
+                        counters.delete_bytes += u.size_bytes
                 drain_changes += 1
 
             pending = next_pending
@@ -4006,6 +6300,31 @@ def _run_equalizer_waves(
     non_posix_disks = {
         br.disk_root for br in rw if backend.is_non_posix(br.path)
     }
+    all_branch_paths = [
+        b.path for b in snapshot.vault_branches.get(vault.name, ()) if not b.is_staging
+    ]
+    conflict_recorder = _make_conflict_recorder(
+        vault,
+        snapshot,
+        backend,
+        db,
+        logger,
+        simulate=simulate,
+    )
+
+    def _eq_exec_fn(
+        job: TransferJob,
+        cancel_ev: threading.Event,
+        prog_cb: Callable[[int, int], None] | None,
+    ) -> TransferResult:
+        return _execute_never_clobber_job(
+            job,
+            backend=backend,
+            cancel_event=cancel_ev,
+            progress_cb=prog_cb,
+            conflict_recorder=conflict_recorder,
+            branch_subdir=vault.branch_subdir,
+        )
 
     while True:
         if moves_done > 0 and yield_cb is not None:
@@ -4015,15 +6334,31 @@ def _run_equalizer_waves(
         if len(rw) < 2:
             break
 
-        jobs = plan_equalizer_moves(
-            vault,
-            snapshot,
-            role=role,
-            pool_vaults=pool_vaults,
-            max_moves=1 if once else None,
-            excluded_units=skipped_units,
-            non_posix_disks=non_posix_disks,
-        )
+        jobs: list[TransferJob] = []
+        while True:
+            cand_jobs = plan_equalizer_moves(
+                vault,
+                snapshot,
+                role=role,
+                pool_vaults=pool_vaults,
+                max_moves=1 if once else None,
+                excluded_units=skipped_units,
+                non_posix_disks=non_posix_disks,
+                backend=backend,
+            )
+            if not cand_jobs:
+                jobs = []
+                break
+            rejected = False
+            for j in cand_jobs:
+                if unit_has_excluded_on_any_branch(
+                    all_branch_paths, j.rel_path, vault.colocate, backend=backend
+                ):
+                    skipped_units.add((j.src_branch, j.rel_path))
+                    rejected = True
+            if not rejected:
+                jobs = [replace(j, atomic_swap=False) for j in cand_jobs]
+                break
         if not jobs:
             break
 
@@ -4044,7 +6379,12 @@ def _run_equalizer_waves(
             )
 
         results = _run_scheduled_jobs(
-            scheduler, jobs, db, simulate=simulate, preempt_cb=preempt_cb
+            scheduler,
+            jobs,
+            db,
+            simulate=simulate,
+            preempt_cb=preempt_cb,
+            exec_fn=_eq_exec_fn,
         )
 
         wave_moved = 0
@@ -4065,19 +6405,23 @@ def _run_equalizer_waves(
                         rel_path=job.rel_path,
                         size_bytes=job.size_bytes,
                     )
-                snapshot.apply_move(
-                    vault.name,
-                    job.src_branch,
-                    job.dst_branch,
-                    unit,
-                    job.src_disk,
-                    job.dst_disk,
-                )
+                if not backend.path_exists(job.src_path):
+                    snapshot.apply_move(
+                        vault.name,
+                        job.src_branch,
+                        job.dst_branch,
+                        unit,
+                        job.src_disk,
+                        job.dst_disk,
+                    )
+                else:
+                    snapshot.apply_copy(vault.name, job.dst_branch, unit, job.dst_disk)
                 if simulate:
                     counters.copy_count += 1
-                    counters.copy_bytes += job.size_bytes
-                    counters.delete_count += 1
-                    counters.delete_bytes += job.size_bytes
+                    counters.copy_bytes += res.bytes_copied
+                    if not backend.path_exists(job.src_path):
+                        counters.delete_count += 1
+                        counters.delete_bytes += job.size_bytes
                 moves_done += 1
                 wave_moved += 1
                 last_src_dname = branch_disk_name(job.src_branch, vault.branch_subdir)
@@ -6314,3 +8658,864 @@ def run_rebalance_cli(
         status_only=status_only,
         verbose=verbose,
     )
+
+
+# ---------------------------------------------------------------------------
+# BLAKE2b Bit-Rot Scrubbing & Self-Healing
+# ---------------------------------------------------------------------------
+
+
+def _scrub_report_to_dict(report: ScrubReport) -> dict[str, object]:
+    return {
+        "vault": report.vault,
+        "files_checked": report.files_checked,
+        "bytes_hashed": report.bytes_hashed,
+        "seeded_count": report.seeded_count,
+        "corrupt_count": report.corrupt_count,
+        "repaired_count": report.repaired_count,
+        "mismatch_count": report.mismatch_count,
+        "skipped_count": report.skipped_count,
+        "elapsed_seconds": round(report.elapsed_seconds, 6),
+        "issues": [
+            {
+                "unit_rel": i.unit_rel,
+                "file_rel": i.file_rel,
+                "disk_name": i.disk_name,
+                "branch_path": i.branch_path,
+                "issue_type": i.issue_type,
+                "expected_blake2b": i.expected_blake2b,
+                "actual_blake2b": i.actual_blake2b,
+                "repaired": i.repaired,
+                "detail": i.detail,
+            }
+            for i in report.issues
+        ],
+    }
+
+
+def _scrub_report_has_unrepaired(report: ScrubReport) -> bool:
+    if report.mismatch_count > 0:
+        return True
+    if any(
+        i.issue_type in ("corrupt", "mismatch", "missing") and not i.repaired
+        for i in report.issues
+    ):
+        return True
+    return report.corrupt_count > report.repaired_count
+
+
+def _scrub_vault_impl(
+    vault_name: str,
+    *,
+    backend: SystemBackend | None = None,
+    repair: bool = False,
+    seed_missing: bool = False,
+    simulate: bool = False,
+    quiet_stdout: bool = False,
+) -> ScrubReport:
+    t0 = time.monotonic()
+    active_backend = _resolve_backend(backend, simulate)
+    eff_sim = simulate or active_backend.is_simulate
+
+    vault = load_vault_config(vault_name or None)
+    if (
+        not eff_sim
+        and not active_backend.is_test_mode
+        and os.environ.get("PELAGO_ALLOW_UNMOUNTED_TEST") != "1"
+        and not _is_vault_mounted(vault, active_backend)
+    ):
+        raise OSError(errno.ENOTCONN, f"{vault.mount} is not mounted as fuse.mergerfs.")
+
+    pool_vaults = _load_pool_vault_list(vault)
+    priv_mgr = PrivilegeManager(test_mode=active_backend.is_test_mode)
+    hold_pool_lock = os.environ.get("PELAGO_HOLD_POOL_LOCK") == "1"
+    vault_lock: FileLock | None = None
+    pool_lock: FileLock | None = None
+    db: VaultStateDB | None = None
+
+    try:
+        if not eff_sim:
+            _prepare_user_paths(vault, active_backend)
+
+        priv_mgr.drop_to(vault.user, vault.group)
+
+        if not eff_sim:
+            vault_lock = FileLock(vault_lock_path(vault.name), exclusive=True, blocking=False)
+            vault_lock.acquire()
+            if vault.pool and not hold_pool_lock:
+                with priv_mgr.as_root():
+                    pool_lock = FileLock(
+                        pool_lock_path(vault.pool), exclusive=True, blocking=False
+                    )
+                    pool_lock.acquire()
+
+        need_rw_db = (not eff_sim) and (repair or seed_missing)
+        db = VaultStateDB(vault.name, readonly=not need_rw_db, vault_user=vault.user)
+        logger = _VaultLogger(
+            vault,
+            active_backend,
+            db if need_rw_db else None,
+            simulate=eff_sim,
+            quiet_stdout=quiet_stdout,
+        )
+        snapshot = _build_snapshot_for_vault(vault, pool_vaults, active_backend)
+        sim_backend = _sim_overlay(active_backend)
+
+        healthy_rw = active_rw_branches(vault, snapshot)
+        healthy_ro = [
+            b
+            for b in snapshot.vault_branches.get(vault.name, ())
+            if b.mode == "RO" and not b.is_drained and not b.is_removing and not b.is_staging
+        ]
+        healthy_branches = [*healthy_rw, *healthy_ro]
+        healthy_rw_paths = {b.path for b in healthy_rw}
+        healthy_by_disk = {b.disk_name: b for b in healthy_branches}
+        target_replicas = (
+            min(vault.storage.replication, len(healthy_branches))
+            if vault.storage.replication > 1
+            else 1
+        )
+        role = resolve_vault_role(vault, pool_vaults)
+
+        entries_to_check: dict[tuple[str, str], ReplicaManifestEntry | None] = {}
+        for m in db.list_replica_manifest():
+            if m.entry_type == "file":
+                entries_to_check[(m.unit_rel, m.file_rel)] = m
+
+        if seed_missing and vault.storage.replication > 1:
+            unit_rels = _discover_vault_unit_rels(
+                vault, healthy_branches, snapshot, db, active_backend
+            )
+            for u_rel in unit_rels:
+                for br in healthy_branches:
+                    if not branch_unit_exists(br.path, u_rel, backend=active_backend):
+                        continue
+                    br_entries = scan_unit_entries(
+                        os.path.join(br.path, u_rel),
+                        vault.colocate,
+                        unit_rel=u_rel,
+                        branch_path=br.path,
+                        backend=active_backend,
+                    )
+                    for f_rel, ent in br_entries.items():
+                        if ent.entry_type == "file" and not _entry_is_excluded(
+                            f_rel, ent, br_entries
+                        ):
+                            entries_to_check.setdefault((u_rel, f_rel), None)
+
+        files_checked = 0
+        bytes_hashed = 0
+        seeded_count = 0
+        corrupt_count = 0
+        repaired_count = 0
+        mismatch_count = 0
+        skipped_count = 0
+        issues: list[ScrubIssue] = []
+        manifest_upserts: list[ReplicaManifestEntry] = []
+
+        def _heal_from_clean(
+            *,
+            unit_rel: str,
+            file_rel: str,
+            full_rel: str,
+            clean_br: BranchInfo,
+            clean_st: os.stat_result,
+            expected_b2: str,
+            target_br: BranchInfo,
+            is_corrupt: bool,
+            bad_st: os.stat_result | None = None,
+            bad_b2: str = "",
+        ) -> bool:
+            nonlocal repaired_count
+            if eff_sim or not repair or target_br.path not in healthy_rw_paths:
+                return False
+            src_p = Path(clean_br.path) / full_rel
+            dst_p = Path(target_br.path) / full_rel
+            arch_rel = ""
+            if is_corrupt and bad_st is not None:
+                try:
+                    abs_arch, arch_rel = archive_to_conflicts(
+                        dst_p,
+                        Path(target_br.path),
+                        full_rel,
+                        disk_label=target_br.disk_name,
+                        conflict_root=Path(target_br.path) / CONFLICT_DIR_NAME,
+                        backend=active_backend,
+                        verify_checksum=True,
+                        non_posix=active_backend.is_non_posix(target_br.path),
+                    )
+                except OSError as exc:
+                    logger.log(
+                        f"[ERROR] Failed archiving corrupt replica "
+                        f"{target_br.disk_name}:{safe_display(full_rel)}: {exc}"
+                    )
+                    return False
+
+                arch_roots_sel = _select_conflict_archive_roots(
+                    target_br, healthy_rw, target_replicas
+                )
+                arch_roots: tuple[str, ...] = (target_br.path,)
+                if arch_roots_sel:
+                    with suppress(OSError):
+                        rep_roots = replicate_conflict_archive(
+                            abs_arch,
+                            arch_rel,
+                            arch_roots_sel,
+                            backend=active_backend,
+                            verify_checksum=True,
+                            non_posix=any(active_backend.is_non_posix(r) for r in arch_roots_sel),
+                        )
+                        if rep_roots:
+                            arch_roots = rep_roots
+                arch_csv = _disk_labels_from_roots(arch_roots, vault.branch_subdir)
+                db.record_replica_conflict(
+                    ReplicaConflict(
+                        conflict_id=f"conf-{uuid.uuid4().hex[:12]}",
+                        unit_rel=unit_rel,
+                        file_rel=file_rel,
+                        reason="scrub-corrupt",
+                        winner_disk=clean_br.disk_name,
+                        winner_size=clean_st.st_size,
+                        winner_mtime_ns=clean_st.st_mtime_ns,
+                        winner_blake2b=expected_b2,
+                        loser_disk=target_br.disk_name,
+                        loser_size=bad_st.st_size,
+                        loser_mtime_ns=bad_st.st_mtime_ns,
+                        loser_blake2b=bad_b2,
+                        archive_rel=arch_rel,
+                        archive_disks_csv=arch_csv,
+                        detected_at=float(active_backend.now()),
+                        status="open",
+                    )
+                )
+
+            try:
+                copy_file_verified(
+                    src_p,
+                    dst_p,
+                    backend=active_backend,
+                    verify_checksum=True,
+                    expected_blake2b=expected_b2,
+                    non_posix=active_backend.is_non_posix(clean_br.path)
+                    or active_backend.is_non_posix(target_br.path),
+                    noreplace=True,
+                )
+            except OSError as exc:
+                logger.log(
+                    f"[ERROR] Failed healing {target_br.disk_name}:{safe_display(full_rel)}: {exc}"
+                )
+                return False
+
+            repaired_count += 1
+            if is_corrupt:
+                logger.log(
+                    f"[SCRUB-HEAL] Restored corrupt {target_br.disk_name}:{safe_display(full_rel)} "
+                    f"from {clean_br.disk_name} (archived at {safe_display(arch_rel)})"
+                )
+            else:
+                logger.log(
+                    f"[SCRUB-HEAL] Restored missing {target_br.disk_name}:{safe_display(full_rel)} "
+                    f"from {clean_br.disk_name}"
+                )
+            return True
+
+        for unit_rel, file_rel in sorted(
+            entries_to_check.keys(), key=lambda pair: (fs_key(pair[0]), fs_key(pair[1]))
+        ):
+            m_row = entries_to_check[(unit_rel, file_rel)]
+            full_rel = f"{unit_rel}/{file_rel}" if file_rel != "." else unit_rel
+            expected_b2 = m_row.blake2b if m_row is not None else ""
+
+            checked: list[tuple[BranchInfo, os.stat_result, str]] = []
+            present_paths: set[str] = set()
+            had_skip = False
+            type_mismatches: list[tuple[BranchInfo, str]] = []
+
+            for br in healthy_branches:
+                abs_p = Path(br.path) / full_rel
+                if sim_backend is not None:
+                    norm_p = sim_backend._norm(abs_p)
+                    if norm_p in sim_backend.virtual_files:
+                        present_paths.add(br.path)
+                        skipped_count += 1
+                        had_skip = True
+                        continue
+                    if sim_backend._is_under_deleted(norm_p):
+                        continue
+
+                if not os.path.lexists(abs_p):
+                    continue
+                try:
+                    st = os.lstat(abs_p)
+                except OSError:
+                    continue
+
+                if not stat.S_ISREG(st.st_mode):
+                    present_paths.add(br.path)
+                    type_mismatches.append((br, "non-regular"))
+                    continue
+
+                if has_open_writer(
+                    abs_p,
+                    staging_root=br.path,
+                    vault_mount=vault.mount,
+                    backend=active_backend,
+                ):
+                    present_paths.add(br.path)
+                    skipped_count += 1
+                    had_skip = True
+                    break
+
+                try:
+                    actual_b2 = compute_file_blake2b(abs_p)
+                except OSError:
+                    skipped_count += 1
+                    had_skip = True
+                    continue
+
+                present_paths.add(br.path)
+                files_checked += 1
+                bytes_hashed += st.st_size
+                checked.append((br, st, actual_b2))
+
+            if had_skip:
+                continue
+
+            for t_br, t_kind in type_mismatches:
+                mismatch_count += 1
+                issues.append(
+                    ScrubIssue(
+                        unit_rel=unit_rel,
+                        file_rel=file_rel,
+                        disk_name=t_br.disk_name,
+                        branch_path=t_br.path,
+                        issue_type="mismatch",
+                        expected_blake2b=expected_b2,
+                        repaired=False,
+                        detail=f"unexpected {t_kind} entry on disk",
+                    )
+                )
+
+            expected_present = (
+                [healthy_by_disk[d] for d in m_row.disks if d in healthy_by_disk]
+                if m_row is not None and m_row.disks
+                else []
+            )
+            missing_expected = [b for b in expected_present if b.path not in present_paths]
+
+            if expected_b2:
+                clean = [item for item in checked if item[2] == expected_b2]
+                corrupt = [item for item in checked if item[2] != expected_b2]
+                corrupt_count += len(corrupt)
+
+                if corrupt and not clean:
+                    mismatch_count += 1
+                    logger.log(
+                        f"[ERROR] [CONFLICT] Bit-rot detected on ALL checked replicas of "
+                        f"{safe_display(full_rel)}; no verified clean copy exists!"
+                    )
+                    for bad_br, _bad_st, bad_b2 in corrupt:
+                        issues.append(
+                            ScrubIssue(
+                                unit_rel=unit_rel,
+                                file_rel=file_rel,
+                                disk_name=bad_br.disk_name,
+                                branch_path=bad_br.path,
+                                issue_type="corrupt",
+                                expected_blake2b=expected_b2,
+                                actual_blake2b=bad_b2,
+                                repaired=False,
+                                detail="no verified clean replica",
+                            )
+                        )
+                elif corrupt and clean:
+                    clean_br, clean_st, _ = clean[0]
+                    for bad_br, bad_st, bad_b2 in corrupt:
+                        healed = _heal_from_clean(
+                            unit_rel=unit_rel,
+                            file_rel=file_rel,
+                            full_rel=full_rel,
+                            clean_br=clean_br,
+                            clean_st=clean_st,
+                            expected_b2=expected_b2,
+                            target_br=bad_br,
+                            is_corrupt=True,
+                            bad_st=bad_st,
+                            bad_b2=bad_b2,
+                        )
+                        if healed:
+                            clean.append((bad_br, clean_st, expected_b2))
+                        issues.append(
+                            ScrubIssue(
+                                unit_rel=unit_rel,
+                                file_rel=file_rel,
+                                disk_name=bad_br.disk_name,
+                                branch_path=bad_br.path,
+                                issue_type="corrupt",
+                                expected_blake2b=expected_b2,
+                                actual_blake2b=bad_b2,
+                                repaired=healed,
+                                detail=(
+                                    f"restored from {clean_br.disk_name}"
+                                    if healed
+                                    else "blake2b mismatch"
+                                ),
+                            )
+                        )
+
+                # Handle missing expected copies (and under-replication on REPLICATION > 1)
+                healed_missing_paths: set[str] = set()
+                for m_br in missing_expected:
+                    healed = False
+                    if clean:
+                        clean_br, clean_st, _ = clean[0]
+                        healed = _heal_from_clean(
+                            unit_rel=unit_rel,
+                            file_rel=file_rel,
+                            full_rel=full_rel,
+                            clean_br=clean_br,
+                            clean_st=clean_st,
+                            expected_b2=expected_b2,
+                            target_br=m_br,
+                            is_corrupt=False,
+                        )
+                        if healed:
+                            healed_missing_paths.add(m_br.path)
+                            present_paths.add(m_br.path)
+                            clean.append((m_br, clean_st, expected_b2))
+                    issues.append(
+                        ScrubIssue(
+                            unit_rel=unit_rel,
+                            file_rel=file_rel,
+                            disk_name=m_br.disk_name,
+                            branch_path=m_br.path,
+                            issue_type="missing",
+                            expected_blake2b=expected_b2,
+                            repaired=healed,
+                            detail="restored missing replica" if healed else "missing on branch",
+                        )
+                    )
+
+                if vault.storage.replication > 1 and len(present_paths) < target_replicas:
+                    need_extra = target_replicas - len(present_paths)
+                    if repair and not eff_sim and clean:
+                        clean_br, clean_st, _ = clean[0]
+                        for _ in range(need_extra):
+                            dst_br = pick_destination_branch_for_size(
+                                vault,
+                                snapshot,
+                                clean_st.st_size,
+                                rel_path=unit_rel,
+                                excluded_branches=present_paths,
+                                role=role,
+                                pool_vaults=pool_vaults,
+                                backend=active_backend,
+                            )
+                            if dst_br is None:
+                                dst_br = pick_destination_branch_for_size(
+                                    vault,
+                                    snapshot,
+                                    clean_st.st_size,
+                                    rel_path="",
+                                    excluded_branches=present_paths,
+                                    role=role,
+                                    pool_vaults=pool_vaults,
+                                    backend=active_backend,
+                                )
+                            if dst_br is None:
+                                break
+                            healed = _heal_from_clean(
+                                unit_rel=unit_rel,
+                                file_rel=file_rel,
+                                full_rel=full_rel,
+                                clean_br=clean_br,
+                                clean_st=clean_st,
+                                expected_b2=expected_b2,
+                                target_br=dst_br,
+                                is_corrupt=False,
+                            )
+                            if healed:
+                                present_paths.add(dst_br.path)
+                                healed_missing_paths.add(dst_br.path)
+                                clean.append((dst_br, clean_st, expected_b2))
+                            issues.append(
+                                ScrubIssue(
+                                    unit_rel=unit_rel,
+                                    file_rel=file_rel,
+                                    disk_name=dst_br.disk_name,
+                                    branch_path=dst_br.path,
+                                    issue_type="missing",
+                                    expected_blake2b=expected_b2,
+                                    repaired=healed,
+                                    detail="replicated missing copy" if healed else "copy failed",
+                                )
+                            )
+                    unhealed_expected = sum(
+                        1 for m in missing_expected if m.path not in present_paths
+                    )
+                    if len(present_paths) + unhealed_expected < target_replicas:
+                        issues.append(
+                            ScrubIssue(
+                                unit_rel=unit_rel,
+                                file_rel=file_rel,
+                                disk_name="",
+                                branch_path="",
+                                issue_type="missing",
+                                expected_blake2b=expected_b2,
+                                repaired=False,
+                                detail=f"replicas={len(present_paths)} < target={target_replicas}",
+                            )
+                        )
+                if healed_missing_paths and m_row is not None and not eff_sim:
+                    new_disks = ",".join(
+                        b.disk_name for b in healthy_branches if b.path in present_paths
+                    )
+                    manifest_upserts.append(replace(m_row, disks_csv=new_disks))
+                continue
+
+            # expected_b2 == "" (unseeded manifest row OR discovered unmanifested unit)
+            if not checked:
+                for m_br in missing_expected:
+                    issues.append(
+                        ScrubIssue(
+                            unit_rel=unit_rel,
+                            file_rel=file_rel,
+                            disk_name=m_br.disk_name,
+                            branch_path=m_br.path,
+                            issue_type="missing",
+                            repaired=False,
+                            detail="missing on all checked branches",
+                        )
+                    )
+                continue
+
+            distinct_b2 = {b2 for _, _, b2 in checked}
+            if len(distinct_b2) == 1:
+                agreed_b2 = next(iter(distinct_b2))
+                for m_br in missing_expected:
+                    healed = False
+                    if repair and not eff_sim and len(checked) >= 2:
+                        clean_br, clean_st, _ = checked[0]
+                        healed = _heal_from_clean(
+                            unit_rel=unit_rel,
+                            file_rel=file_rel,
+                            full_rel=full_rel,
+                            clean_br=clean_br,
+                            clean_st=clean_st,
+                            expected_b2=agreed_b2,
+                            target_br=m_br,
+                            is_corrupt=False,
+                        )
+                        if healed:
+                            present_paths.add(m_br.path)
+                    issues.append(
+                        ScrubIssue(
+                            unit_rel=unit_rel,
+                            file_rel=file_rel,
+                            disk_name=m_br.disk_name,
+                            branch_path=m_br.path,
+                            issue_type="missing",
+                            expected_blake2b=agreed_b2,
+                            repaired=healed,
+                            detail="restored from agreeing peers" if healed else "missing on branch",
+                        )
+                    )
+
+                can_seed = seed_missing and (
+                    m_row is not None or len(checked) >= min(2, target_replicas)
+                )
+                if can_seed:
+                    if not eff_sim:
+                        disks_csv = ",".join(
+                            b.disk_name for b in healthy_branches if b.path in present_paths
+                        )
+                        max_mt = max(st.st_mtime_ns for _, st, _ in checked)
+                        manifest_upserts.append(
+                            ReplicaManifestEntry(
+                                unit_rel=unit_rel,
+                                file_rel=file_rel,
+                                entry_type="file",
+                                size_bytes=checked[0][1].st_size,
+                                mtime_ns=max_mt,
+                                blake2b=agreed_b2,
+                                symlink_target="",
+                                disks_csv=disks_csv,
+                                synced_at=float(active_backend.now()),
+                            )
+                        )
+                        seeded_count += 1
+                elif not seed_missing and m_row is not None:
+                    issues.append(
+                        ScrubIssue(
+                            unit_rel=unit_rel,
+                            file_rel=file_rel,
+                            disk_name=checked[0][0].disk_name,
+                            branch_path=checked[0][0].path,
+                            issue_type="unseeded",
+                            actual_blake2b=agreed_b2,
+                            repaired=False,
+                            detail="baseline blake2b not yet seeded",
+                        )
+                    )
+            else:
+                # Peers disagree with no manifest baseline -> check if >= 2 agreeing peers exist
+                b2_counts: dict[str, int] = {}
+                for _, _, b2 in checked:
+                    b2_counts[b2] = b2_counts.get(b2, 0) + 1
+                majority = [b2 for b2, cnt in b2_counts.items() if cnt >= 2]
+                if len(majority) == 1:
+                    maj_b2 = majority[0]
+                    clean = [item for item in checked if item[2] == maj_b2]
+                    corrupt = [item for item in checked if item[2] != maj_b2]
+                    corrupt_count += len(corrupt)
+                    clean_br, clean_st, _ = clean[0]
+                    all_healed = True
+                    for bad_br, bad_st, bad_b2 in corrupt:
+                        healed = _heal_from_clean(
+                            unit_rel=unit_rel,
+                            file_rel=file_rel,
+                            full_rel=full_rel,
+                            clean_br=clean_br,
+                            clean_st=clean_st,
+                            expected_b2=maj_b2,
+                            target_br=bad_br,
+                            is_corrupt=True,
+                            bad_st=bad_st,
+                            bad_b2=bad_b2,
+                        )
+                        if not healed:
+                            all_healed = False
+                        issues.append(
+                            ScrubIssue(
+                                unit_rel=unit_rel,
+                                file_rel=file_rel,
+                                disk_name=bad_br.disk_name,
+                                branch_path=bad_br.path,
+                                issue_type="corrupt",
+                                expected_blake2b=maj_b2,
+                                actual_blake2b=bad_b2,
+                                repaired=healed,
+                                detail=(
+                                    f"restored from {clean_br.disk_name}"
+                                    if healed
+                                    else "peer outlier without baseline"
+                                ),
+                            )
+                        )
+                    if seed_missing and all_healed and not eff_sim:
+                        disks_csv = ",".join(
+                            b.disk_name for b in healthy_branches if b.path in present_paths
+                        )
+                        manifest_upserts.append(
+                            ReplicaManifestEntry(
+                                unit_rel=unit_rel,
+                                file_rel=file_rel,
+                                entry_type="file",
+                                size_bytes=clean_st.st_size,
+                                mtime_ns=clean_st.st_mtime_ns,
+                                blake2b=maj_b2,
+                                symlink_target="",
+                                disks_csv=disks_csv,
+                                synced_at=float(active_backend.now()),
+                            )
+                        )
+                        seeded_count += 1
+                else:
+                    mismatch_count += 1
+                    logger.log(
+                        f"[ERROR] [CONFLICT] Unseeded peer mismatch on {safe_display(full_rel)}; "
+                        "no verified agreeing majority exists."
+                    )
+                    for br, _st, b2 in checked:
+                        issues.append(
+                            ScrubIssue(
+                                unit_rel=unit_rel,
+                                file_rel=file_rel,
+                                disk_name=br.disk_name,
+                                branch_path=br.path,
+                                issue_type="mismatch",
+                                expected_blake2b="",
+                                actual_blake2b=b2,
+                                repaired=False,
+                                detail="peer digest mismatch without baseline",
+                            )
+                        )
+
+        if manifest_upserts and not eff_sim:
+            db.upsert_replica_manifest_batch(manifest_upserts)
+
+        return ScrubReport(
+            vault=vault.name,
+            files_checked=files_checked,
+            bytes_hashed=bytes_hashed,
+            seeded_count=seeded_count,
+            corrupt_count=corrupt_count,
+            repaired_count=repaired_count,
+            mismatch_count=mismatch_count,
+            skipped_count=skipped_count,
+            elapsed_seconds=time.monotonic() - t0,
+            issues=tuple(issues),
+        )
+    finally:
+        if db is not None:
+            db.close()
+        if pool_lock is not None:
+            pool_lock.release()
+        if vault_lock is not None:
+            vault_lock.release()
+        priv_mgr.restore_root()
+
+
+def scrub_vault(
+    vault_name: str,
+    *,
+    backend: SystemBackend | None = None,
+    repair: bool = False,
+    seed_missing: bool = False,
+    simulate: bool = False,
+) -> ScrubReport:
+    """Verify replica BLAKE2b integrity against replica_manifest and peers, optionally healing."""
+    return _scrub_vault_impl(
+        vault_name,
+        backend=backend,
+        repair=repair,
+        seed_missing=seed_missing,
+        simulate=simulate,
+        quiet_stdout=False,
+    )
+
+
+def _scrub_usage() -> str:
+    return (
+        "Usage: pelago scrub [<vault> | --all] [--vault <name>] "
+        "[--repair] [--seed-missing] [--simulate|--dry-run] [--json]"
+    )
+
+
+def run_scrub_cli(
+    argv: list[str],
+    *,
+    vault_name: str | None = None,
+    simulate: bool = False,
+    json_output: bool = False,
+) -> int:
+    """CLI entrypoint for `pelago scrub`."""
+    vault_arg = vault_name or ""
+    explicit_vault = bool(vault_name)
+    scrub_all = False
+    repair = False
+    seed_missing = False
+    eff_sim = simulate
+    eff_json = json_output
+
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ("-h", "--help"):
+            print(_scrub_usage())
+            return 0
+        if arg in ("--all", "-a"):
+            scrub_all = True
+        elif arg == "--repair":
+            repair = True
+        elif arg == "--seed-missing":
+            seed_missing = True
+        elif arg in ("--simulate", "--dry-run"):
+            eff_sim = True
+        elif arg == "--json":
+            eff_json = True
+        elif arg in ("-v", "--vault"):
+            if i + 1 >= len(argv) or not argv[i + 1]:
+                print(f"ERROR: Option '{arg}' requires a vault name.", file=sys.stderr)
+                return 1
+            i += 1
+            vault_arg = argv[i]
+            explicit_vault = True
+        elif arg.startswith("--vault="):
+            vault_arg = arg.split("=", 1)[1]
+            if not vault_arg:
+                print("ERROR: Option '--vault=' requires a vault name.", file=sys.stderr)
+                return 1
+            explicit_vault = True
+        elif arg.startswith("-"):
+            print(f"ERROR: Unknown option '{arg}' for scrub.", file=sys.stderr)
+            print(_scrub_usage(), file=sys.stderr)
+            return 1
+        else:
+            if not vault_arg or not explicit_vault:
+                if vault_arg and vault_arg != arg:
+                    print(f"ERROR: Unexpected argument '{arg}' for scrub.", file=sys.stderr)
+                    return 1
+                vault_arg = arg
+                explicit_vault = True
+            else:
+                print(f"ERROR: Unexpected argument '{arg}' for scrub.", file=sys.stderr)
+                return 1
+        i += 1
+
+    if scrub_all and explicit_vault:
+        print("ERROR: --all cannot be combined with a vault name.", file=sys.stderr)
+        return 1
+
+    targets: list[str]
+    if scrub_all:
+        targets = list_vaults(get_conf_dir())
+        if not targets:
+            if eff_json:
+                print(json.dumps({"vaults": []}, indent=2))
+            else:
+                print(f"No Pelago vaults configured in {get_conf_dir()}.")
+            return 0
+    else:
+        targets = [vault_arg]
+
+    reports: list[ScrubReport] = []
+    for target_v in targets:
+        try:
+            rep = _scrub_vault_impl(
+                target_v,
+                repair=repair,
+                seed_missing=seed_missing,
+                simulate=eff_sim,
+                quiet_stdout=eff_json,
+            )
+        except (ConfigError, OSError, BlockingIOError) as exc:
+            err_msg = f"ERROR: Scrub failed for '{target_v or 'default'}': {exc}"
+            if eff_json:
+                print(json.dumps(_sanitize_json({"error": str(exc), "vault": target_v}), indent=2))
+            else:
+                print(err_msg, file=sys.stderr)
+            return 1
+        reports.append(rep)
+
+    if eff_json:
+        if scrub_all:
+            payload: object = {"vaults": [_scrub_report_to_dict(r) for r in reports]}
+        else:
+            payload = _scrub_report_to_dict(reports[0])
+        print(json.dumps(_sanitize_json(payload), indent=2))
+    else:
+        for idx, rep in enumerate(reports):
+            if idx > 0:
+                print()
+            print(
+                f"[{rep.vault}] Scrubbed {rep.files_checked} file copy(s) "
+                f"({format_bytes(rep.bytes_hashed)}), seeded={rep.seeded_count}, "
+                f"corrupt={rep.corrupt_count}, repaired={rep.repaired_count}, "
+                f"mismatch={rep.mismatch_count}, skipped={rep.skipped_count} "
+                f"({rep.elapsed_seconds:.2f}s)"
+            )
+            for issue in rep.issues:
+                loc = (
+                    f"{issue.unit_rel}/{issue.file_rel}"
+                    if issue.file_rel and issue.file_rel != "."
+                    else (issue.unit_rel or issue.file_rel)
+                )
+                status_tag = "REPAIRED" if issue.repaired else issue.issue_type.upper()
+                disk_prefix = f"{issue.disk_name}:" if issue.disk_name else ""
+                print(
+                    f"  [{status_tag}] {disk_prefix}{safe_display(loc)} "
+                    f"({issue.detail or issue.issue_type})"
+                )
+
+    return 2 if any(_scrub_report_has_unrepaired(r) for r in reports) else 0

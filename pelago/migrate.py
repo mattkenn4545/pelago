@@ -50,7 +50,13 @@ from pelago.planner import (
     resolve_pool_roles,
     resolve_vault_role,
 )
-from pelago.scanner import branch_disk_name, scan_branch_units, scan_pool_snapshot
+from pelago.reconcile import _execute_never_clobber_job, _make_conflict_recorder
+from pelago.scanner import (
+    branch_disk_name,
+    branch_unit_exists,
+    scan_branch_units,
+    scan_pool_snapshot,
+)
 from pelago.scheduler import SpindleScheduler
 from pelago.state_db import VaultStateDB
 from pelago.sys_ops import (
@@ -632,6 +638,8 @@ def _pick_existing_dir_branch(
     vault: VaultConfig,
     snapshot: PoolSnapshot,
     unit: UnitInfo,
+    *,
+    backend: SystemBackend | None = None,
 ) -> BranchInfo | None:
     """Prefer existing RW branch for co-located dir units to avoid split directories."""
     if unit.unit_type != "dir":
@@ -641,8 +649,17 @@ def _pick_existing_dir_branch(
         units_map = snapshot.branch_units.get((vault.name, br.path), {})
         existing = units_map.get(unit.rel_path)
         if existing is None:
-            continue
-        delta_needed = max(0, unit.size_bytes - existing.size_bytes)
+            cand_dst = os.path.join(br.path, unit.rel_path)
+            if not (
+                branch_unit_exists(br.path, unit.rel_path, backend=backend)
+                and (backend.is_dir(cand_dst) if backend is not None else os.path.isdir(cand_dst))
+            ):
+                continue
+        delta_needed = (
+            max(0, unit.size_bytes - existing.size_bytes)
+            if existing is not None
+            else unit.size_bytes
+        )
         stats = snapshot.disk_stats.get(br.disk_root)
         avail = stats.avail_bytes if stats is not None else br.avail_bytes
         if avail >= delta_needed + min_free:
@@ -658,30 +675,39 @@ def _select_migrate_destination(
     busy_dst_disks: set[str],
     role: PoolRoleResolution,
     pool_vaults: Sequence[VaultConfig],
+    backend: SystemBackend | None = None,
 ) -> BranchInfo | None:
     """Pick optimal RW destination branch using PoolSnapshot without FUSE probes."""
-    existing_br = _pick_existing_dir_branch(vault, snapshot, unit)
+    existing_br = _pick_existing_dir_branch(vault, snapshot, unit, backend=backend)
     if existing_br is not None:
         return existing_br
 
-    cand = pick_destination_branch_for_size(
-        vault,
-        snapshot,
-        unit.size_bytes,
-        busy_disks=busy_dst_disks,
-        role=role,
-        pool_vaults=pool_vaults,
-    )
-    if cand is not None:
-        return cand
-    return pick_destination_branch_for_size(
-        vault,
-        snapshot,
-        unit.size_bytes,
-        busy_disks=(),
-        role=role,
-        pool_vaults=pool_vaults,
-    )
+    for cand_rel in (unit.rel_path, ""):
+        cand = pick_destination_branch_for_size(
+            vault,
+            snapshot,
+            unit.size_bytes,
+            busy_disks=busy_dst_disks,
+            role=role,
+            pool_vaults=pool_vaults,
+            rel_path=cand_rel,
+            backend=backend,
+        )
+        if cand is not None:
+            return cand
+        cand_busy = pick_destination_branch_for_size(
+            vault,
+            snapshot,
+            unit.size_bytes,
+            busy_disks=(),
+            role=role,
+            pool_vaults=pool_vaults,
+            rel_path=cand_rel,
+            backend=backend,
+        )
+        if cand_busy is not None:
+            return cand_busy
+    return None
 
 
 def _resolve_migrate_backend(
@@ -984,6 +1010,7 @@ def migrate_vault(
                     busy_dst_disks=_busy_dst_disks(),
                     role=role,
                     pool_vaults=pool_vaults,
+                    backend=eff_backend,
                 )
                 if dst_br is None:
                     q.pending_units.pop(0)
@@ -1019,7 +1046,7 @@ def migrate_vault(
                     verify_checksum=vault.rebalance.verify_checksum,
                     non_posix=eff_backend.is_non_posix(src_path)
                     or eff_backend.is_non_posix(dst_br.path),
-                    atomic_swap=(unit.unit_type == "dir"),
+                    atomic_swap=False,
                     update_only=(unit.unit_type == "dir"),
                     remove_source=True,
                 )
@@ -1091,6 +1118,25 @@ def migrate_vault(
             nxt = _schedule_next_for_source(q)
             return [nxt] if nxt is not None else []
 
+        conflict_recorder = _make_conflict_recorder(
+            vault,
+            snapshot,
+            eff_backend,
+            db,
+            logger,
+            simulate=eff_sim,
+        )
+
+        def _migrate_worker(job: TransferJob, cancel_ev: threading.Event) -> TransferResult:
+            return _execute_never_clobber_job(
+                job,
+                backend=eff_backend,
+                cancel_event=cancel_ev,
+                progress_cb=lambda done, total: _on_progress(job, done, total),
+                conflict_recorder=conflict_recorder,
+                branch_subdir=vault.branch_subdir,
+            )
+
         initial_jobs: list[TransferJob] = []
         for q in source_queues:
             while True:
@@ -1112,12 +1158,14 @@ def migrate_vault(
                     with priv_mgr.as_user(vault.user, vault.group):
                         scheduler.run(
                             initial_jobs,
+                            worker_fn=_migrate_worker,
                             progress_cb=_on_progress,
                             on_complete=_on_complete,
                         )
                 else:
                     scheduler.run(
                         initial_jobs,
+                        worker_fn=_migrate_worker,
                         progress_cb=_on_progress,
                         on_complete=_on_complete,
                     )

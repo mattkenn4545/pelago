@@ -20,6 +20,7 @@ from pelago.conf import (
     save_pool_config,
     save_vault_config,
 )
+from pelago.copier import CONFLICT_DIR_NAME, compute_file_blake2b
 from pelago.migrate import migrate_vault, run_migrate_cli
 from pelago.models import (
     BalanceStrategy,
@@ -32,6 +33,8 @@ from pelago.models import (
     MirrorSpec,
     PoolConfig,
     RebalanceConfig,
+    ReplicaManifestEntry,
+    ScrubReport,
     StageSpec,
     StagingConfig,
     StorageConfig,
@@ -40,7 +43,13 @@ from pelago.models import (
     TriState,
     VaultConfig,
 )
-from pelago.reconcile import reconcile_pool, reconcile_vault, run_rebalance_cli
+from pelago.reconcile import (
+    reconcile_pool,
+    reconcile_vault,
+    run_rebalance_cli,
+    run_scrub_cli,
+    scrub_vault,
+)
 from pelago.state_db import PoolStateDB, VaultStateDB
 from pelago.sys_ops import (
     FileLock,
@@ -491,16 +500,28 @@ class TestRecoveryConsolidationReplicationAndReap(_ReconcileTestBase):
 
         self.assertEqual(reconcile_vault("docs"), 0)
 
-        # Verify incremental dir repair updated e01, deleted extra, and preserved e02 inode!
+        # 1.1.0 file-level 3-way sync: newer e01 wins while OLD loser is archived in .pelago-conflicts/,
+        # unmanifested extra.mkv on disk02 is preserved & union-merged onto disk01, and e02 keeps inode!
         self.assertEqual(
             (self.disks_base / "disk02" / "docs" / "Series" / "e01.mkv").read_bytes(),
             b"NEW" * 100,
         )
-        self.assertFalse(d2_extra.exists())
+        self.assertEqual(d2_extra.read_bytes(), b"DEL" * 40)
+        self.assertEqual(
+            (self.disks_base / "disk01" / "docs" / "Series" / "extra.mkv").read_bytes(),
+            b"DEL" * 40,
+        )
         self.assertEqual(
             (self.disks_base / "disk02" / "docs" / "Series" / "e02.mkv").stat().st_ino,
             d2_same_ino,
         )
+        with VaultStateDB("docs", state_dir=get_state_dir(), readonly=True) as db:
+            conflicts = db.list_replica_conflicts(unit_rel="Series")
+            self.assertEqual(len(conflicts), 1)
+            self.assertEqual(conflicts[0].file_rel, "e01.mkv")
+            self.assertEqual(conflicts[0].reason, "content-conflict")
+            self.assertEqual((self.disks_base / "disk01" / "docs" / conflicts[0].archive_rel).read_bytes(), b"OLD" * 50)
+            self.assertEqual((self.disks_base / "disk02" / "docs" / conflicts[0].archive_rel).read_bytes(), b"OLD" * 50)
 
         # Verify drained disk03 Solo/ evacuated onto disk02 and removed from disk03.
         self.assertFalse(d3_solo.exists())
@@ -1629,6 +1650,677 @@ class TestSmokeRegressionFixes(_ReconcileTestBase):
             self.assertEqual(reconcile_vault("w_vb"), 0)
         self.assertTrue(unbacked.is_file())
         self.assertEqual(len(list(wdisks_base.glob("disk*/va/va_unbacked.bin"))), 1)
+
+
+class TestReplicaConsistency110(_ReconcileTestBase):
+    """Comprehensive tests for Pelago 1.1.0 file-level 3-way replica sync & conflict engine."""
+
+    def test_171745_important_repro_union_merge_and_tmp_exclusion(self) -> None:
+        disks = (
+            self._make_disk("01", total_bytes=200_000),
+            self._make_disk("02", total_bytes=200_000),
+        )
+        self._make_pool("main", disks=disks)
+        self._make_vault("docs", replication=2, colocate=ColocateConfig(depth=1))
+
+        now_s = 1_700_000_000.0
+        # disk01 holds older small partial copy + unique disk01 file
+        self._write_file(
+            self.disks_base / "disk01" / "docs" / "Important" / "tiny.docx",
+            b"SMALL",
+            mtime_sec=now_s - 200,
+        )
+        self._write_file(
+            self.disks_base / "disk01" / "docs" / "Important" / "only_d1.txt",
+            b"FROM_D1",
+            mtime_sec=now_s - 50,
+        )
+
+        # disk02 holds newer larger copy + many nested files + excluded .tmp files + tmp-only dir
+        self._write_file(
+            self.disks_base / "disk02" / "docs" / "Important" / "tiny.docx",
+            b"SMALL",
+            mtime_sec=now_s - 200,
+        )
+        for idx in range(25):
+            self._write_file(
+                self.disks_base / "disk02" / "docs" / "Important" / "nested" / f"doc_{idx:02d}.bin",
+                f"DOC-{idx:02d}-".encode() * 40,
+                mtime_sec=now_s,
+            )
+        self._write_file(
+            self.disks_base / "disk02" / "docs" / "Important" / "only_d2" / "keep.txt",
+            b"KEEP_D2",
+            mtime_sec=now_s,
+        )
+        tmp_root = self._write_file(
+            self.disks_base / "disk02" / "docs" / "Important" / "~WRL1471.tmp",
+            b"TEMP_WORD_LOCK",
+            mtime_sec=now_s - 400,
+        )
+        tmp_nested = self._write_file(
+            self.disks_base / "disk02" / "docs" / "Important" / "nested" / "sub.tmp",
+            b"NESTED_TMP",
+            mtime_sec=now_s - 300,
+        )
+        tmp_only = self._write_file(
+            self.disks_base / "disk02" / "docs" / "TmpOnlyUnit" / "only.tmp",
+            b"ONLY_TMP_DIR",
+            mtime_sec=now_s - 100,
+        )
+
+        self.assertEqual(reconcile_vault("docs"), 0)
+
+        # Zero data loss: disk01 + disk02 real files union-merged bidirectionally!
+        self.assertEqual(
+            (self.disks_base / "disk02" / "docs" / "Important" / "only_d1.txt").read_bytes(),
+            b"FROM_D1",
+        )
+        self.assertEqual(
+            (self.disks_base / "disk01" / "docs" / "Important" / "only_d2" / "keep.txt").read_bytes(),
+            b"KEEP_D2",
+        )
+        for idx in range(25):
+            self.assertEqual(
+                (
+                    self.disks_base / "disk01" / "docs" / "Important" / "nested" / f"doc_{idx:02d}.bin"
+                ).read_bytes(),
+                f"DOC-{idx:02d}-".encode() * 40,
+            )
+        # Excluded .tmp files remain untouched on disk02 and were NOT replicated to disk01!
+        self.assertEqual(tmp_root.read_bytes(), b"TEMP_WORD_LOCK")
+        self.assertEqual(tmp_nested.read_bytes(), b"NESTED_TMP")
+        self.assertEqual(tmp_only.read_bytes(), b"ONLY_TMP_DIR")
+        self.assertFalse((self.disks_base / "disk01" / "docs" / "Important" / "~WRL1471.tmp").exists())
+        self.assertFalse(
+            (self.disks_base / "disk01" / "docs" / "Important" / "nested" / "sub.tmp").exists()
+        )
+        self.assertFalse((self.disks_base / "disk01" / "docs" / "TmpOnlyUnit").exists())
+
+        with VaultStateDB("docs", state_dir=get_state_dir(), readonly=True) as db:
+            self.assertEqual(db.list_replica_conflicts(), [])
+
+    def test_three_way_fast_forward_and_split_creates(self) -> None:
+        disks = (
+            self._make_disk("01", total_bytes=20_000),
+            self._make_disk("02", total_bytes=20_000),
+        )
+        self._make_pool("main", disks=disks)
+        self._make_vault("docs", replication=2, colocate=ColocateConfig(depth=1))
+
+        t0 = 1_700_000_000.0
+        # a.txt replicated from disk01 -> disk02 (populates blake2b immediately);
+        # b.txt pre-existing identical on both disks (bootstraps unseeded blake2b == "" without re-hash).
+        d1_a = self._write_file(
+            self.disks_base / "disk01" / "docs" / "Project" / "a.txt", b"V1_BASE", mtime_sec=t0
+        )
+        d1_b = self._write_file(
+            self.disks_base / "disk01" / "docs" / "Project" / "b.txt", b"UNSEEDED_V1", mtime_sec=t0
+        )
+        d2_b = self._write_file(
+            self.disks_base / "disk02" / "docs" / "Project" / "b.txt", b"UNSEEDED_V1", mtime_sec=t0
+        )
+        self.assertEqual(reconcile_vault("docs"), 0)
+
+        with VaultStateDB("docs", state_dir=get_state_dir(), readonly=True) as db:
+            ent = db.get_replica_manifest("Project", "a.txt")
+            self.assertIsNotNone(ent)
+            assert ent is not None
+            self.assertEqual(ent.blake2b, compute_file_blake2b(d1_a))
+            ent_b = db.get_replica_manifest("Project", "b.txt")
+            self.assertIsNotNone(ent_b)
+            assert ent_b is not None
+            self.assertEqual(ent_b.blake2b, "")
+
+        # Single-side edit on disk02 (even with older mtime rollback!) fast-forwards vs manifest
+        # for BOTH seeded (a.txt) and unseeded (b.txt) baselines, while split creates union-merge!
+        self._write_file(
+            self.disks_base / "disk02" / "docs" / "Project" / "a.txt",
+            b"V2_FAST_FORWARD",
+            mtime_sec=t0 - 10,
+        )
+        self._write_file(
+            d2_b,
+            b"UNSEEDED_V2",
+            mtime_sec=t0 - 10,
+        )
+        self._write_file(
+            self.disks_base / "disk01" / "docs" / "Project" / "from_d1.txt", b"SPLIT1", mtime_sec=t0 + 5
+        )
+        self._write_file(
+            self.disks_base / "disk02" / "docs" / "Project" / "from_d2.txt", b"SPLIT2", mtime_sec=t0 + 6
+        )
+
+        self.assertEqual(reconcile_vault("docs"), 0)
+
+        self.assertEqual(d1_a.read_bytes(), b"V2_FAST_FORWARD")
+        self.assertEqual(d1_b.read_bytes(), b"UNSEEDED_V2")
+        self.assertEqual(
+            (self.disks_base / "disk02" / "docs" / "Project" / "from_d1.txt").read_bytes(), b"SPLIT1"
+        )
+        self.assertEqual(
+            (self.disks_base / "disk01" / "docs" / "Project" / "from_d2.txt").read_bytes(), b"SPLIT2"
+        )
+        with VaultStateDB("docs", state_dir=get_state_dir(), readonly=True) as db:
+            self.assertEqual(db.count_open_conflicts(), 0)
+            ent2 = db.get_replica_manifest("Project", "a.txt")
+            self.assertIsNotNone(ent2)
+            assert ent2 is not None
+            self.assertEqual(ent2.blake2b, compute_file_blake2b(d1_a))
+            ent_b2 = db.get_replica_manifest("Project", "b.txt")
+            self.assertIsNotNone(ent_b2)
+            assert ent_b2 is not None
+            self.assertEqual(ent_b2.blake2b, compute_file_blake2b(d1_b))
+
+    def test_true_conflict_sim_safe_multi_disk_archive_and_reap(self) -> None:
+        disks = (
+            self._make_disk("01", total_bytes=5_000),
+            self._make_disk("02", total_bytes=5_000),
+        )
+        self._make_pool("main", disks=disks)
+        self._make_vault(
+            "docs",
+            replication=2,
+            priority=80,
+            min_free_bytes=1_000,
+            colocate=ColocateConfig(depth=1),
+        )
+        self._make_vault(
+            "plots",
+            replication=-1,
+            priority=10,
+            min_free_bytes=100,
+            colocate=ColocateConfig(depth=1),
+        )
+
+        t0 = 1_700_000_000.0
+        # Establish baseline V1 manifest for Shared/doc.bin
+        d1_doc = self._write_file(
+            self.disks_base / "disk01" / "docs" / "Shared" / "doc.bin", b"BASE_V1" * 10, mtime_sec=t0
+        )
+        d2_doc = self._write_file(
+            self.disks_base / "disk02" / "docs" / "Shared" / "doc.bin", b"BASE_V1" * 10, mtime_sec=t0
+        )
+        self.assertEqual(reconcile_vault("docs"), 0)
+
+        # Both sides diverge from baseline V1: disk01 is newer V2, disk02 is older V3
+        self._write_file(d1_doc, b"WIN_V2" * 12, mtime_sec=t0 + 200)
+        self._write_file(d2_doc, b"LOSE_V3" * 8, mtime_sec=t0 + 100)
+        # Also place large new unit on disk01 and -1 plots on disk02 so wave reap runs
+        self._write_file(
+            self.disks_base / "disk01" / "docs" / "BigUnit" / "big.dat", b"B" * 2_000, mtime_sec=t0 + 50
+        )
+        d2_plot = self._write_file(
+            self.disks_base / "disk02" / "plots" / "reap_me.plot", b"P" * 2_500, mtime_sec=t0
+        )
+
+        # Simulate mode MUST NOT touch files, conflict archives, plots, or DB
+        self.assertEqual(reconcile_vault("docs", simulate=True), 0)
+        self.assertEqual(d1_doc.read_bytes(), b"WIN_V2" * 12)
+        self.assertEqual(d2_doc.read_bytes(), b"LOSE_V3" * 8)
+        self.assertTrue(d2_plot.is_file())
+        self.assertFalse((self.disks_base / "disk01" / "docs" / CONFLICT_DIR_NAME).exists())
+        self.assertFalse((self.disks_base / "disk02" / "docs" / CONFLICT_DIR_NAME).exists())
+        with VaultStateDB("docs", state_dir=get_state_dir(), readonly=True) as db:
+            self.assertEqual(db.count_open_conflicts(), 0)
+
+        # Live reconcile resolves conflict, archives loser to BOTH disks, and reaps plots on disk02
+        self.assertEqual(reconcile_vault("docs", simulate=False), 0)
+        self.assertEqual(d1_doc.read_bytes(), b"WIN_V2" * 12)
+        self.assertEqual(d2_doc.read_bytes(), b"WIN_V2" * 12)
+        self.assertFalse(d2_plot.exists())
+        self.assertTrue((self.disks_base / "disk02" / "docs" / "BigUnit" / "big.dat").is_file())
+
+        with VaultStateDB("docs", state_dir=get_state_dir(), readonly=True) as db:
+            confs = db.list_replica_conflicts(unit_rel="Shared")
+            self.assertEqual(len(confs), 1)
+            c = confs[0]
+            self.assertEqual(c.reason, "content-conflict")
+            self.assertEqual(c.winner_disk, "disk01")
+            self.assertEqual(c.loser_disk, "disk02")
+            self.assertEqual(set(c.archive_disks), {"disk01", "disk02"})
+            self.assertEqual(
+                (self.disks_base / "disk01" / "docs" / c.archive_rel).read_bytes(), b"LOSE_V3" * 8
+            )
+            self.assertEqual(
+                (self.disks_base / "disk02" / "docs" / c.archive_rel).read_bytes(), b"LOSE_V3" * 8
+            )
+
+        # Re-run is clean & idempotent
+        self.assertEqual(reconcile_vault("docs"), 0)
+        with VaultStateDB("docs", state_dir=get_state_dir(), readonly=True) as db:
+            self.assertEqual(db.count_open_conflicts(), 1)
+
+    def test_identical_blake2b_mtime_drift_zero_conflict(self) -> None:
+        disks = (
+            self._make_disk("01", total_bytes=20_000),
+            self._make_disk("02", total_bytes=20_000),
+        )
+        self._make_pool("main", disks=disks)
+        self._make_vault("docs", replication=2, colocate=ColocateConfig(depth=1))
+
+        t0 = 1_700_000_000.0
+        d1_f = self._write_file(
+            self.disks_base / "disk01" / "docs" / "Asset" / "logo.png", b"PNGDATA" * 30, mtime_sec=t0
+        )
+        d2_f = self._write_file(
+            self.disks_base / "disk02" / "docs" / "Asset" / "logo.png",
+            b"PNGDATA" * 30,
+            mtime_sec=t0 - 500,
+        )
+        d1_ino = d1_f.stat().st_ino
+        d2_ino = d2_f.stat().st_ino
+
+        self.assertEqual(reconcile_vault("docs"), 0)
+
+        self.assertEqual(d1_f.stat().st_ino, d1_ino)
+        self.assertEqual(d2_f.stat().st_ino, d2_ino)
+        self.assertEqual(d1_f.stat().st_mtime_ns, d2_f.stat().st_mtime_ns)
+        self.assertEqual(d1_f.stat().st_mtime_ns, int(t0 * 1_000_000_000))
+        with VaultStateDB("docs", state_dir=get_state_dir(), readonly=True) as db:
+            self.assertEqual(db.count_open_conflicts(), 0)
+
+    def test_type_collisions_file_vs_dir_in_unit_and_root(self) -> None:
+        disks = (
+            self._make_disk("01", total_bytes=20_000),
+            self._make_disk("02", total_bytes=20_000),
+        )
+        self._make_pool("main", disks=disks)
+        self._make_vault("docs", replication=2, colocate=ColocateConfig(depth=1))
+
+        t0 = 1_700_000_000.0
+        # 1) Nested inside dir unit: regular file on disk01 (newer) vs subdir on disk02 (older)
+        self._write_file(
+            self.disks_base / "disk01" / "docs" / "Mix" / "entry", b"NEW_FILE", mtime_sec=t0 + 200
+        )
+        d2_nested = self._write_file(
+            self.disks_base / "disk02" / "docs" / "Mix" / "entry" / "inside.txt",
+            b"OLD_DIR_ITEM",
+            mtime_sec=t0,
+        )
+        os.utime(d2_nested.parent, (t0, t0))
+
+        # 2) At unit root: file ColUnit on disk01 (newer) vs directory ColUnit/sub.txt on disk02 (older)
+        self._write_file(
+            self.disks_base / "disk01" / "docs" / "ColUnit", b"ROOT_WIN_FILE", mtime_sec=t0 + 300
+        )
+        d2_root_sub = self._write_file(
+            self.disks_base / "disk02" / "docs" / "ColUnit" / "sub.txt", b"ROOT_LOSE_DIR", mtime_sec=t0
+        )
+        os.utime(d2_root_sub.parent, (t0, t0))
+
+        # 3) Inverse root collision: dir DirWins/k.txt newer on disk02 vs file DirWins older on disk01
+        self._write_file(
+            self.disks_base / "disk01" / "docs" / "DirWins", b"OLD_ROOT_FILE", mtime_sec=t0 - 100
+        )
+        self._write_file(
+            self.disks_base / "disk02" / "docs" / "DirWins" / "k.txt", b"DIR_WINNER", mtime_sec=t0 + 500
+        )
+
+        self.assertEqual(reconcile_vault("docs"), 0)
+
+        self.assertTrue((self.disks_base / "disk02" / "docs" / "Mix" / "entry").is_file())
+        self.assertEqual(
+            (self.disks_base / "disk02" / "docs" / "Mix" / "entry").read_bytes(), b"NEW_FILE"
+        )
+        self.assertTrue((self.disks_base / "disk02" / "docs" / "ColUnit").is_file())
+        self.assertEqual((self.disks_base / "disk02" / "docs" / "ColUnit").read_bytes(), b"ROOT_WIN_FILE")
+        self.assertTrue((self.disks_base / "disk01" / "docs" / "DirWins" / "k.txt").is_file())
+        self.assertEqual(
+            (self.disks_base / "disk01" / "docs" / "DirWins" / "k.txt").read_bytes(), b"DIR_WINNER"
+        )
+
+        with VaultStateDB("docs", state_dir=get_state_dir(), readonly=True) as db:
+            type_confs = [c for c in db.list_replica_conflicts() if c.reason == "type-conflict"]
+            self.assertGreaterEqual(len(type_confs), 3)
+            units = {c.unit_rel for c in type_confs}
+            self.assertEqual(units, {"Mix", "ColUnit", "DirWins"})
+            for conf in type_confs:
+                self.assertEqual(set(conf.archive_disks), {"disk01", "disk02"})
+                self.assertTrue((self.disks_base / "disk01" / "docs" / conf.archive_rel).exists())
+                self.assertTrue((self.disks_base / "disk02" / "docs" / conf.archive_rel).exists())
+
+    def test_single_branch_wipe_heals_epall_delete_prunes_and_phase_c(self) -> None:
+        disks = (
+            self._make_disk("01", total_bytes=20_000),
+            self._make_disk("02", total_bytes=20_000),
+            self._make_disk("03", total_bytes=20_000),
+        )
+        self._make_pool("main", disks=disks)
+        self._make_vault("docs", replication=2, colocate=ColocateConfig(depth=1))
+
+        t0 = 1_700_000_000.0
+        d1_f1 = self._write_file(
+            self.disks_base / "disk01" / "docs" / "Keep" / "f1.bin", b"F1" * 50, mtime_sec=t0
+        )
+        d2_f1 = self._write_file(
+            self.disks_base / "disk02" / "docs" / "Keep" / "f1.bin", b"F1" * 50, mtime_sec=t0
+        )
+        d1_f2 = self._write_file(
+            self.disks_base / "disk01" / "docs" / "Keep" / "f2.bin", b"F2" * 50, mtime_sec=t0
+        )
+        d2_f2 = self._write_file(
+            self.disks_base / "disk02" / "docs" / "Keep" / "f2.bin", b"F2" * 50, mtime_sec=t0
+        )
+        # Standalone symlink + empty dir with preserved mtime
+        d1_link = self.disks_base / "disk01" / "docs" / "link_u"
+        os.symlink("Keep/f1.bin", d1_link)
+        empty_d = self.disks_base / "disk01" / "docs" / "Keep" / "empty_sub"
+        empty_d.mkdir(parents=True)
+        os.utime(empty_d, (t0 - 123, t0 - 123))
+
+        self.assertEqual(reconcile_vault("docs"), 0)
+
+        # Single-branch wipe of disk01/Keep/f1.bin heals from disk02!
+        d1_f1.unlink()
+        self.assertEqual(reconcile_vault("docs"), 0)
+        self.assertEqual(d1_f1.read_bytes(), b"F1" * 50)
+        self.assertEqual(d2_f1.read_bytes(), b"F1" * 50)
+        # Confirmed epall delete (removed on all present copies) prunes replica_manifest entry
+        d1_f2.unlink()
+        d2_f2.unlink()
+        self.assertEqual(reconcile_vault("docs"), 0)
+
+        with VaultStateDB("docs", state_dir=get_state_dir(), readonly=True) as db:
+            self.assertIsNotNone(db.get_replica_manifest("Keep", "f1.bin"))
+            self.assertIsNone(db.get_replica_manifest("Keep", "f2.bin"))
+            self.assertIsNotNone(db.get_replica_manifest("link_u", "."))
+
+        # Symlink & empty subdir replicated across 2 target branches
+        links_present = [
+            p for p in self.disks_base.glob("disk*/docs/link_u") if os.path.islink(p)
+        ]
+        self.assertEqual(len(links_present), 2)
+        empty_dirs_present = list(self.disks_base.glob("disk*/docs/Keep/empty_sub"))
+        self.assertEqual(len(empty_dirs_present), 2)
+        self.assertEqual(empty_dirs_present[0].stat().st_mtime_ns, int((t0 - 123) * 1_000_000_000))
+
+        # Extra 3rd replica placed on disk03 -> Phase C prunes Keep back down to 2 verified replicas
+        self._write_file(
+            self.disks_base / "disk03" / "docs" / "Keep" / "f1.bin", b"F1" * 50, mtime_sec=t0
+        )
+        self.assertEqual(reconcile_vault("docs"), 0)
+        keep_copies = list(self.disks_base.glob("disk*/docs/Keep/f1.bin"))
+        self.assertEqual(len(keep_copies), 2)
+
+    def test_active_open_writer_fsetlease_per_file_skip(self) -> None:
+        disks = (
+            self._make_disk("01", total_bytes=20_000),
+            self._make_disk("02", total_bytes=20_000),
+        )
+        self._make_pool("main", disks=disks)
+        self._make_vault("docs", replication=2, colocate=ColocateConfig(depth=1))
+
+        t0 = 1_700_000_000.0
+        self._write_file(
+            self.disks_base / "disk01" / "docs" / "ActiveDir" / "done.bin", b"READY" * 20, mtime_sec=t0
+        )
+        writing_p = self._write_file(
+            self.disks_base / "disk01" / "docs" / "ActiveDir" / "writing.bin",
+            b"IN_FLIGHT",
+            mtime_sec=t0,
+        )
+
+        fd = os.open(writing_p, os.O_RDWR)
+        try:
+            self.assertEqual(reconcile_vault("docs"), 0)
+            # Sibling file replicated cleanly; open writer skipped per-file
+            self.assertEqual(
+                (self.disks_base / "disk02" / "docs" / "ActiveDir" / "done.bin").read_bytes(),
+                b"READY" * 20,
+            )
+            self.assertFalse((self.disks_base / "disk02" / "docs" / "ActiveDir" / "writing.bin").exists())
+        finally:
+            os.close(fd)
+
+        # Once writer closes, next reconcile replicates writing.bin cleanly
+        self.assertEqual(reconcile_vault("docs"), 0)
+        self.assertEqual(
+            (self.disks_base / "disk02" / "docs" / "ActiveDir" / "writing.bin").read_bytes(),
+            b"IN_FLIGHT",
+        )
+
+
+class TestScrubAndNeverClobber(_ReconcileTestBase):
+    """Tests for 1.1.0 scrub engine, CLI modes, and never-clobber hardening across pelago."""
+
+    def test_scrub_bitrot_detect_repair_seed_missing_and_cli(self) -> None:
+        disks = (
+            self._make_disk("01", total_bytes=20_000),
+            self._make_disk("02", total_bytes=20_000),
+        )
+        self._make_pool("main", disks=disks)
+        self._make_vault("docs", replication=2, colocate=ColocateConfig(depth=1))
+
+        t0 = 1_700_000_000.0
+        # Put a.bin & b.bin on disk01 -> reconcile replicates to disk02 and populates blake2b in manifest
+        d1_a = self._write_file(
+            self.disks_base / "disk01" / "docs" / "Archive" / "a.bin", b"A" * 256, mtime_sec=t0
+        )
+        self._write_file(
+            self.disks_base / "disk01" / "docs" / "Archive" / "b.bin", b"B" * 256, mtime_sec=t0
+        )
+        self.assertEqual(reconcile_vault("docs"), 0)
+        d2_a = self.disks_base / "disk02" / "docs" / "Archive" / "a.bin"
+        d2_b = self.disks_base / "disk02" / "docs" / "Archive" / "b.bin"
+
+        # Silent 1-byte bit-rot on disk02 a.bin with EXACT same size & mtime_ns, plus missing b.bin
+        d2_a_st = d2_a.stat()
+        d2_a.write_bytes(b"X" + (b"A" * 255))
+        os.utime(d2_a, ns=(d2_a_st.st_atime_ns, d2_a_st.st_mtime_ns))
+        d2_b.unlink()
+
+        # Invalid option combination rejected with exit code 1 (usage/operational error)
+        self.assertEqual(run_scrub_cli(["--all"], vault_name="docs"), 1)
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc_detect = run_scrub_cli(["docs", "--json"])
+        self.assertEqual(rc_detect, 2)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["corrupt_count"], 1)
+        missing_issues = [i for i in payload["issues"] if i["issue_type"] == "missing"]
+        self.assertEqual(len(missing_issues), 1)
+        self.assertEqual(payload["repaired_count"], 0)
+
+        # Simulate repair leaves bit-rot & missing untouched and returns 2
+        buf_sim = io.StringIO()
+        with contextlib.redirect_stdout(buf_sim):
+            rc_sim = run_scrub_cli(["docs", "--simulate", "--repair", "--json"])
+        self.assertEqual(rc_sim, 2)
+        self.assertEqual(d2_a.read_bytes()[:1], b"X")
+        self.assertFalse(d2_b.exists())
+        self.assertFalse((self.disks_base / "disk01" / "docs" / CONFLICT_DIR_NAME).exists())
+
+        # Live repair restores a.bin (archiving corrupt copy to BOTH disks) and heals b.bin
+        buf_rep = io.StringIO()
+        with contextlib.redirect_stdout(buf_rep):
+            rc_rep = run_scrub_cli(["docs", "--repair", "--json"])
+        self.assertEqual(rc_rep, 0)
+        rep_data = json.loads(buf_rep.getvalue())
+        self.assertEqual(rep_data["repaired_count"], 2)
+        self.assertEqual(d2_a.read_bytes(), b"A" * 256)
+        self.assertEqual(d2_b.read_bytes(), b"B" * 256)
+        with VaultStateDB("docs", state_dir=get_state_dir(), readonly=True) as db:
+            scrub_confs = [c for c in db.list_replica_conflicts() if c.reason == "scrub-corrupt"]
+            self.assertEqual(len(scrub_confs), 1)
+            self.assertEqual(set(scrub_confs[0].archive_disks), {"disk01", "disk02"})
+            self.assertEqual(
+                (self.disks_base / "disk01" / "docs" / scrub_confs[0].archive_rel).read_bytes()[:1],
+                b"X",
+            )
+
+        # Clean run via --all returns 0
+        self.assertEqual(run_scrub_cli(["--all"]), 0)
+
+        # --seed-missing populates empty blake2b digests in replica_manifest
+        c1 = self._write_file(
+            self.disks_base / "disk01" / "docs" / "Archive" / "c.bin", b"C" * 128, mtime_sec=t0
+        )
+        self._write_file(
+            self.disks_base / "disk02" / "docs" / "Archive" / "c.bin", b"C" * 128, mtime_sec=t0
+        )
+        c_st = c1.stat()
+        with VaultStateDB("docs", state_dir=get_state_dir(), readonly=False) as db:
+            db.upsert_replica_manifest(
+                ReplicaManifestEntry(
+                    unit_rel="Archive",
+                    file_rel="c.bin",
+                    entry_type="file",
+                    size_bytes=c_st.st_size,
+                    mtime_ns=c_st.st_mtime_ns,
+                    blake2b="",
+                    symlink_target="",
+                    disks_csv="disk01,disk02",
+                    synced_at=t0,
+                )
+            )
+        seed_rep: ScrubReport = scrub_vault("docs", seed_missing=True)
+        self.assertEqual(seed_rep.corrupt_count, 0)
+        with VaultStateDB("docs", state_dir=get_state_dir(), readonly=True) as db:
+            c_ent = db.get_replica_manifest("Archive", "c.bin")
+            self.assertIsNotNone(c_ent)
+            assert c_ent is not None
+            self.assertEqual(c_ent.blake2b, compute_file_blake2b(c1))
+
+        # Both copies corrupted: no healthy peer exists -> mismatch_count == 1, exit 2 without guessing
+        d1_a.write_bytes(b"Y" * 256)
+        d2_a.write_bytes(b"Z" * 256)
+        unhealed = scrub_vault("docs", repair=True)
+        self.assertEqual(unhealed.corrupt_count, 2)
+        self.assertEqual(unhealed.mismatch_count, 1)
+        self.assertEqual(run_scrub_cli(["docs"]), 2)
+
+    def test_never_clobber_consolidate_equalize_drain_and_migrate(self) -> None:
+        # 1) REPLICATION == 1 Consolidate + Excluded skip + Equalize excluded skip
+        disks = (
+            self._make_disk("01", total_bytes=20_000),
+            self._make_disk("02", total_bytes=20_000),
+        )
+        self._make_pool("main", disks=disks)
+        self._make_vault(
+            "media",
+            replication=1,
+            threshold_bytes=500,
+            hysteresis_bytes=100,
+            colocate=ColocateConfig(depth=1),
+        )
+
+        t0 = 1_700_000_000.0
+        # Split ShowX: identical file plus conflicting c.mkv (disk01 newer vs disk02 older)
+        self._write_file(
+            self.disks_base / "disk01" / "media" / "ShowX" / "e1.mkv", b"E1" * 100, mtime_sec=t0
+        )
+        self._write_file(
+            self.disks_base / "disk01" / "media" / "ShowX" / "c.mkv", b"WIN_C" * 50, mtime_sec=t0 + 200
+        )
+        d2_c = self._write_file(
+            self.disks_base / "disk02" / "media" / "ShowX" / "c.mkv", b"LOSE_C" * 40, mtime_sec=t0 - 100
+        )
+        # Dir containing excluded *.tmp on disk01 should NEVER be broken/consolidated/moved
+        tmp_keep = self._write_file(
+            self.disks_base / "disk01" / "media" / "TmpWork" / "part.tmp", b"TMP_KEEP", mtime_sec=t0
+        )
+        self._write_file(
+            self.disks_base / "disk01" / "media" / "TmpWork" / "big.mkv", b"K" * 5_000, mtime_sec=t0
+        )
+        # Extra clean unit so equalizer still balances disk01 -> disk02
+        self._write_file(
+            self.disks_base / "disk01" / "media" / "Movable" / "m.mkv", b"M" * 4_000, mtime_sec=t0
+        )
+
+        self.assertEqual(reconcile_vault("media"), 0)
+
+        # ShowX split consolidated onto single disk (disk02, more free space) without losing older c.mkv
+        self.assertTrue(tmp_keep.is_file())
+        self.assertTrue((self.disks_base / "disk01" / "media" / "TmpWork" / "big.mkv").is_file())
+        self.assertFalse((self.disks_base / "disk02" / "media" / "TmpWork").exists())
+        self.assertFalse((self.disks_base / "disk01" / "media" / "ShowX").exists())
+        self.assertEqual(d2_c.read_bytes(), b"WIN_C" * 50)
+        with VaultStateDB("media", state_dir=get_state_dir(), readonly=True) as db:
+            confs = db.list_replica_conflicts(unit_rel="ShowX")
+            self.assertEqual(len(confs), 1)
+            self.assertEqual(
+                (self.disks_base / "disk02" / "media" / confs[0].archive_rel).read_bytes(),
+                b"LOSE_C" * 40,
+            )
+
+        # 2) Draining disk collision archival (disk03 draining evac.mkv newer -> disk02 older evac.mkv)
+        pool_now = load_pool_config("main")
+        pool_drain = replace(
+            pool_now,
+            disks=(
+                self._make_disk("01", total_bytes=20_000, state=DiskState.CORDONED),
+                self._make_disk("02", total_bytes=20_000),
+                self._make_disk("03", total_bytes=20_000, state=DiskState.DRAINED),
+            ),
+        )
+        save_pool_config(pool_drain)
+        (self.disks_base / "disk03" / "media").mkdir(parents=True, exist_ok=True)
+        d3_evac = self._write_file(
+            self.disks_base / "disk03" / "media" / "evac.mkv", b"NEW_EVAC", mtime_sec=t0 + 300
+        )
+        self._write_file(
+            self.disks_base / "disk02" / "media" / "evac.mkv", b"OLD_EVAC", mtime_sec=t0 - 300
+        )
+        # Drain must skip directory holding excluded *.tmp instead of risking tmp deletion
+        d3_tmp = self._write_file(
+            self.disks_base / "disk03" / "media" / "DrainTmp" / "lock.tmp", b"T", mtime_sec=t0
+        )
+
+        self.assertEqual(reconcile_vault("media"), 0)
+
+        self.assertFalse(d3_evac.exists())
+        self.assertEqual((self.disks_base / "disk02" / "media" / "evac.mkv").read_bytes(), b"NEW_EVAC")
+        self.assertTrue(d3_tmp.is_file())
+        with VaultStateDB("media", state_dir=get_state_dir(), readonly=True) as db:
+            ev_confs = db.list_replica_conflicts(unit_rel="evac.mkv")
+            self.assertEqual(len(ev_confs), 1)
+            self.assertEqual(
+                (self.disks_base / "disk02" / "media" / ev_confs[0].archive_rel).read_bytes(),
+                b"OLD_EVAC",
+            )
+
+        # 3) Migrate collision fallback & clean disk steering
+        ext_src = self.root / "usb_src"
+        self._write_file(ext_src / "dup.mkv", b"NEW_MIG", mtime_sec=t0 + 400)
+        self._write_file(ext_src / "SubMig" / "part.mkv", b"NEW_SUB", mtime_sec=t0 + 400)
+        # Restore disk01 RW & remove disk03 from pool; put dup.mkv on disk01 & disk02 so fallback archives
+        pool_mig = replace(
+            pool_now,
+            disks=(
+                self._make_disk("01", total_bytes=20_000),
+                self._make_disk("02", total_bytes=20_000),
+            ),
+        )
+        save_pool_config(pool_mig)
+        self._write_file(self.disks_base / "disk01" / "media" / "dup.mkv", b"OLD_D1", mtime_sec=t0 - 10)
+        self._write_file(self.disks_base / "disk02" / "media" / "dup.mkv", b"OLD_D2", mtime_sec=t0 - 10)
+        self._write_file(
+            self.disks_base / "disk02" / "media" / "SubMig" / "part.mkv",
+            b"OLD_SUB",
+            mtime_sec=t0 - 10,
+        )
+        v_mig = replace(
+            load_vault_config("media"),
+            migration_sources=(MigrationSource(path=str(ext_src), streams=1),),
+        )
+        save_vault_config(v_mig)
+
+        rc_mig, _payload = migrate_vault(v_mig, skip_hooks=True)
+        self.assertEqual(rc_mig, 0)
+        self.assertFalse((ext_src / "dup.mkv").exists())
+        self.assertFalse((ext_src / "SubMig" / "part.mkv").exists())
+        self.assertEqual(
+            (self.disks_base / "disk02" / "media" / "SubMig" / "part.mkv").read_bytes(), b"NEW_SUB"
+        )
+        with VaultStateDB("media", state_dir=get_state_dir(), readonly=True) as db:
+            mig_confs = [
+                c
+                for c in db.list_replica_conflicts()
+                if c.unit_rel in {"dup.mkv", "SubMig"}
+            ]
+            self.assertEqual(len(mig_confs), 2)
 
 
 if __name__ == "__main__":
