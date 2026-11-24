@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import shutil
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,6 +14,7 @@ from pelago.models import (
     ColocateConfig,
     DiskSpec,
     DiskState,
+    IntegrityConfig,
     PoolConfig,
     SplitClass,
     StageSpec,
@@ -30,12 +33,14 @@ from pelago.scanner import (
     has_open_writer,
     is_ignored_entry_name,
     scan_branch_units,
+    scan_branch_units_cached,
     scan_files_in_root,
     scan_pool_snapshot,
     scan_unit_entries,
     unit_has_excluded_on_any_branch,
     unit_root_for_relpath,
 )
+from pelago.state_db import VaultStateDB
 from pelago.sys_ops import SimulateOverlayBackend, TestBackend
 
 
@@ -637,6 +642,523 @@ class TestReplicaVisibilityAndUnitEntries(unittest.TestCase):
             )
             sim.simulate_copy(b1 / "series" / "Clean" / "ep1.mkv", b2 / "VirtualUnit" / "f.mkv", 10)
             self.assertTrue(branch_unit_exists(b2, "VirtualUnit", backend=sim))
+
+
+class TestDirCacheScanner(unittest.TestCase):
+    """Test 1.2.0 dir_cache-assisted scanning, rolling full-walk, exactness, and snapshot wiring."""
+
+    def test_cold_cache_hit_skips_scandir_and_surgical_dirty_rescan(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            br = root / "disk01" / "media"
+            (br / "series" / "ShowA" / "Season 1").mkdir(parents=True)
+            (br / "series" / "ShowA" / "Season 2").mkdir(parents=True)
+            (br / "series" / "ShowA" / "Season 3").mkdir(parents=True)
+            (br / "series" / "ShowB" / "Season 1").mkdir(parents=True)
+
+            (br / "series" / "ShowA" / "Season 1" / "ep1.mkv").write_bytes(b"a" * 100)
+            (br / "series" / "ShowA" / "Season 2" / "ep2.mkv").write_bytes(b"b" * 200)
+            (br / "series" / "ShowA" / "Season 3" / "ep3.mkv").write_bytes(b"c" * 300)
+            (br / "series" / "ShowB" / "Season 1" / "ep1.mkv").write_bytes(b"d" * 400)
+
+            cfg = ColocateConfig(depth=2, exclude_glob=("*.tmp",))
+            real_scandir = os.scandir
+
+            with VaultStateDB("media", state_dir=state_dir, auto_import=False) as db:
+                # (a) Cold scan populates dir_cache and returns exact units + all units dirty.
+                scandir_paths_cold: list[str] = []
+
+                def _spy_scandir(p: str | os.PathLike[str] = ".") -> object:
+                    scandir_paths_cold.append(os.fspath(p))
+                    return real_scandir(p)
+
+                with mock.patch("pelago.scanner.os.scandir", side_effect=_spy_scandir):
+                    units_cold, dirty_cold = scan_branch_units_cached(
+                        br, cfg, db=db, disk_name="disk01", now_ts=1000.0
+                    )
+
+                expected = scan_branch_units(br, cfg, disk_name="disk01")
+                self.assertEqual(units_cold, expected)
+                self.assertEqual(dirty_cold, {"series/ShowA", "series/ShowB"})
+                cached = db.get_dir_cache_for_branch(str(br))
+                self.assertEqual(
+                    set(cached.keys()),
+                    {
+                        ("series/ShowA", ""),
+                        ("series/ShowA", "Season 1"),
+                        ("series/ShowA", "Season 2"),
+                        ("series/ShowA", "Season 3"),
+                        ("series/ShowB", ""),
+                        ("series/ShowB", "Season 1"),
+                    },
+                )
+                self.assertEqual(cached[("series/ShowA", "Season 2")].total_bytes, 200)
+                self.assertGreater(len(scandir_paths_cold), 6)
+
+                # (b) Warm cache hit skips os.scandir inside all UNIT subdirs while preserving exact totals.
+                scandir_paths_hit: list[str] = []
+
+                def _spy_hit(p: str | os.PathLike[str] = ".") -> object:
+                    scandir_paths_hit.append(os.fspath(p))
+                    return real_scandir(p)
+
+                with mock.patch("pelago.scanner.os.scandir", side_effect=_spy_hit):
+                    units_hit, dirty_hit = scan_branch_units_cached(
+                        br, cfg, db=db, disk_name="disk01", now_ts=1010.0
+                    )
+
+                self.assertEqual(units_hit, expected)
+                self.assertEqual(dirty_hit, set())
+                # Only SPAN routing dirs (branch root + series/) are scandir'd on cache hit.
+                self.assertEqual(set(scandir_paths_hit), {str(br), str(br / "series")})
+
+                # (c) Directory mtime/ctime change triggers surgical re-scan ONLY of dirty subdir.
+                s2_dir = br / "series" / "ShowA" / "Season 2"
+                new_file = s2_dir / "ep2b.mkv"
+                new_file.write_bytes(b"e" * 50)
+                s2_st = os.lstat(s2_dir)
+                os.utime(s2_dir, ns=(s2_st.st_atime_ns, s2_st.st_mtime_ns + 1_000_000_000))
+
+                scandir_paths_dirty: list[str] = []
+
+                def _spy_dirty(p: str | os.PathLike[str] = ".") -> object:
+                    scandir_paths_dirty.append(os.fspath(p))
+                    return real_scandir(p)
+
+                with mock.patch("pelago.scanner.os.scandir", side_effect=_spy_dirty):
+                    units_dirty, dirty_rels = scan_branch_units_cached(
+                        br, cfg, db=db, disk_name="disk01", now_ts=1020.0
+                    )
+
+                expected_after = scan_branch_units(br, cfg, disk_name="disk01")
+                self.assertEqual(units_dirty, expected_after)
+                self.assertEqual(dirty_rels, {"series/ShowA"})
+                # Only SPAN dirs + Season 2 were scanned; ShowA root, Season 1, Season 3, ShowB all skipped.
+                self.assertEqual(
+                    set(scandir_paths_dirty),
+                    {str(br), str(br / "series"), str(s2_dir)},
+                )
+                self.assertEqual(
+                    db.get_dir_cache_for_branch(str(br))[("series/ShowA", "Season 2")].total_bytes,
+                    250,
+                )
+
+                # Adding a brand new nested subdir scans only dirty parent + new subdir; siblings skipped.
+                new_sub = s2_dir / "Extras" / "Behind"
+                new_sub.mkdir(parents=True)
+                (new_sub / "clip.mkv").write_bytes(b"f" * 75)
+                s2_st2 = os.lstat(s2_dir)
+                os.utime(s2_dir, ns=(s2_st2.st_atime_ns, s2_st2.st_mtime_ns + 1_000_000_000))
+
+                scandir_paths_new_sub: list[str] = []
+
+                def _spy_new_sub(p: str | os.PathLike[str] = ".") -> object:
+                    scandir_paths_new_sub.append(os.fspath(p))
+                    return real_scandir(p)
+
+                with mock.patch("pelago.scanner.os.scandir", side_effect=_spy_new_sub):
+                    units_sub, dirty_sub = scan_branch_units_cached(
+                        br, cfg, db=db, disk_name="disk01", now_ts=1030.0
+                    )
+
+                self.assertEqual(units_sub, scan_branch_units(br, cfg, disk_name="disk01"))
+                self.assertEqual(dirty_sub, {"series/ShowA"})
+                self.assertEqual(
+                    set(scandir_paths_new_sub),
+                    {str(br), str(br / "series"), str(s2_dir), str(s2_dir / "Extras"), str(new_sub)},
+                )
+
+                # (e) full_scan=True walks every dir and marks all existing units dirty.
+                scandir_paths_full: list[str] = []
+
+                def _spy_full(p: str | os.PathLike[str] = ".") -> object:
+                    scandir_paths_full.append(os.fspath(p))
+                    return real_scandir(p)
+
+                with mock.patch("pelago.scanner.os.scandir", side_effect=_spy_full):
+                    units_full, dirty_full = scan_branch_units_cached(
+                        br, cfg, db=db, disk_name="disk01", full_scan=True, now_ts=1040.0
+                    )
+
+                self.assertEqual(units_full, units_sub)
+                self.assertEqual(dirty_full, {"series/ShowA", "series/ShowB"})
+                self.assertIn(str(br / "series" / "ShowB" / "Season 1"), scandir_paths_full)
+                self.assertEqual(
+                    db.get_dir_cache_for_branch(str(br))[("series/ShowB", "Season 1")].last_full_scan_at,
+                    1040.0,
+                )
+
+    def test_rolling_full_walk_catches_inplace_edit_without_dir_mtime_change(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            br = root / "disk01" / "media"
+            for idx in range(5):
+                u = br / f"unit_{idx:02d}"
+                u.mkdir(parents=True)
+                (u / "file.bin").write_bytes(b"x" * 100)
+
+            cfg = ColocateConfig(depth=1)
+            with VaultStateDB("media", state_dir=state_dir, auto_import=False) as db:
+                units_init, _ = scan_branch_units_cached(
+                    br, cfg, db=db, disk_name="disk01", full_scan_interval_seconds=1500, now_ts=1000.0
+                )
+                self.assertEqual(len(units_init), 5)
+
+                # In-place file modification (overwrite + extend) preserves parent dir mtime & ctime.
+                target_dir = br / "unit_04"
+                target_file = target_dir / "file.bin"
+                dir_st_before = os.lstat(target_dir)
+                with open(target_file, "r+b") as fh:
+                    fh.seek(0)
+                    fh.write(b"y" * 250)
+                f_st = os.lstat(target_file)
+                os.utime(target_file, ns=(f_st.st_atime_ns, f_st.st_mtime_ns + 5_000_000_000))
+                dir_st_after = os.lstat(target_dir)
+                self.assertEqual(dir_st_before.st_mtime_ns, dir_st_after.st_mtime_ns)
+                self.assertEqual(dir_st_before.st_ctime_ns, dir_st_after.st_ctime_ns)
+
+                # Fast pass immediately after (delta 10s < due_step 300s) does NOT trigger rolling check yet.
+                units_fast, dirty_fast = scan_branch_units_cached(
+                    br, cfg, db=db, disk_name="disk01", full_scan_interval_seconds=1500, now_ts=1010.0
+                )
+                self.assertEqual(dirty_fast, set())
+                self.assertEqual(next(u for u in units_fast if u.rel_path == "unit_04").size_bytes, 100)
+
+                # Rolling passes across 1500s smoothly catch unit_04 without marking untouched units dirty.
+                caught = False
+                for step_ts in (1300.0, 1600.0, 1900.0, 2200.0, 2500.0):
+                    units_step, dirty_step = scan_branch_units_cached(
+                        br,
+                        cfg,
+                        db=db,
+                        disk_name="disk01",
+                        full_scan_interval_seconds=1500,
+                        now_ts=step_ts,
+                    )
+                    if "unit_04" in dirty_step:
+                        caught = True
+                        self.assertEqual(dirty_step, {"unit_04"})
+                        self.assertEqual(
+                            next(u for u in units_step if u.rel_path == "unit_04").size_bytes,
+                            250,
+                        )
+                    else:
+                        self.assertEqual(dirty_step, set())
+                self.assertTrue(caught)
+                self.assertEqual(
+                    scan_branch_units_cached(
+                        br, cfg, db=db, disk_name="disk01", full_scan_interval_seconds=1500, now_ts=2510.0
+                    )[0],
+                    scan_branch_units(br, cfg, disk_name="disk01"),
+                )
+
+                # full_scan_interval_seconds=0 forces full-walk verification immediately while only marking actual edits dirty.
+                with open(br / "unit_01" / "file.bin", "r+b") as fh:
+                    fh.write(b"z" * 180)
+                u_zero, d_zero = scan_branch_units_cached(
+                    br, cfg, db=db, disk_name="disk01", full_scan_interval_seconds=0, now_ts=2511.0
+                )
+                self.assertEqual(d_zero, {"unit_01"})
+                self.assertEqual(next(u for u in u_zero if u.rel_path == "unit_01").size_bytes, 180)
+
+    def test_exactness_across_depths_rules_globs_symlinks_deletions_and_surrogates(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            br = root / "disk01" / "vault"
+
+            # Populate rich tree covering loose files, nested units, excluded/empty/symlink-only dirs,
+            # FILE_LEVEL rule subtree, and PEP 383 surrogateescape names.
+            raw_name = os.fsdecode(b"raw_\xff\xfe.mkv")
+            (br / "movies" / "Avatar").mkdir(parents=True)
+            (br / "movies" / "Avatar" / "Avatar.mkv").write_bytes(b"m" * 512)
+            (br / "movies" / "Avatar" / "notes.txt").write_bytes(b"txt")
+            (br / "movies" / "OnlyTxt").mkdir(parents=True)
+            (br / "movies" / "OnlyTxt" / "readme.txt").write_bytes(b"readme")
+            (br / "movies" / "TmpOnly").mkdir(parents=True)
+            (br / "movies" / "TmpOnly" / "part.tmp").write_bytes(b"")
+            (br / "movies" / "SymOnly").mkdir(parents=True)
+            os.symlink("missing", br / "movies" / "SymOnly" / "alias.lnk")
+            (br / "movies" / "EmptyIgnored").mkdir(parents=True)
+            (br / "movies" / "EmptyIgnored" / ".pelago-meta").write_text("m", encoding="utf-8")
+            (br / "series" / "ShowA" / "S1").mkdir(parents=True)
+            with open(os.path.join(os.fspath(br / "series" / "ShowA" / "S1"), raw_name), "wb") as fh:
+                fh.write(b"raw" * 10)
+            (br / "series" / "loose_ep.mkv").write_bytes(b"l" * 88)
+            (br / "series" / "Daily" / "clips" / "2026").mkdir(parents=True)
+            (br / "series" / "Daily" / "clips" / "2026" / "c1.mp4").write_bytes(b"c" * 64)
+            (br / "series" / "Daily" / "clips" / "2026" / "zero.mp4").write_bytes(b"")
+            (br / "root_loose.mkv").write_bytes(b"r" * 44)
+            (br / ".pelago-conflicts" / "x").mkdir(parents=True)
+            (br / ".pelago-conflicts" / "x" / "old.mkv").write_bytes(b"ign")
+
+            configs = [
+                ("d0", ColocateConfig(depth=0, exclude_glob=("*.tmp",))),
+                ("d1", ColocateConfig(depth=1, exclude_glob=("*.tmp",))),
+                (
+                    "rules",
+                    ColocateConfig(
+                        depth=2,
+                        rules=(
+                            ("movies", 2),
+                            ("series", 2),
+                            ("series/Daily/clips", 0),
+                        ),
+                        exclude_glob=("*.tmp",),
+                    ),
+                ),
+                (
+                    "inc",
+                    ColocateConfig(
+                        depth=2,
+                        rules=(("movies", 2), ("series", 2)),
+                        include_glob=("*.mkv", "*.mp4"),
+                        exclude_glob=("*.tmp",),
+                    ),
+                ),
+            ]
+
+            for label, cfg in configs:
+                for inc_exc in (False, True):
+                    with VaultStateDB(f"v_{label}_{inc_exc}", state_dir=state_dir, auto_import=False) as db:
+                        expected = scan_branch_units(
+                            br, cfg, disk_name="disk01", include_excluded_dir_units=inc_exc
+                        )
+                        cold_u, _ = scan_branch_units_cached(
+                            br,
+                            cfg,
+                            db=db,
+                            disk_name="disk01",
+                            include_excluded_dir_units=inc_exc,
+                            now_ts=1000.0,
+                        )
+                        self.assertEqual(cold_u, expected, f"cold mismatch {label} inc_exc={inc_exc}")
+
+                        hit_u, hit_dirty = scan_branch_units_cached(
+                            br,
+                            cfg,
+                            db=db,
+                            disk_name="disk01",
+                            include_excluded_dir_units=inc_exc,
+                            now_ts=1005.0,
+                        )
+                        self.assertEqual(hit_u, expected, f"hit mismatch {label} inc_exc={inc_exc}")
+                        self.assertEqual(hit_dirty, set(), f"unexpected dirty {label} inc_exc={inc_exc}")
+
+            # Verify depth=0 cache hit skips all os.scandir calls and catches in-place edit via rolling walk.
+            d0_cfg = ColocateConfig(depth=0, exclude_glob=("*.tmp",))
+            real_scandir = os.scandir
+            with VaultStateDB("d0_roll", state_dir=state_dir, auto_import=False) as db0:
+                u0, _ = scan_branch_units_cached(
+                    br, d0_cfg, db=db0, disk_name="disk01", full_scan_interval_seconds=600, now_ts=1000.0
+                )
+                self.assertEqual(u0, scan_branch_units(br, d0_cfg, disk_name="disk01"))
+
+                scandir_d0: list[str] = []
+
+                def _spy_d0(p: str | os.PathLike[str] = ".") -> object:
+                    scandir_d0.append(os.fspath(p))
+                    return real_scandir(p)
+
+                with mock.patch("pelago.scanner.os.scandir", side_effect=_spy_d0):
+                    u0_hit, dirty0_hit = scan_branch_units_cached(
+                        br, d0_cfg, db=db0, disk_name="disk01", full_scan_interval_seconds=600, now_ts=1005.0
+                    )
+                self.assertEqual(u0_hit, u0)
+                self.assertEqual(dirty0_hit, set())
+                self.assertEqual(scandir_d0, [])
+
+                # Edit clip in-place without changing its parent dir mtime -> rolling catches within 600s.
+                clip = br / "series" / "Daily" / "clips" / "2026" / "c1.mp4"
+                with open(clip, "r+b") as fh:
+                    fh.write(b"Z" * 128)
+                u0_roll, dirty0_roll = scan_branch_units_cached(
+                    br, d0_cfg, db=db0, disk_name="disk01", full_scan_interval_seconds=600, now_ts=1600.0
+                )
+                self.assertIn("series/Daily/clips/2026/c1.mp4", dirty0_roll)
+                self.assertEqual(u0_roll, scan_branch_units(br, d0_cfg, disk_name="disk01"))
+
+            # Verify deletions, dir->symlink replacement, and type swaps update dir_cache cleanly.
+            rules_cfg = configs[2][1]
+            with VaultStateDB("mut", state_dir=state_dir, auto_import=False) as dbm:
+                scan_branch_units_cached(br, rules_cfg, db=dbm, disk_name="disk01", now_ts=1000.0)
+                # Delete a unit, replace a subdir inside ShowA with a symlink to outside, delete loose file.
+                shutil.rmtree(br / "movies" / "Avatar")
+                s1 = br / "series" / "ShowA" / "S1"
+                outside = root / "outside_target"
+                outside.mkdir()
+                (outside / "leak.mkv").write_bytes(b"leak" * 50)
+                shutil.rmtree(s1)
+                os.symlink(outside, s1)
+                (br / "root_loose.mkv").unlink()
+
+                u_mut, d_mut = scan_branch_units_cached(
+                    br, rules_cfg, db=dbm, disk_name="disk01", now_ts=1010.0
+                )
+                self.assertEqual(u_mut, scan_branch_units(br, rules_cfg, disk_name="disk01"))
+                self.assertEqual(d_mut, {"movies/Avatar", "series/ShowA", "root_loose.mkv"})
+                c_map = dbm.get_dir_cache_for_branch(str(br))
+                self.assertFalse(any(u == "movies/Avatar" for u, _ in c_map))
+                self.assertNotIn(("series/ShowA", "S1"), c_map)
+                self.assertNotIn(("root_loose.mkv", "."), c_map)
+
+    def test_scan_pool_snapshot_wiring_plots_disabled_readonly_simulate_and_db_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base = root / "disks"
+            state_dir = root / "state"
+            for slot in ("01", "02"):
+                (base / f"disk{slot}" / "media" / "movies" / "Avatar").mkdir(parents=True)
+                (base / f"disk{slot}" / "plots").mkdir(parents=True)
+                (base / f"disk{slot}" / ".pelago-test-df").write_text(
+                    "1000000 100000\n", encoding="utf-8"
+                )
+            (base / "disk01" / "media" / "movies" / "Avatar" / "a.mkv").write_bytes(b"a" * 1000)
+            (base / "disk02" / "media" / "movies" / "Avatar" / "b.mkv").write_bytes(b"b" * 2000)
+            (base / "disk01" / "plots" / "p1.plot").write_bytes(b"p" * 4000)
+
+            stage_dir = root / "stage" / "media"
+            stage_dir.mkdir(parents=True)
+            (root / "stage" / ".pelago-test-df").write_text("500000 50000\n", encoding="utf-8")
+            (stage_dir / "staged.mkv").write_bytes(b"s" * 500)
+
+            pool_cfg = PoolConfig(
+                name="main",
+                disk_mount_base=str(base),
+                disk_label_prefix="p-",
+                disks=(
+                    DiskSpec(slot="01", device="/dev/fake1", state=DiskState.NORMAL),
+                    DiskSpec(slot="02", device="/dev/fake2", state=DiskState.NORMAL),
+                ),
+            )
+            v_media = VaultConfig(
+                name="media",
+                pool="main",
+                mount=str(root / "mnt" / "media"),
+                branch_subdir="media",
+                storage=StorageConfig(replication=1),
+                colocate=ColocateConfig(depth=2),
+                integrity=IntegrityConfig(full_scan_interval_seconds=86400),
+                resolved_staging=(StageSpec(path=str(stage_dir), root_path=str(root / "stage")),),
+                pool_config=pool_cfg,
+            )
+            v_plots = VaultConfig(
+                name="plots",
+                pool="main",
+                mount=str(root / "mnt" / "plots"),
+                branch_subdir="plots",
+                storage=StorageConfig(replication=-1),
+                colocate=ColocateConfig(depth=0, include_glob=("*.plot",)),
+                pool_config=pool_cfg,
+            )
+
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "PELAGO_TEST_MODE": "1",
+                        "PELAGO_TEST_AUTO_BRANCHES": "1",
+                        "PELAGO_TEST_NOW": "2000",
+                    },
+                ),
+                VaultStateDB("media", state_dir=state_dir, auto_import=False) as db_media,
+                VaultStateDB("plots", state_dir=state_dir, auto_import=False) as db_plots,
+            ):
+                backend = TestBackend()
+                # Cold snapshot populates dir_cache for media only; plots (replication=-1) stays 0 rows.
+                snap1 = scan_pool_snapshot(
+                    pool_cfg,
+                    backend,
+                    vaults=[v_media, v_plots],
+                    dir_cache_dbs={"media": db_media, "plots": db_plots},
+                )
+                self.assertEqual(snap1.dir_cache_used, {"media"})
+                self.assertEqual(snap1.dirty_unit_rels["media"], {"movies/Avatar"})
+                self.assertNotIn("plots", snap1.dirty_unit_rels)
+                self.assertEqual(db_plots.count_dir_cache_rows(), 0)
+                self.assertGreater(db_media.count_dir_cache_rows(), 0)
+                # Staging branch must not be cached in dir_cache.
+                self.assertEqual(db_media.get_dir_cache_for_branch(str(stage_dir)), {})
+
+                # Second snapshot is a clean cache hit with empty dirty_unit_rels["media"].
+                snap2 = scan_pool_snapshot(
+                    pool_cfg,
+                    backend,
+                    vaults=[v_media, v_plots],
+                    dir_cache_dbs={"media": db_media, "plots": db_plots},
+                )
+                self.assertEqual(snap2.dir_cache_used, {"media"})
+                self.assertEqual(snap2.dirty_unit_rels["media"], set())
+
+                # full_scan=True marks units dirty cleanly.
+                snap_full = scan_pool_snapshot(
+                    pool_cfg,
+                    backend,
+                    vaults=[v_media, v_plots],
+                    dir_cache_dbs={"media": db_media, "plots": db_plots},
+                    full_scan=True,
+                )
+                self.assertEqual(snap_full.dirty_unit_rels["media"], {"movies/Avatar"})
+
+                # Readonly DB skips writes cleanly and still uses cached data.
+                with VaultStateDB("media", state_dir=state_dir, readonly=True) as ro_media:
+                    snap_ro = scan_pool_snapshot(
+                        pool_cfg,
+                        backend,
+                        vaults=[v_media],
+                        dir_cache_dbs={"media": ro_media},
+                    )
+                    self.assertEqual(snap_ro.dir_cache_used, {"media"})
+                    self.assertEqual(snap_ro.dirty_unit_rels["media"], set())
+
+                # SimulateOverlayBackend never writes to dir_cache and preserves _filter_units_for_simulate.
+                sim = SimulateOverlayBackend(backend)
+                sim.simulate_copy(
+                    base / "disk01" / "media" / "movies" / "Avatar" / "a.mkv",
+                    base / "disk02" / "media" / "movies" / "NewSim" / "n.mkv",
+                    777,
+                )
+                rows_before = db_media.count_dir_cache_rows()
+                with mock.patch.object(
+                    db_media, "upsert_dir_cache_batch", side_effect=AssertionError("must not write")
+                ):
+                    snap_sim = scan_pool_snapshot(
+                        pool_cfg,
+                        sim,
+                        vaults=[v_media],
+                        dir_cache_dbs={"media": db_media},
+                    )
+                self.assertEqual(db_media.count_dir_cache_rows(), rows_before)
+                d2_units = snap_sim.branch_units[("media", str(base / "disk02" / "media"))]
+                self.assertIn("movies/NewSim", d2_units)
+                self.assertEqual(d2_units["movies/NewSim"].size_bytes, 777)
+                self.assertIn("movies/NewSim", snap_sim.dirty_unit_rels["media"])
+
+                # sqlite3.DatabaseError falls back cleanly without crashing scanning helpers.
+                with mock.patch.object(
+                    db_media,
+                    "get_dir_cache_for_branch",
+                    side_effect=sqlite3.DatabaseError("corrupt page"),
+                ):
+                    u_err, d_err = scan_branch_units_cached(
+                        base / "disk01" / "media", v_media.colocate, db=db_media, disk_name="disk01"
+                    )
+                    self.assertEqual(
+                        u_err,
+                        scan_branch_units(base / "disk01" / "media", v_media.colocate, disk_name="disk01"),
+                    )
+                    self.assertEqual(d_err, {"movies/Avatar"})
+
+                    snap_err = scan_pool_snapshot(
+                        pool_cfg,
+                        backend,
+                        vaults=[v_media, v_plots],
+                        dir_cache_dbs={"media": db_media, "plots": db_plots},
+                    )
+                    self.assertNotIn("media", snap_err.dir_cache_used)
+                    self.assertIn(("media", str(base / "disk01" / "media")), snap_err.branch_units)
 
 
 if __name__ == "__main__":
