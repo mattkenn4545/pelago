@@ -103,6 +103,7 @@ class TreeCopyResult:
     symlinks_copied: int = 0
     hardlinks_linked: int = 0
     dirs_synced: int = 0
+    copied_files: tuple[tuple[str, int, int, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -303,6 +304,7 @@ def compute_file_blake2b(
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     cancel_event: threading.Event | None = None,
     context: str = "",
+    io_yield_cb: Callable[[], None] | None = None,
 ) -> str:
     """Stream-hash a regular file with BLAKE2b and fadvise(DONTNEED) to protect page cache."""
     file_path = Path(path)
@@ -311,7 +313,11 @@ def compute_file_blake2b(
     _check_cancelled(cancel_event, eff_ctx)
     pre_st = os.lstat(file_path)
     _validate_regular_lstat(pre_st, disp)
-    eff_chunk = max(1, int(chunk_size))
+    eff_chunk = (
+        MIB
+        if (io_yield_cb is not None and chunk_size == DEFAULT_CHUNK_SIZE)
+        else max(1, int(chunk_size))
+    )
 
     fd = os.open(file_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     fadvise_done_at_eof = False
@@ -330,6 +336,8 @@ def compute_file_blake2b(
             if unflushed >= DEFAULT_FADVISE_INTERVAL:
                 _safe_fadvise_dontneed(fd, 0, 0)
                 unflushed = 0
+            if io_yield_cb is not None:
+                io_yield_cb()
         _safe_fadvise_dontneed(fd, 0, 0)
         fadvise_done_at_eof = True
         return hasher.hexdigest()
@@ -1828,9 +1836,12 @@ def _merge_tree_into_existing(
     conflict_ctx: _ConflictContext,
     from_stage: bool,
     stage_dir_meta: Mapping[str, os.stat_result] | None = None,
+    copied_files_ref: list[tuple[str, int, int, str]] | None = None,
+    staged_file_meta: Mapping[str, tuple[int, int, str]] | None = None,
 ) -> list[tuple[Path, os.stat_result]]:
     """Merge src_root (live source or staged dir) into pre-existing dst_root without clobbering."""
     inode_map: dict[tuple[int, int], Path] = {}
+    inode_hashes: dict[tuple[int, int], tuple[int, int, str]] = {}
     dir_meta_records: list[tuple[Path, os.stat_result]] = []
     should_archive_overwrites = (not allow_overwrite) or (conflict_ctx.conflict_root is not None)
     noreplace_writes = not allow_overwrite
@@ -1863,12 +1874,18 @@ def _merge_tree_into_existing(
         files_copied_ref[0] += 1
         return res
 
-    def _place_reg_file(s_entry: Path, d_entry: Path, st: os.stat_result) -> None:
+    def _place_reg_file(
+        s_entry: Path, d_entry: Path, st: os.stat_result, rel: str
+    ) -> None:
         if from_stage:
             _fsync_staged_file(s_entry)
             _commit_temp_file(s_entry, d_entry, active_backend, noreplace=noreplace_writes)
+            if copied_files_ref is not None and staged_file_meta is not None:
+                s_meta = staged_file_meta.get(rel)
+                if s_meta is not None:
+                    copied_files_ref.append((rel, s_meta[0], s_meta[1], s_meta[2]))
             return
-        linked, _ = _try_hardlink_or_copy(
+        linked, res = _try_hardlink_or_copy(
             s_entry,
             d_entry,
             st,
@@ -1884,6 +1901,14 @@ def _merge_tree_into_existing(
             bytes_done_ref[0] += st.st_size
             if progress_cb is not None:
                 progress_cb(bytes_done_ref[0], total_bytes)
+            if copied_files_ref is not None:
+                ino_meta = inode_hashes.get((st.st_dev, st.st_ino))
+                if ino_meta is not None:
+                    copied_files_ref.append((rel, ino_meta[0], ino_meta[1], ino_meta[2]))
+        elif res is not None and copied_files_ref is not None:
+            meta = (res.src_size, res.src_mtime_ns, res.blake2b)
+            inode_hashes[(st.st_dev, st.st_ino)] = meta
+            copied_files_ref.append((rel, meta[0], meta[1], meta[2]))
 
     def _place_symlink(s_entry: Path, d_entry: Path, target: str, st: os.stat_result) -> None:
         if from_stage:
@@ -2033,7 +2058,7 @@ def _merge_tree_into_existing(
             for _attempt in range(2):
                 if not os.path.lexists(d_entry):
                     try:
-                        _place_reg_file(s_entry, d_entry, st)
+                        _place_reg_file(s_entry, d_entry, st, rel)
                         break
                     except FileExistsError:
                         if allow_overwrite:
@@ -2054,7 +2079,7 @@ def _merge_tree_into_existing(
                         loser_mtime_ns=d_st.st_mtime_ns,
                     )
                     try:
-                        _place_reg_file(s_entry, d_entry, st)
+                        _place_reg_file(s_entry, d_entry, st, rel)
                         break
                     except FileExistsError:
                         if allow_overwrite:
@@ -2145,7 +2170,7 @@ def _merge_tree_into_existing(
                         loser_blake2b=d_hash,
                     )
                 try:
-                    _place_reg_file(s_entry, d_entry, st)
+                    _place_reg_file(s_entry, d_entry, st, rel)
                     break
                 except FileExistsError:
                     if allow_overwrite:
@@ -2230,6 +2255,7 @@ def copy_tree_verified(
     hardlinks_linked_ref = [0]
     dir_meta_records: list[tuple[Path, os.stat_result]] = []
     inode_map: dict[tuple[int, int], Path] = {}
+    inode_hashes: dict[tuple[int, int], tuple[int, int, str]] = {}
 
     def _file_progress(file_base: int) -> Callable[[int, int], None] | None:
         if progress_cb is None:
@@ -2264,6 +2290,7 @@ def copy_tree_verified(
     )
 
     if merge_into_existing:
+        merged_copied: list[tuple[str, int, int, str]] = []
         merged_dirs = _merge_tree_into_existing(
             src_path,
             dst_path,
@@ -2283,6 +2310,7 @@ def copy_tree_verified(
             update_only=update_only,
             conflict_ctx=conflict_ctx,
             from_stage=False,
+            copied_files_ref=merged_copied,
         )
         if progress_cb is not None:
             progress_cb(total_bytes, total_bytes)
@@ -2294,6 +2322,7 @@ def copy_tree_verified(
             symlinks_copied=symlinks_copied_ref[0],
             hardlinks_linked=hardlinks_linked_ref[0],
             dirs_synced=len(merged_dirs),
+            copied_files=tuple(merged_copied),
         )
 
     if not allow_overwrite and archive_dir is None and os.path.lexists(dst_path) and not dst_is_dir:
@@ -2310,6 +2339,8 @@ def copy_tree_verified(
     os.mkdir(stage_dir, 0o700)
     committed = False
     stage_rel_meta: dict[str, os.stat_result] = {}
+    staged_copied: list[tuple[str, int, int, str]] = []
+    staged_file_meta: dict[str, tuple[int, int, str]] = {}
 
     try:
         stack: list[tuple[Path, Path, str]] = [(src_path, stage_dir, "")]
@@ -2356,7 +2387,7 @@ def copy_tree_verified(
                         ):
                             raise
                 elif stat.S_ISREG(st.st_mode):
-                    linked, _ = _try_hardlink_or_copy(
+                    linked, res = _try_hardlink_or_copy(
                         s_entry,
                         d_entry,
                         st,
@@ -2370,6 +2401,15 @@ def copy_tree_verified(
                         bytes_done_ref[0] += st.st_size
                         if progress_cb is not None:
                             progress_cb(bytes_done_ref[0], total_bytes)
+                        ino_meta = inode_hashes.get((st.st_dev, st.st_ino))
+                        if ino_meta is not None:
+                            staged_copied.append((rel, ino_meta[0], ino_meta[1], ino_meta[2]))
+                            staged_file_meta[rel] = ino_meta
+                    elif res is not None:
+                        meta = (res.src_size, res.src_mtime_ns, res.blake2b)
+                        inode_hashes[(st.st_dev, st.st_ino)] = meta
+                        staged_copied.append((rel, meta[0], meta[1], meta[2]))
+                        staged_file_meta[rel] = meta
                 else:
                     _validate_regular_lstat(st, entry.path)
 
@@ -2380,6 +2420,7 @@ def copy_tree_verified(
             _fsync_dir(d_path)
 
         arch_path = Path(archive_dir) if archive_dir is not None else None
+        final_copied = staged_copied
         try:
             _commit_staged_dir(
                 stage_dir,
@@ -2428,6 +2469,7 @@ def copy_tree_verified(
                             os.chmod(d_path, 0o700 | stat.S_IMODE(d_st.st_mode))
                     committed = False
             if not committed:
+                merged_stage_copied: list[tuple[str, int, int, str]] = []
                 merged_dirs = _merge_tree_into_existing(
                     stage_dir,
                     dst_path,
@@ -2448,8 +2490,11 @@ def copy_tree_verified(
                     conflict_ctx=conflict_ctx,
                     from_stage=True,
                     stage_dir_meta=stage_rel_meta,
+                    copied_files_ref=merged_stage_copied,
+                    staged_file_meta=staged_file_meta,
                 )
                 dir_meta_records = merged_dirs
+                final_copied = merged_stage_copied
                 committed = True
 
         if progress_cb is not None:
@@ -2462,6 +2507,7 @@ def copy_tree_verified(
             symlinks_copied=symlinks_copied_ref[0],
             hardlinks_linked=hardlinks_linked_ref[0],
             dirs_synced=len(dir_meta_records),
+            copied_files=tuple(final_copied),
         )
     finally:
         if os.path.lexists(stage_dir):

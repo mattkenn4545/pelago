@@ -54,6 +54,21 @@ _SYSTEMD_SAFE_BYTES: frozenset[int] = frozenset(
     b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz:_"
 )
 _PROC_MOUNTINFO_PATH = Path("/proc/self/mountinfo")
+_PROC_DISKSTATS_PATH = Path("/proc/diskstats")
+_SYS_DEV_BLOCK_DIR = Path("/sys/dev/block")
+
+_IOPRIO_WHO_PROCESS = 1
+_IOPRIO_CLASS_IDLE = 3
+_IOPRIO_CLASS_SHIFT = 13
+_IOPRIO_IDLE_PRIO = _IOPRIO_CLASS_IDLE << _IOPRIO_CLASS_SHIFT
+
+_SYS_IOPRIO_SET_BY_ARCH: dict[str, int] = {
+    "x86_64": 251,
+    "amd64": 251,
+    "aarch64": 30,
+    "arm64": 30,
+    "riscv64": 30,
+}
 
 _LIBC_LOCK = threading.Lock()
 _LIBC_RENAMEAT2: Callable[[int, bytes, int, bytes, int], int] | None = None
@@ -319,6 +334,146 @@ def probe_rdlock_lease(fd: int) -> bool | None:
     except OSError:
         pass
     return False
+
+
+def set_io_priority_idle() -> bool:
+    """Set the calling task I/O scheduling class to IDLE via Linux ioprio_set(2)."""
+    try:
+        arch = os.uname().machine.lower()
+    except OSError:
+        return False
+    sys_nr = _SYS_IOPRIO_SET_BY_ARCH.get(arch)
+    if sys_nr is None:
+        return False
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        syscall_fn = libc.syscall
+        syscall_fn.argtypes = [
+            ctypes.c_long,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        syscall_fn.restype = ctypes.c_long
+        ctypes.set_errno(0)
+        rc = int(syscall_fn(sys_nr, _IOPRIO_WHO_PROCESS, 0, _IOPRIO_IDLE_PRIO))
+    except (OSError, AttributeError, ValueError, TypeError):
+        return False
+    return rc == 0
+
+
+def resolve_backing_block_dev(
+    path: str | Path,
+    *,
+    sys_block_dir: Path = _SYS_DEV_BLOCK_DIR,
+) -> str:
+    """Resolve the base Linux block device name (e.g. 'sds') backing path, or ''."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return ""
+    maj = os.major(st.st_dev)
+    min_ = os.minor(st.st_dev)
+    if maj == 0:
+        return ""
+    entry = sys_block_dir / f"{maj}:{min_}"
+    try:
+        if not os.path.lexists(entry):
+            return ""
+        real_path = Path(os.path.realpath(entry))
+    except OSError:
+        return ""
+
+    try:
+        has_partition = os.path.lexists(entry / "partition") or os.path.lexists(
+            real_path / "partition"
+        )
+    except OSError:
+        has_partition = False
+    if has_partition and real_path.parent.name and real_path.parent.name != "block":
+        return real_path.parent.name
+
+    parts = real_path.parts
+    if "block" in parts:
+        idx = parts.index("block")
+        if len(parts) > idx + 2:
+            return parts[idx + 1]
+        if len(parts) > idx + 1:
+            return parts[idx + 1]
+    return real_path.name
+
+
+def read_disk_in_flight(
+    dev_name: str,
+    *,
+    diskstats_path: Path = _PROC_DISKSTATS_PATH,
+) -> int | None:
+    """Parse kernel field 12 (ios_in_progress, index 11) from /proc/diskstats for dev_name."""
+    target = dev_name.strip()
+    if not target:
+        return None
+    try:
+        with open(diskstats_path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if target not in line:
+                    continue
+                fields = line.split()
+                if len(fields) >= 12 and fields[2] == target:
+                    try:
+                        return int(fields[11])
+                    except ValueError:
+                        return None
+    except OSError:
+        return None
+    return None
+
+
+def make_disk_busy_yield_cb(
+    path: str | Path,
+    *,
+    enabled: bool = True,
+    min_sleep_s: float = 0.025,
+    max_sleep_s: float = 0.1,
+    deadline_mono: float | None = None,
+    self_in_flight: int = 0,
+    diskstats_path: Path = _PROC_DISKSTATS_PATH,
+) -> Callable[[], None]:
+    """Return a cooperative yield callback backing off briefly when backing disk has I/O in-flight."""
+    if not enabled:
+        return lambda: None
+    dev_name = resolve_backing_block_dev(path)
+    if not dev_name:
+        return lambda: None
+
+    eff_min = max(0.0, float(min_sleep_s))
+    eff_max = max(eff_min, float(max_sleep_s))
+    busy_streak = 0
+
+    def _yield_cb() -> None:
+        nonlocal busy_streak
+        if deadline_mono is not None and time.monotonic() >= deadline_mono:
+            return
+        in_flight = (
+            read_disk_in_flight(dev_name)
+            if diskstats_path == _PROC_DISKSTATS_PATH
+            else read_disk_in_flight(dev_name, diskstats_path=diskstats_path)
+        )
+        if in_flight is None or in_flight <= self_in_flight:
+            busy_streak = 0
+            return
+        excess = in_flight - self_in_flight
+        ratio = min(1.0, max(0.0, (excess - 1) * 0.25 + min(busy_streak, 4) * 0.25))
+        sleep_s = eff_min + (eff_max - eff_min) * ratio
+        busy_streak += 1
+        if deadline_mono is not None:
+            remaining = deadline_mono - time.monotonic()
+            if remaining <= 0.0:
+                return
+            sleep_s = min(sleep_s, remaining)
+        if sleep_s > 0.0:
+            time.sleep(sleep_s)
+
+    return _yield_cb
 
 
 def pool_lock_path(pool_name: str) -> Path:

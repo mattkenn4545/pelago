@@ -9,5 +9,6 @@ IgnoreOnIsolate=yes
 Type=oneshot
 Nice=19
 IOSchedulingClass=idle
+IOWeight=10
 TimeoutStartSec=infinity
 ExecStart=/usr/bin/pelago pool reconcile %i

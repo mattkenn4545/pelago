@@ -19,6 +19,7 @@ from pelago.copier import (
     SourceModifiedError,
     SpecialFileError,
     TransferCancelledError,
+    TreeCopyResult,
     _commit_staged_dir,
     archive_to_conflicts,
     compute_file_blake2b,
@@ -1569,6 +1570,168 @@ class TestCopierHardeningAndConflicts(unittest.TestCase):
             mock_hash2.assert_not_called()
             self.assertEqual((dst2 / "unique.bin").read_bytes(), b"unique-staged-file")
             self.assertEqual((dst2 / "other.bin").read_bytes(), b"preexisting")
+
+    def test_compute_file_blake2b_io_yield_cb(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # Empty file performs 0 reads -> 0 yield callbacks.
+            empty = root / "empty.bin"
+            empty.write_bytes(b"")
+            empty_yields = 0
+
+            def _empty_cb() -> None:
+                nonlocal empty_yields
+                empty_yields += 1
+
+            self.assertEqual(
+                compute_file_blake2b(empty, io_yield_cb=_empty_cb),
+                hashlib.blake2b(b"").hexdigest(),
+            )
+            self.assertEqual(empty_yields, 0)
+
+            # Multi-MiB file with default chunk_size switches to 1 MiB chunks when io_yield_cb is set.
+            big = root / "big.bin"
+            payload = os.urandom(2 * MIB + 65_537)
+            big.write_bytes(payload)
+            yield_calls = 0
+
+            def _big_cb() -> None:
+                nonlocal yield_calls
+                yield_calls += 1
+
+            digest = compute_file_blake2b(big, io_yield_cb=_big_cb)
+            self.assertEqual(digest, hashlib.blake2b(payload).hexdigest())
+            self.assertEqual(yield_calls, 3)
+
+            # Cancel set from inside io_yield_cb aborts cleanly before next chunk.
+            cancel_ev = threading.Event()
+            cancel_yields = 0
+
+            def _cancel_cb() -> None:
+                nonlocal cancel_yields
+                cancel_yields += 1
+                if cancel_yields == 1:
+                    cancel_ev.set()
+
+            with self.assertRaises(TransferCancelledError):
+                compute_file_blake2b(
+                    big,
+                    chunk_size=512 * 1024,
+                    cancel_event=cancel_ev,
+                    io_yield_cb=_cancel_cb,
+                )
+            self.assertEqual(cancel_yields, 1)
+
+    def test_tree_copy_result_copied_files_inline_blake2b(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src" / "Album"
+            dst = root / "dst" / "Album"
+            (src / "disc1").mkdir(parents=True)
+
+            f_empty = src / "empty.txt"
+            f_empty.write_bytes(b"")
+            f_a = src / "disc1" / "track1.flac"
+            f_a.write_bytes(b"TRACK1-" * 500)
+            f_link = src / "disc1" / "track1-link.flac"
+            os.link(f_a, f_link)
+            os.symlink("disc1/track1.flac", src / "cover.lnk")
+
+            mt_empty = (1_700_000_001_000_000_000, 1_700_000_001_111_222_333)
+            mt_a = (1_700_000_002_000_000_000, 1_700_000_002_444_555_666)
+            os.utime(f_empty, ns=mt_empty)
+            os.utime(f_a, ns=mt_a)
+
+            # Default empty copied_files preserves backward compatibility.
+            default_res = TreeCopyResult(src_dir="a", dst_dir="b", bytes_copied=0, files_copied=0)
+            self.assertEqual(default_res.copied_files, ())
+
+            # Fresh copy populates copied_files (including hardlink) without calling compute_file_blake2b.
+            with mock.patch("pelago.copier.compute_file_blake2b") as mock_hash:
+                tres = copy_tree_verified(src, dst, verify_checksum=True)
+            mock_hash.assert_not_called()
+
+            by_rel = {rel: (sz, mt, b2) for rel, sz, mt, b2 in tres.copied_files}
+            self.assertEqual(
+                set(by_rel.keys()),
+                {"empty.txt", "disc1/track1.flac", "disc1/track1-link.flac"},
+            )
+            self.assertEqual(
+                by_rel["empty.txt"],
+                (0, mt_empty[1], hashlib.blake2b(b"").hexdigest()),
+            )
+            expected_a_b2 = hashlib.blake2b(b"TRACK1-" * 500).hexdigest()
+            self.assertEqual(
+                by_rel["disc1/track1.flac"],
+                (len(b"TRACK1-" * 500), mt_a[1], expected_a_b2),
+            )
+            self.assertEqual(
+                by_rel["disc1/track1-link.flac"],
+                (len(b"TRACK1-" * 500), mt_a[1], expected_a_b2),
+            )
+
+            # Union-merge path (`update_only=True` on existing dst) populates only newly copied/hardlinked files.
+            f_new = src / "disc1" / "track2.flac"
+            f_new.write_bytes(b"NEW-TRACK2")
+            f_new_link = src / "disc1" / "track2-link.flac"
+            os.link(f_new, f_new_link)
+            mt_new = (1_700_000_003_000_000_000, 1_700_000_003_777_888_999)
+            os.utime(f_new, ns=mt_new)
+
+            tres_merge = copy_tree_verified(src, dst, verify_checksum=True, update_only=True)
+            merge_by_rel = {rel: (sz, mt, b2) for rel, sz, mt, b2 in tres_merge.copied_files}
+            self.assertEqual(
+                set(merge_by_rel.keys()),
+                {"disc1/track2.flac", "disc1/track2-link.flac"},
+            )
+            expected_new_b2 = hashlib.blake2b(b"NEW-TRACK2").hexdigest()
+            self.assertEqual(
+                merge_by_rel["disc1/track2.flac"],
+                (len(b"NEW-TRACK2"), mt_new[1], expected_new_b2),
+            )
+            self.assertEqual(
+                merge_by_rel["disc1/track2-link.flac"],
+                (len(b"NEW-TRACK2"), mt_new[1], expected_new_b2),
+            )
+
+            # Mid-copy destination race fallback (`from_stage=True`) reports only committed staged files.
+            src_race = root / "src_race"
+            dst_race = root / "dst_race"
+            src_race.mkdir()
+            s_win = src_race / "staged_win.bin"
+            s_old = src_race / "dst_wins.bin"
+            s_win.write_bytes(b"from-stage-payload")
+            s_old.write_bytes(b"older-staged")
+            os.utime(s_old, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+
+            backend = RealLinuxBackend()
+
+            def _raced_r2(
+                src_dfd: int | None,
+                src_p: str | bytes | Path,
+                dst_dfd: int | None,
+                dst_p: str | bytes | Path,
+                flags: int = 0,
+            ) -> None:
+                if flags == RENAME_NOREPLACE and Path(dst_p) == dst_race:
+                    dst_race.mkdir(parents=True, exist_ok=True)
+                    d_newer = dst_race / "dst_wins.bin"
+                    d_newer.write_bytes(b"newer-concurrent-dst")
+                    os.utime(d_newer, ns=(1_850_000_000_000_000_000, 1_850_000_000_000_000_000))
+                    raise OSError(errno.EEXIST, os.strerror(errno.EEXIST), os.fspath(dst_p))
+                RealLinuxBackend.renameat2(backend, src_dfd, src_p, dst_dfd, dst_p, flags)
+
+            with mock.patch.object(backend, "renameat2", side_effect=_raced_r2):
+                tres_race = copy_tree_verified(
+                    src_race, dst_race, backend=backend, verify_checksum=True, allow_overwrite=False
+                )
+            race_by_rel = {rel: (sz, mt, b2) for rel, sz, mt, b2 in tres_race.copied_files}
+            self.assertEqual(set(race_by_rel.keys()), {"staged_win.bin"})
+            self.assertEqual(
+                race_by_rel["staged_win.bin"][2],
+                hashlib.blake2b(b"from-stage-payload").hexdigest(),
+            )
 
 
 if __name__ == "__main__":

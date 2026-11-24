@@ -78,13 +78,17 @@ from pelago.sys_ops import (
     is_non_posix_fs,
     list_mounts,
     listxattr,
+    make_disk_busy_yield_cb,
     mirror_lock_path,
     parse_mountinfo,
     pool_lock_path,
     probe_rdlock_lease,
+    read_disk_in_flight,
     removexattr,
     renameat2,
+    resolve_backing_block_dev,
     safe_display,
+    set_io_priority_idle,
     setxattr,
     statvfs_info,
     systemd_escape_mount,
@@ -96,7 +100,7 @@ class TestFhsPaths(unittest.TestCase):
     """Test dynamic FHS path resolution and environment overrides."""
 
     def test_version_and_defaults(self) -> None:
-        self.assertEqual(pelago.__version__, "1.1.0")
+        self.assertEqual(pelago.__version__, "1.2.0")
         env_keys = (
             "PELAGO_CONF_DIR",
             "PELAGO_POOL_DIR",
@@ -702,6 +706,222 @@ class TestSysOpsSyscalls(unittest.TestCase):
             self.assertIn("user.pelago.test", listxattr(f))
             removexattr(f, "user.pelago.test")
             self.assertNotIn("user.pelago.test", listxattr(f))
+
+    def test_set_io_priority_idle(self) -> None:
+        for machine, expected_nr in (
+            ("x86_64", 251),
+            ("aarch64", 30),
+            ("arm64", 30),
+            ("riscv64", 30),
+        ):
+            mock_libc = mock.MagicMock()
+            mock_libc.syscall.return_value = 0
+            with (
+                mock.patch("os.uname", return_value=mock.Mock(machine=machine)),
+                mock.patch("ctypes.CDLL", return_value=mock_libc) as mock_cdll,
+            ):
+                self.assertTrue(set_io_priority_idle(), machine)
+                mock_cdll.assert_called_once_with("libc.so.6", use_errno=True)
+                mock_libc.syscall.assert_called_once_with(expected_nr, 1, 0, 3 << 13)
+
+        # Unsupported architecture returns False without calling libc.
+        with (
+            mock.patch("os.uname", return_value=mock.Mock(machine="ppc64le")),
+            mock.patch("ctypes.CDLL") as mock_cdll,
+        ):
+            self.assertFalse(set_io_priority_idle())
+            mock_cdll.assert_not_called()
+
+        # Non-zero syscall return (e.g. EPERM -> -1) returns False cleanly.
+        mock_libc_perm = mock.MagicMock()
+        mock_libc_perm.syscall.return_value = -1
+        with (
+            mock.patch("os.uname", return_value=mock.Mock(machine="x86_64")),
+            mock.patch("ctypes.CDLL", return_value=mock_libc_perm),
+        ):
+            self.assertFalse(set_io_priority_idle())
+
+        # OSError from CDLL or syscall returns False cleanly.
+        with (
+            mock.patch("os.uname", return_value=mock.Mock(machine="x86_64")),
+            mock.patch("ctypes.CDLL", side_effect=OSError(errno.ENOENT, "missing libc")),
+        ):
+            self.assertFalse(set_io_priority_idle())
+
+        mock_libc_err = mock.MagicMock()
+        mock_libc_err.syscall.side_effect = OSError(errno.EPERM, "Operation not permitted")
+        with (
+            mock.patch("os.uname", return_value=mock.Mock(machine="x86_64")),
+            mock.patch("ctypes.CDLL", return_value=mock_libc_err),
+        ):
+            self.assertFalse(set_io_priority_idle())
+
+    def test_resolve_backing_block_dev(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sys_block = root / "sys" / "dev" / "block"
+            sys_block.mkdir(parents=True)
+
+            # 1) SCSI partition with explicit sysfs `partition` marker file -> climbs to 'sds'
+            sds1_real = root / "sys" / "devices" / "pci0" / "block" / "sds" / "sds1"
+            sds1_real.mkdir(parents=True)
+            (sds1_real / "partition").write_text("1\n", encoding="utf-8")
+            os.symlink(os.path.relpath(sds1_real, sys_block), sys_block / "65:33")
+
+            # 2) SCSI partition resolved via `block/<disk>/<part>` even without `partition` file
+            sdt1_real = root / "sys" / "devices" / "pci0" / "block" / "sdt" / "sdt1"
+            sdt1_real.mkdir(parents=True)
+            os.symlink(os.path.relpath(sdt1_real, sys_block), sys_block / "65:49")
+
+            # 3) Whole disk `sdu`
+            sdu_real = root / "sys" / "devices" / "pci0" / "block" / "sdu"
+            sdu_real.mkdir(parents=True)
+            os.symlink(os.path.relpath(sdu_real, sys_block), sys_block / "65:64")
+
+            # 4) NVMe partition (`nvme/nvme1/nvme1n1/nvme1n1p1` with `partition` file)
+            nvme_p1 = root / "sys" / "devices" / "pci0" / "nvme" / "nvme1" / "nvme1n1" / "nvme1n1p1"
+            nvme_p1.mkdir(parents=True)
+            (nvme_p1 / "partition").write_text("1\n", encoding="utf-8")
+            os.symlink(os.path.relpath(nvme_p1, sys_block), sys_block / "259:15")
+
+            # 5) NVMe whole disk
+            os.symlink(os.path.relpath(nvme_p1.parent, sys_block), sys_block / "259:0")
+
+            target = root / "file.bin"
+            target.write_bytes(b"ok")
+
+            for maj, min_, expected in (
+                (65, 33, "sds"),
+                (65, 49, "sdt"),
+                (65, 64, "sdu"),
+                (259, 15, "nvme1n1"),
+                (259, 0, "nvme1n1"),
+                (0, 38, ""),  # virtual tmpfs/zfs/fuse
+                (99, 99, ""),  # missing sysfs node
+            ):
+                fake_st = mock.Mock(st_dev=os.makedev(maj, min_))
+                with mock.patch("os.stat", return_value=fake_st):
+                    self.assertEqual(
+                        resolve_backing_block_dev(target, sys_block_dir=sys_block),
+                        expected,
+                        f"{maj}:{min_}",
+                    )
+
+            self.assertEqual(
+                resolve_backing_block_dev(root / "does-not-exist", sys_block_dir=sys_block),
+                "",
+            )
+
+    def test_read_disk_in_flight(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ds = Path(td) / "diskstats"
+            ds.write_text(
+                "   8       0 sda 100 0 2000 50 20 0 400 10 0 60 60 0 0 0 0 0 0\n"
+                "   8       1 sda1 90 0 1800 40 20 0 400 10 7 50 50 0 0 0 0 0 0\n"
+                "  65      32 sds 500 1 10000 200 10 0 100 5 3 205 205 0 0 0 0 0 0\n"
+                "  65      33 sds1 490 1 9900 195 10 0 100 5 2 200 200 0 0 0 0 0 0\n"
+                " 259       3 nvme0n1 10 0 20 1 0 0 0 0 0 1 1 0 0 0 0 0 0\n"
+                "   8      99 bad_short 1 2 3\n"
+                "   8     100 bad_val 1 2 3 4 5 6 7 8 notanint 10 11\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(read_disk_in_flight("sda", diskstats_path=ds), 0)
+            self.assertEqual(read_disk_in_flight("sda1", diskstats_path=ds), 7)
+            self.assertEqual(read_disk_in_flight("sds", diskstats_path=ds), 3)
+            self.assertEqual(read_disk_in_flight("sds1", diskstats_path=ds), 2)
+            self.assertEqual(read_disk_in_flight("nvme0n1", diskstats_path=ds), 0)
+            self.assertIsNone(read_disk_in_flight("missing", diskstats_path=ds))
+            self.assertIsNone(read_disk_in_flight("", diskstats_path=ds))
+            self.assertIsNone(read_disk_in_flight("bad_short", diskstats_path=ds))
+            self.assertIsNone(read_disk_in_flight("bad_val", diskstats_path=ds))
+            self.assertIsNone(read_disk_in_flight("sda", diskstats_path=Path(td) / "missing"))
+
+        if Path("/proc/diskstats").exists():
+            # Live /proc/diskstats should parse cleanly without raising.
+            first_dev = ""
+            for line in Path("/proc/diskstats").read_text(encoding="utf-8", errors="replace").splitlines():
+                parts = line.split()
+                if len(parts) >= 12:
+                    first_dev = parts[2]
+                    break
+            if first_dev:
+                live_val = read_disk_in_flight(first_dev)
+                self.assertIsNotNone(live_val)
+                assert live_val is not None
+                self.assertGreaterEqual(live_val, 0)
+
+    def test_make_disk_busy_yield_cb(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "data.bin"
+            p.write_bytes(b"payload")
+
+            # Disabled returns immediate no-op without touching diskstats or sleep.
+            with (
+                mock.patch("pelago.sys_ops.resolve_backing_block_dev") as mock_res,
+                mock.patch("pelago.sys_ops.read_disk_in_flight") as mock_in_flight,
+                mock.patch("time.sleep") as mock_sleep,
+            ):
+                cb_off = make_disk_busy_yield_cb(p, enabled=False)
+                cb_off()
+                mock_res.assert_not_called()
+                mock_in_flight.assert_not_called()
+                mock_sleep.assert_not_called()
+
+            # Virtual/unresolvable backing device returns immediate no-op.
+            with (
+                mock.patch("pelago.sys_ops.resolve_backing_block_dev", return_value=""),
+                mock.patch("pelago.sys_ops.read_disk_in_flight") as mock_in_flight,
+                mock.patch("time.sleep") as mock_sleep,
+            ):
+                cb_virt = make_disk_busy_yield_cb(p, enabled=True)
+                cb_virt()
+                mock_in_flight.assert_not_called()
+                mock_sleep.assert_not_called()
+
+            # Sleeps bounded [min_sleep_s, max_sleep_s] only when in_flight > self_in_flight.
+            sleeps: list[float] = []
+            with (
+                mock.patch("pelago.sys_ops.resolve_backing_block_dev", return_value="sds"),
+                mock.patch(
+                    "pelago.sys_ops.read_disk_in_flight",
+                    side_effect=[0, 1, 2, 6, 1, None],
+                ) as mock_in_flight,
+                mock.patch("time.sleep", side_effect=sleeps.append),
+            ):
+                cb = make_disk_busy_yield_cb(
+                    p,
+                    enabled=True,
+                    min_sleep_s=0.025,
+                    max_sleep_s=0.1,
+                    self_in_flight=1,
+                )
+                for _ in range(6):
+                    cb()
+            self.assertEqual(mock_in_flight.call_count, 6)
+            # Only calls with in_flight=2 and in_flight=6 (> self_in_flight=1) slept.
+            self.assertEqual(len(sleeps), 2)
+            self.assertAlmostEqual(sleeps[0], 0.025, places=6)
+            self.assertAlmostEqual(sleeps[1], 0.1, places=6)
+
+            # Respects deadline_mono: clamps remaining sleep and stops once expired.
+            deadline_sleeps: list[float] = []
+            with (
+                mock.patch("pelago.sys_ops.resolve_backing_block_dev", return_value="sds"),
+                mock.patch("pelago.sys_ops.read_disk_in_flight", return_value=5),
+                mock.patch("time.monotonic", side_effect=[100.0, 100.085, 100.12]),
+                mock.patch("time.sleep", side_effect=deadline_sleeps.append),
+            ):
+                cb_dl = make_disk_busy_yield_cb(
+                    p,
+                    enabled=True,
+                    min_sleep_s=0.025,
+                    max_sleep_s=0.1,
+                    deadline_mono=100.1,
+                )
+                cb_dl()
+                cb_dl()
+            self.assertEqual(len(deadline_sleeps), 1)
+            self.assertAlmostEqual(deadline_sleeps[0], 0.015, places=6)
 
 
 class TestBackends(unittest.TestCase):
