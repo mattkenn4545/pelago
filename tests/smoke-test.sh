@@ -3,6 +3,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PELAGO="${REPO_ROOT}/bin/pelago"
+PELAGO_TOP="${REPO_ROOT}/bin/pelago-top"
 export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 
 fail() {
@@ -3018,6 +3019,536 @@ cmp -s "${s8_d1}/Important/unique_crystal.dat" "${s8_d2}/Important/unique_crysta
 scrub_clean_rc=0
 "${PELAGO}" scrub s8_img >/dev/null || scrub_clean_rc=$?
 [[ "${scrub_clean_rc}" -eq 0 ]] || fail "8s(e) expected clean scrub exit code 0, got ${scrub_clean_rc}"
+
+unset PELAGO_TEST_MODE PELAGO_TEST_AUTO_BRANCHES
+
+echo "=== 8t. Pelago 1.2.0 dir_cache rolling walk, auto-integrity baselining/verification, DB corruption isolation & pelago db repair ==="
+s8t_root="${tmpdir}/s8t"
+s8t_d1_img="${s8t_root}/disks/disk01/images"
+s8t_d2_img="${s8t_root}/disks/disk02/images"
+s8t_d1_med="${s8t_root}/disks/disk01/media"
+s8t_d2_med="${s8t_root}/disks/disk02/media"
+s8t_d1_plt="${s8t_root}/disks/disk01/plots"
+s8t_d2_plt="${s8t_root}/disks/disk02/plots"
+s8t_nvme_med="${s8t_root}/nvme_media"
+mkdir -p \
+  "${s8t_d1_img}" "${s8t_d2_img}" \
+  "${s8t_d1_med}" "${s8t_d2_med}" \
+  "${s8t_d1_plt}" "${s8t_d2_plt}" \
+  "${s8t_nvme_med}" \
+  "${s8t_root}/mnt/s8t_img" "${s8t_root}/mnt/s8t_media" "${s8t_root}/mnt/s8t_plots"
+
+cat > "${PELAGO_POOL_DIR}/s8t_pool.toml" <<EOF
+name = "s8t_pool"
+disk_mount_base = "${s8t_root}/disks"
+disk_label_prefix = "s8t-"
+ext4_mkfs_args = ["-m", "0"]
+
+[[disks]]
+slot = "01"
+device = "/dev/disk/by-id/ata-S8T1"
+state = "normal"
+
+[[disks]]
+slot = "02"
+device = "/dev/disk/by-id/ata-S8T2"
+state = "normal"
+EOF
+
+printf '1000000 100000\n' > "${s8t_root}/disks/disk01/.pelago-test-df"
+printf '1000000 100000\n' > "${s8t_root}/disks/disk02/.pelago-test-df"
+printf '500000 0\n' > "${s8t_nvme_med}/.pelago-test-df"
+
+"${PELAGO}" init s8t_img --preset general --pool s8t_pool --mount "${s8t_root}/mnt/s8t_img" --colocate-depth 1 --replication 2 >/dev/null
+toml_set "${PELAGO_CONF_DIR}/s8t_img.toml" "" "branch_subdir" '"images"'
+toml_set "${PELAGO_CONF_DIR}/s8t_img.toml" "storage" "min_free_bytes" "100"
+toml_set "${PELAGO_CONF_DIR}/s8t_img.toml" "rebalance" "threshold_bytes" "10"
+toml_set "${PELAGO_CONF_DIR}/s8t_img.toml" "integrity" "enabled" '"auto"'
+toml_set "${PELAGO_CONF_DIR}/s8t_img.toml" "integrity" "verify_deadline" '"100s"'
+toml_set "${PELAGO_CONF_DIR}/s8t_img.toml" "integrity" "full_scan_interval" '"120s"'
+toml_set "${PELAGO_CONF_DIR}/s8t_img.toml" "integrity" "budget_seconds" "30"
+toml_set "${PELAGO_CONF_DIR}/s8t_img.toml" "integrity" "budget_bytes" '"0"'
+toml_set "${PELAGO_CONF_DIR}/s8t_img.toml" "integrity" "auto_repair" "true"
+
+"${PELAGO}" init s8t_media --preset general --pool s8t_pool --mount "${s8t_root}/mnt/s8t_media" --colocate-depth 1 --replication 1 >/dev/null
+toml_set "${PELAGO_CONF_DIR}/s8t_media.toml" "" "branch_subdir" '"media"'
+toml_set "${PELAGO_CONF_DIR}/s8t_media.toml" "storage" "min_free_bytes" "100"
+toml_set "${PELAGO_CONF_DIR}/s8t_media.toml" "rebalance" "threshold_bytes" "10"
+toml_set "${PELAGO_CONF_DIR}/s8t_media.toml" "integrity" "enabled" '"true"'
+toml_set "${PELAGO_CONF_DIR}/s8t_media.toml" "integrity" "verify_deadline" '"100s"'
+toml_set "${PELAGO_CONF_DIR}/s8t_media.toml" "integrity" "full_scan_interval" '"120s"'
+toml_set "${PELAGO_CONF_DIR}/s8t_media.toml" "integrity" "budget_seconds" "30"
+toml_set "${PELAGO_CONF_DIR}/s8t_media.toml" "integrity" "budget_bytes" '"0"'
+"${PELAGO}" stage-add s8t_media "${s8t_nvme_med}" --ttl 0s >/dev/null
+toml_set "${PELAGO_CONF_DIR}/s8t_media.toml" "staging" "sync_delay" '"0s"'
+
+"${PELAGO}" init s8t_plots --preset chia-plots --pool s8t_pool --mount "${s8t_root}/mnt/s8t_plots" >/dev/null
+toml_set "${PELAGO_CONF_DIR}/s8t_plots.toml" "" "branch_subdir" '"plots"'
+toml_set "${PELAGO_CONF_DIR}/s8t_plots.toml" "storage" "min_free_bytes" "100"
+toml_set "${PELAGO_CONF_DIR}/s8t_plots.toml" "rebalance" "threshold_bytes" "10"
+
+export PELAGO_TEST_MODE=1
+export PELAGO_TEST_AUTO_BRANCHES=1
+S8T_T0=1700000000
+
+# 8t(a): dir_cache population, stability on unchanged pass, dir creation/mtime updates,
+# rolling full-walk catching in-place byte write without parent dir mtime bump, and --full-scan
+mkdir -p "${s8t_d1_img}/UnitA" "${s8t_d1_img}/UnitB" "${s8t_d1_med}/MedUnit" "${s8t_nvme_med}/MedStaged"
+python3 - "${s8t_d1_img}/UnitA/alpha.bin" "${s8t_d1_img}/UnitB/beta.bin" "${s8t_d1_med}/MedUnit/m_direct.bin" "${s8t_nvme_med}/MedStaged/m_staged.bin" "${s8t_d1_plt}/plot01.plot" "${S8T_T0}" <<'PY'
+import os, pathlib, sys
+paths = sys.argv[1:6]
+ts = int(sys.argv[6])
+payloads = [
+    b"ALPHA-" + b"A" * 58,
+    b"BETA--" + b"B" * 58,
+    b"MDIR--" + b"M" * 58,
+    b"MSTG--" + b"S" * 122,
+    b"PLOT--" + b"P" * 58,
+]
+for raw_p, data in zip(paths, payloads):
+    p = pathlib.Path(raw_p)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(data)
+    os.utime(p, (ts, ts))
+PY
+
+PELAGO_TEST_NOW="${S8T_T0}" "${PELAGO}" pool reconcile s8t_pool >/dev/null
+# Second pass converges dir_cache for newly replicated/flushed copies on disk02
+PELAGO_TEST_NOW="$((S8T_T0 + 1))" "${PELAGO}" pool reconcile s8t_pool >/dev/null
+
+dc_before="$(python3 - "${PELAGO_STATE_DIR}/vaults/s8t_img.db" "${PELAGO_STATE_DIR}/vaults/s8t_media.db" "${s8t_d1_img}" "${s8t_d2_img}" <<'PY'
+import json, sqlite3, sys
+img_db, med_db, d1_img, d2_img = sys.argv[1:5]
+def dump(db_path):
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    rows = conn.execute(
+        "SELECT branch_path, unit_rel, dir_rel, mtime_ns, ctime_ns, file_count, total_bytes, max_mtime_ns, last_full_scan_at "
+        "FROM dir_cache ORDER BY branch_path, unit_rel, dir_rel;"
+    ).fetchall()
+    conn.close()
+    return [list(r) for r in rows]
+img_rows = dump(img_db)
+med_rows = dump(med_db)
+assert len(img_rows) == 4, img_rows
+assert {(r[0], r[1]) for r in img_rows} == {
+    (d1_img, "UnitA"), (d1_img, "UnitB"), (d2_img, "UnitA"), (d2_img, "UnitB")
+}, img_rows
+assert len(med_rows) >= 2 and {"MedUnit", "MedStaged"}.issubset({r[1] for r in med_rows}), med_rows
+print(json.dumps({"img": img_rows, "med": med_rows}))
+PY
+)"
+
+# Unchanged pass keeps dir_cache timestamps identical
+PELAGO_TEST_NOW="$((S8T_T0 + 10))" "${PELAGO}" pool reconcile s8t_pool >/dev/null
+python3 - "${dc_before}" "${PELAGO_STATE_DIR}/vaults/s8t_img.db" "${PELAGO_STATE_DIR}/vaults/s8t_media.db" <<'PY'
+import json, sqlite3, sys
+expected = json.loads(sys.argv[1])
+def dump(db_path):
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    rows = conn.execute(
+        "SELECT branch_path, unit_rel, dir_rel, mtime_ns, ctime_ns, file_count, total_bytes, max_mtime_ns, last_full_scan_at "
+        "FROM dir_cache ORDER BY branch_path, unit_rel, dir_rel;"
+    ).fetchall()
+    conn.close()
+    return [list(r) for r in rows]
+assert dump(sys.argv[2]) == expected["img"], "8t(a) s8t_img dir_cache mutated on unchanged pass"
+assert dump(sys.argv[3]) == expected["med"], "8t(a) s8t_media dir_cache mutated on unchanged pass"
+PY
+
+# Directory creation (UnitC) + directory mtime change (UnitA/added_in_a.bin) updates cleanly while untouched UnitB stays stable
+mkdir -p "${s8t_d1_img}/UnitC"
+printf 'added-in-a-payload\n' > "${s8t_d1_img}/UnitA/added_in_a.bin"
+printf 'GAMMA-' > "${s8t_d1_img}/UnitC/gamma.bin"
+python3 - "${s8t_d1_img}/UnitC/gamma.bin" "${s8t_d1_img}/UnitA/added_in_a.bin" "$((S8T_T0 + 20))" <<'PY'
+import os, pathlib, sys
+p_c, p_a = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+ts = int(sys.argv[3])
+p_c.write_bytes(b"GAMMA-" + b"G" * 58)
+os.utime(p_c, (ts, ts))
+os.utime(p_a, (ts, ts))
+PY
+PELAGO_TEST_NOW="$((S8T_T0 + 20))" "${PELAGO}" rebalance s8t_img --once >/dev/null
+PELAGO_TEST_NOW="$((S8T_T0 + 21))" "${PELAGO}" rebalance s8t_img --once >/dev/null
+cmp -s "${s8t_d1_img}/UnitA/added_in_a.bin" "${s8t_d2_img}/UnitA/added_in_a.bin" || fail "8t(a) UnitA/added_in_a.bin not replicated"
+cmp -s "${s8t_d1_img}/UnitC/gamma.bin" "${s8t_d2_img}/UnitC/gamma.bin" || fail "8t(a) UnitC/gamma.bin not replicated"
+python3 - "${PELAGO_STATE_DIR}/vaults/s8t_img.db" "${s8t_d1_img}" "${S8T_T0}" <<'PY'
+import sqlite3, sys
+db_path, d1_img, t0 = sys.argv[1], sys.argv[2], int(sys.argv[3])
+conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+rows = {
+    (r[0], r[1]): (r[2], r[3])
+    for r in conn.execute(
+        "SELECT branch_path, unit_rel, file_count, last_full_scan_at FROM dir_cache WHERE dir_rel='';"
+    ).fetchall()
+}
+conn.close()
+assert rows[(d1_img, "UnitA")] == (2, float(t0 + 20)), rows
+assert rows[(d1_img, "UnitC")] == (1, float(t0 + 20)), rows
+assert rows[(d1_img, "UnitB")] == (1, float(t0)), rows
+PY
+
+# In-place byte write on UnitB/beta.bin (same size, parent dir mtime_ns & ctime_ns UNCHANGED!)
+unit_b_dir_stat="$(python3 - "${s8t_d1_img}/UnitB" <<'PY'
+import os, sys
+st = os.lstat(sys.argv[1])
+print(f"{st.st_mtime_ns}:{st.st_ctime_ns}")
+PY
+)"
+python3 - "${s8t_d1_img}/UnitB/beta.bin" "$((S8T_T0 + 30))" <<'PY'
+import os, sys
+p, ts = sys.argv[1], int(sys.argv[2])
+with open(p, "r+b") as fh:
+    fh.seek(0)
+    fh.write(b"BETA2-" + b"X" * 58)
+os.utime(p, (ts, ts))
+PY
+unit_b_dir_stat_after="$(python3 - "${s8t_d1_img}/UnitB" <<'PY'
+import os, sys
+st = os.lstat(sys.argv[1])
+print(f"{st.st_mtime_ns}:{st.st_ctime_ns}")
+PY
+)"
+[[ "${unit_b_dir_stat}" == "${unit_b_dir_stat_after}" ]] || fail "8t(a) expected UnitB dir mtime/ctime unchanged after in-place write"
+
+# Before full_scan_interval elapses, dir_cache skips UnitB
+PELAGO_TEST_NOW="$((S8T_T0 + 35))" "${PELAGO}" rebalance s8t_img --once >/dev/null
+if cmp -s "${s8t_d1_img}/UnitB/beta.bin" "${s8t_d2_img}/UnitB/beta.bin"; then
+  fail "8t(a) expected in-place edit on UnitB to be skipped before full_scan_interval"
+fi
+
+# After full_scan_interval (120s) elapses, rolling sweep catches UnitB and replicates edited beta.bin
+PELAGO_TEST_NOW="$((S8T_T0 + 130))" "${PELAGO}" rebalance s8t_img --once >/dev/null
+cmp -s "${s8t_d1_img}/UnitB/beta.bin" "${s8t_d2_img}/UnitB/beta.bin" || fail "8t(a) rolling sweep failed to catch in-place edit on UnitB"
+python3 - "${PELAGO_STATE_DIR}/vaults/s8t_img.db" "${s8t_d1_img}" "$((S8T_T0 + 130))" <<'PY'
+import sqlite3, sys
+conn = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+ts = conn.execute(
+    "SELECT last_full_scan_at FROM dir_cache WHERE branch_path=? AND unit_rel='UnitB' AND dir_rel='';",
+    (sys.argv[2],),
+).fetchone()[0]
+conn.close()
+assert ts == float(sys.argv[3]), ts
+PY
+
+# Verify `pelago pool reconcile ... --full-scan` and `pelago rebalance ... --full-scan` refresh dir_cache immediately
+PELAGO_TEST_NOW="$((S8T_T0 + 131))" "${PELAGO}" pool reconcile s8t_pool --full-scan >/dev/null
+python3 - "${PELAGO_STATE_DIR}/vaults/s8t_img.db" "${PELAGO_STATE_DIR}/vaults/s8t_media.db" "$((S8T_T0 + 131))" <<'PY'
+import sqlite3, sys
+exp = float(sys.argv[3])
+for p in sys.argv[1:3]:
+    conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+    vals = {r[0] for r in conn.execute("SELECT last_full_scan_at FROM dir_cache;").fetchall()}
+    conn.close()
+    assert vals == {exp}, (p, vals, exp)
+PY
+
+python3 - "${s8t_d1_img}/UnitC/gamma.bin" "$((S8T_T0 + 135))" <<'PY'
+import os, sys
+p, ts = sys.argv[1], int(sys.argv[2])
+with open(p, "r+b") as fh:
+    fh.seek(0)
+    fh.write(b"GAMM2-" + b"Y" * 58)
+os.utime(p, (ts, ts))
+PY
+PELAGO_TEST_NOW="$((S8T_T0 + 135))" "${PELAGO}" rebalance s8t_img --once >/dev/null
+if cmp -s "${s8t_d1_img}/UnitC/gamma.bin" "${s8t_d2_img}/UnitC/gamma.bin"; then
+  fail "8t(a) expected UnitC in-place edit skipped without --full-scan 4s after refresh"
+fi
+PELAGO_TEST_NOW="$((S8T_T0 + 136))" "${PELAGO}" rebalance s8t_img --once --full-scan >/dev/null
+cmp -s "${s8t_d1_img}/UnitC/gamma.bin" "${s8t_d2_img}/UnitC/gamma.bin" || fail "8t(a) rebalance --full-scan failed to sync UnitC in-place edit"
+
+med_dir_file="$(find "${s8t_root}/disks"/disk*/media/MedUnit/m_direct.bin -maxdepth 0 -type f | head -n1)"
+python3 - "${med_dir_file}" "$((S8T_T0 + 138))" <<'PY'
+import os, sys
+p, ts = sys.argv[1], int(sys.argv[2])
+with open(p, "r+b") as fh:
+    fh.seek(0)
+    fh.write(b"MDIR2-" + b"D" * 58)
+os.utime(p, (ts, ts))
+PY
+PELAGO_TEST_NOW="$((S8T_T0 + 138))" "${PELAGO}" pool reconcile s8t_pool --full-scan >/dev/null
+python3 - "${PELAGO_STATE_DIR}/vaults/s8t_img.db" "${PELAGO_STATE_DIR}/vaults/s8t_media.db" "$((S8T_T0 + 138))" <<'PY'
+import sqlite3, sys
+exp = float(sys.argv[3])
+for p in sys.argv[1:3]:
+    conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+    vals = {r[0] for r in conn.execute("SELECT last_full_scan_at FROM dir_cache;").fetchall()}
+    conn.close()
+    assert vals == {exp}, (p, vals, exp)
+PY
+
+# Restore normal 24h full_scan_interval for remaining integrity tests
+toml_set "${PELAGO_CONF_DIR}/s8t_img.toml" "integrity" "full_scan_interval" '"24h"'
+toml_set "${PELAGO_CONF_DIR}/s8t_media.toml" "integrity" "full_scan_interval" '"24h"'
+
+# 8t(b): Orthogonal auto-baselining (inline staging/rebalance copy + background _run_integrity_pass) & chia-plots exclusion
+mkdir -p "${s8t_d1_img}/PreMatched" "${s8t_d2_img}/PreMatched" "${s8t_nvme_med}/MedStaged2" "${s8t_d1_med}/MedDirect2"
+python3 - "${s8t_d1_img}/PreMatched/pm.bin" "${s8t_d2_img}/PreMatched/pm.bin" "${s8t_nvme_med}/MedStaged2/ms2.bin" "${s8t_d1_med}/MedDirect2/md2.bin" "$((S8T_T0 + 150))" <<'PY'
+import os, pathlib, sys
+p1, p2, ps2, pd2 = (pathlib.Path(x) for x in sys.argv[1:5])
+ts = int(sys.argv[5])
+for p, data in ((p1, b"PMATCH" * 16), (p2, b"PMATCH" * 16), (ps2, b"STG2--" * 20), (pd2, b"DIR2--" * 16)):
+    p.write_bytes(data)
+    os.utime(p, (ts, ts))
+PY
+PELAGO_TEST_NOW="$((S8T_T0 + 155))" "${PELAGO}" pool reconcile s8t_pool >/dev/null
+assert_not_exists "${s8t_nvme_med}/MedStaged2/ms2.bin"
+
+python3 - "${PELAGO_STATE_DIR}/vaults/s8t_img.db" "${PELAGO_STATE_DIR}/vaults/s8t_media.db" "${PELAGO_STATE_DIR}/vaults/s8t_plots.db" "${s8t_d1_img}" "${s8t_root}/disks" <<'PY'
+import hashlib, pathlib, sqlite3, sys
+img_db, med_db, plt_db, d1_img, disks_dir = sys.argv[1:6]
+
+def b2(path):
+    return hashlib.blake2b(pathlib.Path(path).read_bytes()).hexdigest()
+
+c_img = sqlite3.connect(f"file:{img_db}?mode=ro", uri=True)
+img_rows = {
+    (r[0], r[1]): (r[2], r[3])
+    for r in c_img.execute("SELECT unit_rel, file_rel, blake2b, verified_at FROM replica_manifest;").fetchall()
+}
+c_img.close()
+for u_rel, f_rel in [("UnitA", "alpha.bin"), ("UnitA", "added_in_a.bin"), ("UnitB", "beta.bin"), ("UnitC", "gamma.bin"), ("PreMatched", "pm.bin")]:
+    digest, ver = img_rows[(u_rel, f_rel)]
+    assert len(digest) == 128 and ver > 0.0, (u_rel, f_rel, digest, ver)
+    assert digest == b2(pathlib.Path(d1_img) / u_rel / f_rel), (u_rel, f_rel)
+
+c_med = sqlite3.connect(f"file:{med_db}?mode=ro", uri=True)
+med_rows = {
+    (r[0], r[1]): (r[2], r[3], r[4])
+    for r in c_med.execute("SELECT unit_rel, file_rel, blake2b, verified_at, disks_csv FROM replica_manifest;").fetchall()
+}
+c_med.close()
+for u_rel, f_rel in [("MedUnit", "m_direct.bin"), ("MedStaged", "m_staged.bin"), ("MedStaged2", "ms2.bin"), ("MedDirect2", "md2.bin")]:
+    digest, ver, dcsv = med_rows[(u_rel, f_rel)]
+    disk = dcsv.split(",")[0]
+    assert len(digest) == 128 and ver > 0.0, (u_rel, f_rel, digest, ver)
+    assert digest == b2(pathlib.Path(disks_dir) / disk / "media" / u_rel / f_rel), (u_rel, f_rel)
+
+c_plt = sqlite3.connect(f"file:{plt_db}?mode=ro", uri=True)
+plt_mf = c_plt.execute("SELECT COUNT(*) FROM replica_manifest;").fetchone()[0]
+plt_dc = c_plt.execute("SELECT COUNT(*) FROM dir_cache;").fetchone()[0]
+c_plt.close()
+assert plt_mf == 0 and plt_dc == 0, (plt_mf, plt_dc)
+PY
+
+"${PELAGO}" db status s8t_plots --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["status"]=="ok" and not d["integrity_active"] and d["integrity"] is None and d["manifest_rows"]==0 and d["dir_cache_rows"]==0, d'
+
+# 8t(c): Deadline verification, discard-corrupt auto-heal, single-copy edit vs bit-rot & [INTEGRITY-BUDGET]/[INTEGRITY-OVERDUE]
+python3 - "${s8t_d1_img}/UnitA/alpha.bin" <<'PY'
+import os, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+st = p.stat()
+raw = bytearray(p.read_bytes())
+raw[0] ^= 0x01
+p.write_bytes(bytes(raw))
+os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+PY
+if cmp -s "${s8t_d1_img}/UnitA/alpha.bin" "${s8t_d2_img}/UnitA/alpha.bin"; then
+  fail "8t(c) expected 1-byte corruption on disk01 UnitA/alpha.bin"
+fi
+
+# Advance past verify_deadline=100s -> pool reconcile auto-heals from clean disk02, 0 files in .pelago-conflicts/
+PELAGO_TEST_NOW="$((S8T_T0 + 350))" "${PELAGO}" pool reconcile s8t_pool >/dev/null
+cmp -s "${s8t_d1_img}/UnitA/alpha.bin" "${s8t_d2_img}/UnitA/alpha.bin" || fail "8t(c) auto-heal failed on UnitA/alpha.bin"
+assert_not_exists "${s8t_d1_img}/.pelago-conflicts"
+assert_not_exists "${s8t_d2_img}/.pelago-conflicts"
+
+s8t_cid="$("${PELAGO}" conflicts list s8t_img --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["open_conflicts"]==1; c=d["conflicts"][0]; assert c["reason"]=="scrub-corrupt" and c["archive_rel"]=="" and c["archive_disks"]==[] and c["loser_disk"]=="disk01" and c["winner_disk"]=="disk02", c; print(c["conflict_id"])')"
+
+s8t_st_txt="$("${PELAGO}" status s8t_img)"
+grep -Fq "[CONFLICTS]" <<< "${s8t_st_txt}" || fail "8t(c) pelago status missing [CONFLICTS]: ${s8t_st_txt}"
+"${PELAGO}" status s8t_img --json | python3 -c 'import json,sys; assert json.load(sys.stdin)["open_conflicts"]==1'
+"${PELAGO_TOP}" s8t_img --once --json | python3 -c 'import json,sys; assert json.load(sys.stdin)["open_conflicts"]==1'
+
+restore_err_rc=0
+restore_err_msg="$("${PELAGO}" conflicts restore "${s8t_cid}" -v s8t_img --to-canonical 2>&1)" || restore_err_rc=$?
+[[ "${restore_err_rc}" -ne 0 ]] || fail "8t(c) expected conflicts restore to fail when archive_rel is empty"
+grep -Fq "no archived payload" <<< "${restore_err_msg}" || fail "8t(c) unexpected restore error message: ${restore_err_msg}"
+
+"${PELAGO}" conflicts dismiss --all --delete-archive -v s8t_img --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["dismissed_count"]==1 and d["deleted_archive_files"]==0, d'
+"${PELAGO}" conflicts prune -v s8t_img --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["pruned_count"]==1 and d["deleted_archive_files"]==0, d'
+"${PELAGO}" conflicts list s8t_img --status all --json | python3 -c 'import json,sys; assert json.load(sys.stdin)["total"]==0'
+
+# replication=1: legitimate edit (size & mtime_ns changed) silently re-baselines with 0 alerts;
+# 1-byte bit-rot preserving size & mtime_ns keeps file intact and records open scrub-corrupt alert
+med_dir_file="$(find "${s8t_root}/disks"/disk*/media/MedUnit/m_direct.bin -maxdepth 0 -type f | head -n1)"
+med_stg_file="$(find "${s8t_root}/disks"/disk*/media/MedStaged/m_staged.bin -maxdepth 0 -type f | head -n1)"
+python3 - "${med_dir_file}" "${med_stg_file}" "$((S8T_T0 + 460))" <<'PY'
+import os, pathlib, sys
+p_edit, p_rot = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+ts_edit = int(sys.argv[3])
+p_edit.write_bytes(b"LEGIT-EDITED-PAYLOAD-" * 4)
+os.utime(p_edit, (ts_edit, ts_edit))
+
+st = p_rot.stat()
+raw = bytearray(p_rot.read_bytes())
+raw[0] ^= 0x01
+p_rot.write_bytes(bytes(raw))
+os.utime(p_rot, ns=(st.st_atime_ns, st.st_mtime_ns))
+PY
+rot_expected_b2="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.blake2b(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "${med_stg_file}")"
+edit_expected_b2="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.blake2b(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "${med_dir_file}")"
+
+PELAGO_TEST_NOW="$((S8T_T0 + 470))" "${PELAGO}" rebalance s8t_media --once >/dev/null
+rot_actual_b2="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.blake2b(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "${med_stg_file}")"
+[[ "${rot_actual_b2}" == "${rot_expected_b2}" ]] || fail "8t(c) expected single-copy bit-rot file to remain untouched on disk"
+python3 - "${PELAGO_STATE_DIR}/vaults/s8t_media.db" "${edit_expected_b2}" <<'PY'
+import sqlite3, sys
+conn = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+row = conn.execute("SELECT blake2b, size_bytes FROM replica_manifest WHERE unit_rel='MedUnit' AND file_rel='m_direct.bin';").fetchone()
+conn.close()
+assert row == (sys.argv[2], 84), row
+PY
+"${PELAGO}" conflicts list s8t_media --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["open_conflicts"]==1 and d["conflicts"][0]["reason"]=="scrub-corrupt" and d["conflicts"][0]["unit_rel"]=="MedStaged" and d["conflicts"][0]["archive_rel"]=="", d'
+"${PELAGO}" conflicts dismiss --all --delete-archive -v s8t_media --json | python3 -c 'import json,sys; assert json.load(sys.stdin)["dismissed_count"]==1'
+"${PELAGO}" conflicts prune -v s8t_media --json | python3 -c 'import json,sys; assert json.load(sys.stdin)["pruned_count"]==1'
+
+# Cleanly restore MedStaged/m_staged.bin with updated mtime so s8t_media is clean
+python3 - "${med_stg_file}" "$((S8T_T0 + 480))" <<'PY'
+import os, pathlib, sys
+p, ts = pathlib.Path(sys.argv[1]), int(sys.argv[2])
+p.write_bytes(b"MSTG--" + b"S" * 122)
+os.utime(p, (ts, ts))
+PY
+PELAGO_TEST_NOW="$((S8T_T0 + 480))" "${PELAGO}" rebalance s8t_media --once --full-scan >/dev/null
+
+# Trigger [INTEGRITY-OVERDUE] & [INTEGRITY-BUDGET] via tight budget_bytes + 3 deficit passes over aged verify_deadline
+for b_i in 01 02 03 04 05; do
+  mkdir -p "${s8t_d1_med}/Bud${b_i}"
+  python3 - "${s8t_d1_med}/Bud${b_i}/b${b_i}.bin" "${b_i}" "$((S8T_T0 + 500))" <<'PY'
+import os, pathlib, sys
+p, tag, ts = pathlib.Path(sys.argv[1]), sys.argv[2].encode(), int(sys.argv[3])
+p.write_bytes((b"BUD" + tag + b"-") * 171)  # 1026 bytes (> 500B budget)
+os.utime(p, (ts, ts))
+PY
+done
+PELAGO_TEST_NOW="$((S8T_T0 + 500))" "${PELAGO}" rebalance s8t_media --once --full-scan >/dev/null
+
+toml_set "${PELAGO_CONF_DIR}/s8t_media.toml" "integrity" "verify_deadline" '"60s"'
+toml_set "${PELAGO_CONF_DIR}/s8t_media.toml" "integrity" "budget_bytes" '"500"'
+for step in 570 571 572; do
+  PELAGO_TEST_NOW="$((S8T_T0 + step))" "${PELAGO}" rebalance s8t_media --once >/dev/null
+done
+
+st_ig_txt="$(PELAGO_TEST_NOW="$((S8T_T0 + 573))" "${PELAGO}" status s8t_media)"
+st_ig_json="$(PELAGO_TEST_NOW="$((S8T_T0 + 573))" "${PELAGO}" status s8t_media --json)"
+pst_ig_txt="$(PELAGO_TEST_NOW="$((S8T_T0 + 573))" "${PELAGO}" pool status s8t_pool)"
+pst_ig_json="$(PELAGO_TEST_NOW="$((S8T_T0 + 573))" "${PELAGO}" pool status s8t_pool --json)"
+top_ig_txt="$(PELAGO_TEST_NOW="$((S8T_T0 + 573))" PELAGO_TOP_ROWS=60 PELAGO_TOP_COLS=160 "${PELAGO_TOP}" --pool s8t_pool --once)"
+top_ig_json="$(PELAGO_TEST_NOW="$((S8T_T0 + 573))" "${PELAGO_TOP}" --pool s8t_pool --once --json)"
+
+grep -Fq "[INTEGRITY-OVERDUE]" <<< "${st_ig_txt}" || fail "8t(c) status missing [INTEGRITY-OVERDUE]: ${st_ig_txt}"
+grep -Fq "[INTEGRITY-BUDGET]" <<< "${st_ig_txt}" || fail "8t(c) status missing [INTEGRITY-BUDGET]: ${st_ig_txt}"
+grep -Fq "[INTEGRITY-OVERDUE]" <<< "${pst_ig_txt}" || fail "8t(c) pool status missing [INTEGRITY-OVERDUE]: ${pst_ig_txt}"
+grep -Fq "[INTEGRITY-BUDGET]" <<< "${pst_ig_txt}" || fail "8t(c) pool status missing [INTEGRITY-BUDGET]: ${pst_ig_txt}"
+grep -Fq "[INTEGRITY-OVERDUE]" <<< "${top_ig_txt}" || fail "8t(c) pelago-top missing [INTEGRITY-OVERDUE]: ${top_ig_txt}"
+grep -Fq "[INTEGRITY-BUDGET]" <<< "${top_ig_txt}" || fail "8t(c) pelago-top missing [INTEGRITY-BUDGET]: ${top_ig_txt}"
+
+python3 - "${st_ig_json}" "${pst_ig_json}" "${top_ig_json}" <<'PY'
+import json, sys
+sj, pj, tj = (json.loads(a) for a in sys.argv[1:4])
+assert sj["integrity_summary"]["overdue_files"] >= 1, sj
+assert sj["integrity_summary"]["budget_deficit"] is True, sj
+assert sj["integrity_summary"]["budget_deficit_streak"] >= 3, sj
+assert pj["integrity_summary"]["overdue_files"] >= 1, pj
+assert pj["integrity_summary"]["budget_deficit"] is True, pj
+assert tj["integrity_overdue_files"] >= 1, tj
+assert tj["integrity_budget_deficit"] is True, tj
+assert tj["pools"][0]["integrity_overdue_files"] >= 1, tj
+assert tj["pools"][0]["integrity_budget_deficit"] is True, tj
+PY
+
+# Restore budget_bytes=0 and clear overdue/deficit cleanly across s8t_pool
+toml_set "${PELAGO_CONF_DIR}/s8t_media.toml" "integrity" "budget_bytes" '"0"'
+toml_set "${PELAGO_CONF_DIR}/s8t_media.toml" "integrity" "verify_deadline" '"100s"'
+PELAGO_TEST_NOW="$((S8T_T0 + 574))" "${PELAGO}" pool reconcile s8t_pool >/dev/null
+PELAGO_TEST_NOW="$((S8T_T0 + 574))" "${PELAGO_TOP}" --pool s8t_pool --once --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["integrity_overdue_files"]==0 and d["integrity_budget_deficit"] is False, d'
+
+# 8t(d): Per-vault DB corruption isolation & pelago db status|repair
+mkdir -p "${s8t_d1_img}/IsolatedImg" "${s8t_nvme_med}/IsoMed"
+python3 - "${s8t_d1_img}/IsolatedImg/skip_me.bin" "${s8t_nvme_med}/IsoMed/flushed_ok.bin" "$((S8T_T0 + 600))" <<'PY'
+import os, pathlib, sys
+p1, p2, ts = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), int(sys.argv[3])
+p1.write_bytes(b"ISOLATE-IMG-" * 10)
+p2.write_bytes(b"ISOLATE-MED-" * 20)
+os.utime(p1, (ts, ts))
+os.utime(p2, (ts, ts))
+PY
+
+python3 - "${PELAGO_STATE_DIR}/vaults/s8t_img.db" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+raw = bytearray(p.read_bytes())
+for i in range(min(128, len(raw))):
+    raw[i] = 0xFF
+p.write_bytes(bytes(raw))
+PY
+
+db_iso_rc=0
+db_iso_err="$(PELAGO_TEST_NOW="$((S8T_T0 + 605))" "${PELAGO}" pool reconcile s8t_pool 2>&1 >/dev/null)" || db_iso_rc=$?
+[[ "${db_iso_rc}" -eq 1 ]] || fail "8t(d) expected pool reconcile exit code 1 with corrupt s8t_img.db, got ${db_iso_rc}"
+grep -Fq "[DB-ERROR]" <<< "${db_iso_err}" || fail "8t(d) pool reconcile stderr missing [DB-ERROR]: ${db_iso_err}"
+grep -Fq "pelago db repair s8t_img" <<< "${db_iso_err}" || fail "8t(d) pool reconcile stderr missing repair hint: ${db_iso_err}"
+assert_not_exists "${s8t_d2_img}/IsolatedImg/skip_me.bin"
+assert_not_exists "${s8t_nvme_med}/IsoMed/flushed_ok.bin"
+iso_med_dst="$(find "${s8t_root}/disks"/disk*/media/IsoMed/flushed_ok.bin -maxdepth 0 -type f | head -n1 || true)"
+[[ -n "${iso_med_dst}" ]] || fail "8t(d) sibling s8t_media failed to flush IsoMed/flushed_ok.bin while s8t_img.db was corrupt"
+
+db_all_rc=0
+db_all_json="$("${PELAGO}" db status --all --json)" || db_all_rc=$?
+[[ "${db_all_rc}" -eq 1 ]] || fail "8t(d) expected db status --all exit code 1 on corrupt DB, got ${db_all_rc}"
+python3 - "${db_all_json}" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert "s8t_img" in d["corrupt_vaults"], d
+by_v = {r["vault"]: r for r in d["vaults"]}
+assert by_v["s8t_img"]["status"] == "corrupt" and "DB-ERROR" in by_v["s8t_img"]["alerts"], by_v["s8t_img"]
+assert by_v["s8t_media"]["status"] == "ok" and by_v["s8t_media"]["manifest_rows"] > 0, by_v["s8t_media"]
+assert by_v["s8t_plots"]["status"] == "ok" and by_v["s8t_plots"]["manifest_rows"] == 0 and by_v["s8t_plots"]["dir_cache_rows"] == 0, by_v["s8t_plots"]
+PY
+
+db_img_rc=0
+db_img_txt="$("${PELAGO}" db status s8t_img)" || db_img_rc=$?
+[[ "${db_img_rc}" -eq 1 ]] || fail "8t(d) expected db status s8t_img exit code 1 on corrupt DB, got ${db_img_rc}"
+grep -Fq "[DB-ERROR]" <<< "${db_img_txt}" || fail "8t(d) pelago db status s8t_img missing [DB-ERROR]: ${db_img_txt}"
+grep -Fq "pelago db repair s8t_img" <<< "${db_img_txt}" || fail "8t(d) pelago db status s8t_img missing repair hint: ${db_img_txt}"
+
+st_db_err="$("${PELAGO}" status s8t_img)"
+pst_db_err="$("${PELAGO}" pool status s8t_pool)"
+top_db_err_txt="$(PELAGO_TOP_ROWS=60 PELAGO_TOP_COLS=160 "${PELAGO_TOP}" --pool s8t_pool --once)"
+top_db_err_json="$("${PELAGO_TOP}" --pool s8t_pool --once --json)"
+grep -Fq "[DB-ERROR]" <<< "${st_db_err}" || fail "8t(d) pelago status s8t_img missing [DB-ERROR]: ${st_db_err}"
+grep -Fq "[DB-ERROR] s8t_img:" <<< "${pst_db_err}" || fail "8t(d) pelago pool status missing [DB-ERROR]: ${pst_db_err}"
+grep -Fq "[DB-ERROR]" <<< "${top_db_err_txt}" || fail "8t(d) pelago-top missing [DB-ERROR]: ${top_db_err_txt}"
+python3 - "${top_db_err_json}" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert "s8t_img" in d["db_errors"], d
+assert d["pools"][0]["db_errors"] == ["s8t_img"], d["pools"][0]
+PY
+
+"${PELAGO}" db repair s8t_img --simulate --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["simulate"] is True and d["action"]=="would_quarantine" and d["repaired"] is False, d'
+rep_json="$("${PELAGO}" db repair s8t_img --json)"
+python3 - "${rep_json}" "${PELAGO_STATE_DIR}/vaults" <<'PY'
+import json, pathlib, sys
+d = json.loads(sys.argv[1])
+vdir = pathlib.Path(sys.argv[2])
+assert d["vault"] == "s8t_img", d
+assert d["previous_status"] == "corrupt", d
+assert d["repaired"] is True and d["action"] == "quarantined", d
+qp = pathlib.Path(d["quarantine_path"])
+assert qp.is_file() and ".db.corrupt." in qp.name, d
+assert list(vdir.glob("s8t_img.db.corrupt.*")), "Expected quarantined corrupt DB file on disk"
+PY
+
+"${PELAGO}" db status s8t_img --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["status"]=="ok" and d["schema_version"]=="3", d'
+"${PELAGO}" db status --all --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["corrupt_vaults"]==[], d'
+
+PELAGO_TEST_NOW="$((S8T_T0 + 610))" "${PELAGO}" reconcile s8t_img >/dev/null
+cmp -s "${s8t_d1_img}/IsolatedImg/skip_me.bin" "${s8t_d2_img}/IsolatedImg/skip_me.bin" || fail "8t(d) expected post-repair reconcile to replicate IsolatedImg/skip_me.bin"
+"${PELAGO}" db status s8t_img --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["status"]=="ok" and d["manifest_rows"]>=6 and d["dir_cache_rows"]>=6, d'
+"${PELAGO}" scrub s8t_img --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["corrupt_count"]==0, d'
+"${PELAGO}" scrub s8t_media --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["corrupt_count"]==0, d'
 
 unset PELAGO_TEST_MODE PELAGO_TEST_AUTO_BRANCHES
 
