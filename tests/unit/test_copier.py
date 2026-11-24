@@ -1243,6 +1243,333 @@ class TestCopierHardeningAndConflicts(unittest.TestCase):
             self.assertTrue(sim.path_exists(dst / "skipdir" / "inner.txt"))
             self.assertFalse(sim.path_exists(dst / "stale.txt"))
 
+    def test_execute_transfer_job_single_file_never_clobbers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            b1 = root / "disk01" / "data"
+            b2 = root / "disk02" / "data"
+            b1.mkdir(parents=True)
+            b2.mkdir(parents=True)
+
+            # 1) EQUALIZE (remove_source=True): pre-existing newer differing dst kept & src preserved.
+            src_old = b1 / "keep_newer.mkv"
+            dst_new = b2 / "keep_newer.mkv"
+            src_old.write_bytes(b"old-src")
+            dst_new.write_bytes(b"newer-dst")
+            os.utime(src_old, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+            os.utime(dst_new, ns=(1_800_000_000_000_000_000, 1_800_000_000_000_000_000))
+            res1 = execute_transfer_job(
+                TransferJob(
+                    job_id="eq-keep-newer",
+                    kind=TransferKind.EQUALIZE,
+                    vault="media",
+                    src_path=str(src_old),
+                    dst_path=str(dst_new),
+                    rel_path="keep_newer.mkv",
+                    unit_type="file",
+                    size_bytes=src_old.stat().st_size,
+                    src_disk=str(root / "disk01"),
+                    dst_disk=str(root / "disk02"),
+                    src_branch=str(b1),
+                    dst_branch=str(b2),
+                    remove_source=True,
+                )
+            )
+            self.assertTrue(res1.success)
+            self.assertEqual(dst_new.read_bytes(), b"newer-dst")
+            self.assertEqual(src_old.read_bytes(), b"old-src")
+            self.assertFalse((b2 / CONFLICT_DIR_NAME).exists())
+
+            # 2) EQUALIZE (remove_source=True): pre-existing older differing dst archived, src promoted.
+            src_win = b1 / "sub" / "win.mkv"
+            dst_lose = b2 / "sub" / "win.mkv"
+            src_win.parent.mkdir(parents=True)
+            dst_lose.parent.mkdir(parents=True)
+            src_win.write_bytes(b"winner-src")
+            dst_lose.write_bytes(b"older-dst-loser")
+            os.utime(src_win, ns=(1_850_000_000_000_000_000, 1_850_000_000_000_000_000))
+            os.utime(dst_lose, ns=(1_650_000_000_000_000_000, 1_650_000_000_000_000_000))
+            res2 = execute_transfer_job(
+                TransferJob(
+                    job_id="eq-arch-loser",
+                    kind=TransferKind.EQUALIZE,
+                    vault="media",
+                    src_path=str(src_win),
+                    dst_path=str(dst_lose),
+                    rel_path="sub/win.mkv",
+                    unit_type="file",
+                    size_bytes=src_win.stat().st_size,
+                    src_disk=str(root / "disk01"),
+                    dst_disk=str(root / "disk02"),
+                    src_branch=str(b1),
+                    dst_branch=str(b2),
+                    remove_source=True,
+                )
+            )
+            self.assertTrue(res2.success)
+            self.assertEqual(dst_lose.read_bytes(), b"winner-src")
+            self.assertFalse(src_win.exists())
+            archived = list((b2 / CONFLICT_DIR_NAME).rglob("win.mkv"))
+            self.assertEqual(len(archived), 1)
+            self.assertEqual(archived[0].read_bytes(), b"older-dst-loser")
+
+            # 3) MIGRATE tie-break: same mtime, larger dst kept & src preserved.
+            src_small = b1 / "tie.bin"
+            dst_big = b2 / "tie.bin"
+            src_small.write_bytes(b"small")
+            dst_big.write_bytes(b"much-larger-dst")
+            tie_ns = (1_750_000_000_000_000_000, 1_750_000_000_000_000_000)
+            os.utime(src_small, ns=tie_ns)
+            os.utime(dst_big, ns=tie_ns)
+            res3 = execute_transfer_job(
+                TransferJob(
+                    job_id="mig-tie",
+                    kind=TransferKind.MIGRATE,
+                    vault="media",
+                    src_path=str(src_small),
+                    dst_path=str(dst_big),
+                    rel_path="tie.bin",
+                    unit_type="file",
+                    size_bytes=src_small.stat().st_size,
+                    dst_branch=str(b2),
+                    remove_source=True,
+                )
+            )
+            self.assertTrue(res3.success)
+            self.assertEqual(dst_big.read_bytes(), b"much-larger-dst")
+            self.assertEqual(src_small.read_bytes(), b"small")
+
+            # 4) REPLICATE: identical BLAKE2b converges mtime without conflict archival.
+            src_same = b1 / "same.bin"
+            dst_same = b2 / "same.bin"
+            src_same.write_bytes(b"identical-file-bytes")
+            dst_same.write_bytes(b"identical-file-bytes")
+            os.utime(src_same, ns=(1_900_000_000_000_000_000, 1_900_000_000_000_000_000))
+            os.utime(dst_same, ns=(1_600_000_000_000_000_000, 1_600_000_000_000_000_000))
+            dst_ino_before = dst_same.stat().st_ino
+            res4 = execute_transfer_job(
+                TransferJob(
+                    job_id="rep-same",
+                    kind=TransferKind.REPLICATE,
+                    vault="media",
+                    src_path=str(src_same),
+                    dst_path=str(dst_same),
+                    rel_path="same.bin",
+                    unit_type="file",
+                    size_bytes=src_same.stat().st_size,
+                    dst_branch=str(b2),
+                    remove_source=False,
+                )
+            )
+            self.assertTrue(res4.success)
+            self.assertEqual(res4.files_copied, 0)
+            self.assertEqual(dst_same.stat().st_ino, dst_ino_before)
+            self.assertEqual(dst_same.stat().st_mtime_ns, 1_900_000_000_000_000_000)
+
+            # 5) Mid-copy race during RENAME_NOREPLACE on single file falls back safely.
+            src_race = b1 / "raced.bin"
+            dst_race = b2 / "raced.bin"
+            src_race.write_bytes(b"src-race-old")
+            os.utime(src_race, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+            backend = RealLinuxBackend()
+            raced_once = False
+
+            def _raced_file_renameat2(
+                src_dfd: int | None,
+                src_p: str | bytes | Path,
+                dst_dfd: int | None,
+                dst_p: str | bytes | Path,
+                flags: int = 0,
+            ) -> None:
+                nonlocal raced_once
+                if not raced_once and flags == RENAME_NOREPLACE and Path(dst_p) == dst_race:
+                    raced_once = True
+                    dst_race.write_bytes(b"concurrent-newer-dst")
+                    os.utime(dst_race, ns=(1_850_000_000_000_000_000, 1_850_000_000_000_000_000))
+                    raise OSError(errno.EEXIST, os.strerror(errno.EEXIST), os.fspath(dst_p))
+                RealLinuxBackend.renameat2(backend, src_dfd, src_p, dst_dfd, dst_p, flags)
+
+            with mock.patch.object(backend, "renameat2", side_effect=_raced_file_renameat2):
+                res5 = execute_transfer_job(
+                    TransferJob(
+                        job_id="evac-race",
+                        kind=TransferKind.EVACUATE,
+                        vault="media",
+                        src_path=str(src_race),
+                        dst_path=str(dst_race),
+                        rel_path="raced.bin",
+                        unit_type="file",
+                        size_bytes=src_race.stat().st_size,
+                        dst_branch=str(b2),
+                        remove_source=True,
+                    ),
+                    backend=backend,
+                )
+            self.assertTrue(res5.success)
+            self.assertEqual(dst_race.read_bytes(), b"concurrent-newer-dst")
+            self.assertEqual(src_race.read_bytes(), b"src-race-old")
+
+            # 6) Strict noreplace=True still fails with EEXIST, while STAGE_SYNC/SCRUB_HEAL replace.
+            res_nr = execute_transfer_job(
+                TransferJob(
+                    job_id="strict-nr",
+                    kind=TransferKind.REPLICATE,
+                    vault="media",
+                    src_path=str(src_race),
+                    dst_path=str(dst_race),
+                    rel_path="raced.bin",
+                    unit_type="file",
+                    size_bytes=src_race.stat().st_size,
+                    noreplace=True,
+                )
+            )
+            self.assertFalse(res_nr.success)
+            self.assertIn("exists", res_nr.error.lower())
+
+            for kind in (TransferKind.STAGE_SYNC, TransferKind.SCRUB_HEAL):
+                target_rep = b2 / f"{kind.value}.bin"
+                target_rep.write_bytes(b"corrupt-or-stale")
+                os.utime(target_rep, ns=(1_950_000_000_000_000_000, 1_950_000_000_000_000_000))
+                res_k = execute_transfer_job(
+                    TransferJob(
+                        job_id=f"job-{kind.value}",
+                        kind=kind,
+                        vault="media",
+                        src_path=str(src_race),
+                        dst_path=str(target_rep),
+                        rel_path=target_rep.name,
+                        unit_type="file",
+                        size_bytes=src_race.stat().st_size,
+                    )
+                )
+                self.assertTrue(res_k.success)
+                self.assertEqual(target_rep.read_bytes(), b"src-race-old")
+
+            # 7) SimulateOverlayBackend collision safety for single-file TransferJob.
+            sim = SimulateOverlayBackend(TestBackend())
+            sim_src = b1 / "sim_win.bin"
+            sim_dst = b2 / "sim_win.bin"
+            sim_src.write_bytes(b"sim-src-new")
+            sim_dst.write_bytes(b"sim-dst-old")
+            os.utime(sim_src, ns=(1_900_000_000_000_000_000, 1_900_000_000_000_000_000))
+            os.utime(sim_dst, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+            res_sim = execute_transfer_job(
+                TransferJob(
+                    job_id="eq-sim",
+                    kind=TransferKind.EQUALIZE,
+                    vault="media",
+                    src_path=str(sim_src),
+                    dst_path=str(sim_dst),
+                    rel_path="sim_win.bin",
+                    unit_type="file",
+                    size_bytes=sim_src.stat().st_size,
+                    dst_branch=str(b2),
+                    dst_disk=str(root / "disk02"),
+                    remove_source=True,
+                ),
+                backend=sim,
+            )
+            self.assertTrue(res_sim.success)
+            self.assertEqual(sim_dst.read_bytes(), b"sim-dst-old")
+            self.assertEqual(sim_src.read_bytes(), b"sim-src-new")
+            self.assertTrue(any(CONFLICT_DIR_NAME in dst_m for _, dst_m, _ in sim.recorded_moves))
+
+    def test_merge_tree_verify_checksum_false_archives_same_mtime_size_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            b1 = root / "disk01" / "data"
+            b2 = root / "disk02" / "data"
+            src_dir = b1 / "Photos"
+            dst_dir = b2 / "Photos"
+            src_dir.mkdir(parents=True)
+            dst_dir.mkdir(parents=True)
+
+            same_ns = (1_750_000_000_000_000_000, 1_750_000_000_000_000_000)
+            (src_dir / "img.jpg").write_bytes(b"AAAA-1111")
+            (dst_dir / "img.jpg").write_bytes(b"BBBB-2222")
+            os.utime(src_dir / "img.jpg", ns=same_ns)
+            os.utime(dst_dir / "img.jpg", ns=same_ns)
+
+            recorded: list[ReplicaConflict] = []
+            copy_tree_verified(
+                src_dir,
+                dst_dir,
+                verify_checksum=False,
+                allow_overwrite=False,
+                conflict_archive_root=b2 / CONFLICT_DIR_NAME,
+                conflict_disk_label="disk02",
+                conflict_recorder=recorded.append,
+                conflict_unit_rel="Photos",
+            )
+            self.assertEqual((dst_dir / "img.jpg").read_bytes(), b"AAAA-1111")
+            self.assertEqual(len(recorded), 1)
+            self.assertEqual(recorded[0].reason, "content-conflict")
+            self.assertEqual((b2 / recorded[0].archive_rel).read_bytes(), b"BBBB-2222")
+
+            # When allow_overwrite=True and update_only=True and verify_checksum=False, skip fast without hashing.
+            (src_dir / "fast.jpg").write_bytes(b"1111")
+            (dst_dir / "fast.jpg").write_bytes(b"2222")
+            os.utime(src_dir / "fast.jpg", ns=same_ns)
+            os.utime(dst_dir / "fast.jpg", ns=same_ns)
+            with mock.patch("pelago.copier.compute_file_blake2b") as mock_hash:
+                copy_tree_verified(
+                    src_dir,
+                    dst_dir,
+                    verify_checksum=False,
+                    update_only=True,
+                    allow_overwrite=True,
+                )
+            mock_hash.assert_not_called()
+            self.assertEqual((dst_dir / "fast.jpg").read_bytes(), b"2222")
+
+    def test_merge_tree_place_reg_file_avoids_redundant_post_place_hashing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            b1 = root / "disk01" / "data"
+            b2 = root / "disk02" / "data"
+            src_dir = b1 / "Unit"
+            dst_dir = b2 / "Unit"
+            src_dir.mkdir(parents=True)
+            dst_dir.mkdir(parents=True)
+
+            # Hardlink pair inside live merge_into_existing: non-colliding linked file must not call compute_file_blake2b.
+            f1 = src_dir / "a.bin"
+            f2 = src_dir / "b.bin"
+            f1.write_bytes(b"hardlink-payload")
+            os.link(f1, f2)
+            with mock.patch("pelago.copier.compute_file_blake2b") as mock_hash:
+                copy_tree_verified(src_dir, dst_dir, allow_overwrite=False)
+            mock_hash.assert_not_called()
+
+            # Stage promotion fallback (from_stage=True): non-colliding staged files must not call compute_file_blake2b.
+            src2 = b1 / "RacedUnit"
+            dst2 = b2 / "RacedUnit"
+            src2.mkdir()
+            (src2 / "unique.bin").write_bytes(b"unique-staged-file")
+            backend = RealLinuxBackend()
+
+            def _raced_r2(
+                src_dfd: int | None,
+                src_p: str | bytes | Path,
+                dst_dfd: int | None,
+                dst_p: str | bytes | Path,
+                flags: int = 0,
+            ) -> None:
+                if flags == RENAME_NOREPLACE and Path(dst_p) == dst2:
+                    dst2.mkdir(parents=True, exist_ok=True)
+                    (dst2 / "other.bin").write_bytes(b"preexisting")
+                    raise OSError(errno.EEXIST, os.strerror(errno.EEXIST), os.fspath(dst_p))
+                RealLinuxBackend.renameat2(backend, src_dfd, src_p, dst_dfd, dst_p, flags)
+
+            with (
+                mock.patch.object(backend, "renameat2", side_effect=_raced_r2),
+                mock.patch("pelago.copier.compute_file_blake2b") as mock_hash2,
+            ):
+                copy_tree_verified(src2, dst2, backend=backend, allow_overwrite=False)
+            mock_hash2.assert_not_called()
+            self.assertEqual((dst2 / "unique.bin").read_bytes(), b"unique-staged-file")
+            self.assertEqual((dst2 / "other.bin").read_bytes(), b"preexisting")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1863,14 +1863,12 @@ def _merge_tree_into_existing(
         files_copied_ref[0] += 1
         return res
 
-    def _place_reg_file(s_entry: Path, d_entry: Path, st: os.stat_result) -> str:
+    def _place_reg_file(s_entry: Path, d_entry: Path, st: os.stat_result) -> None:
         if from_stage:
             _fsync_staged_file(s_entry)
             _commit_temp_file(s_entry, d_entry, active_backend, noreplace=noreplace_writes)
-            return _safe_hash_for_conflict(
-                d_entry, verify_checksum=verify_checksum, cancel_event=cancel_event
-            )
-        linked, res = _try_hardlink_or_copy(
+            return
+        linked, _ = _try_hardlink_or_copy(
             s_entry,
             d_entry,
             st,
@@ -1886,11 +1884,6 @@ def _merge_tree_into_existing(
             bytes_done_ref[0] += st.st_size
             if progress_cb is not None:
                 progress_cb(bytes_done_ref[0], total_bytes)
-            return _safe_hash_for_conflict(
-                d_entry, verify_checksum=verify_checksum, cancel_event=cancel_event
-            )
-        assert res is not None
-        return res.blake2b
 
     def _place_symlink(s_entry: Path, d_entry: Path, target: str, st: os.stat_result) -> None:
         if from_stage:
@@ -2086,13 +2079,19 @@ def _merge_tree_into_existing(
                         if progress_cb is not None:
                             progress_cb(bytes_done_ref[0], total_bytes)
                         break
+                    if not verify_checksum and not should_archive_overwrites:
+                        if not from_stage:
+                            bytes_done_ref[0] += st.st_size
+                            if progress_cb is not None:
+                                progress_cb(bytes_done_ref[0], total_bytes)
+                        break
                     s_hash = _safe_hash_for_conflict(
                         s_entry, verify_checksum=True, cancel_event=cancel_event
                     )
                     d_hash = _safe_hash_for_conflict(
                         d_entry, verify_checksum=True, cancel_event=cancel_event
                     )
-                    if not verify_checksum or (s_hash and s_hash == d_hash):
+                    if s_hash and s_hash == d_hash:
                         if not from_stage:
                             bytes_done_ref[0] += st.st_size
                             if progress_cb is not None:
@@ -3388,6 +3387,243 @@ def safe_remove_copied_file(
         os.close(parent_fd)
 
 
+_SAFE_FILE_TRANSFER_KINDS: frozenset[TransferKind] = frozenset(
+    {
+        TransferKind.EQUALIZE,
+        TransferKind.EVACUATE,
+        TransferKind.CONSOLIDATE,
+        TransferKind.REPLICATE,
+        TransferKind.MIGRATE,
+    }
+)
+
+
+def _execute_safe_single_file_job(
+    job: TransferJob,
+    *,
+    backend: SystemBackend,
+    cancel_event: threading.Event | None,
+    progress_cb: Callable[[int, int], None] | None,
+    started_at: float,
+) -> TransferResult:
+    """Execute a single-file move/replicate job without ever silently clobbering dst_path."""
+    src_path = Path(job.src_path)
+    dst_path = Path(job.dst_path)
+    rel_for_conflict = job.rel_path.strip("/") if job.rel_path else dst_path.name
+    if job.dst_branch:
+        branch_root = Path(job.dst_branch)
+    elif job.rel_path:
+        parts = [p for p in rel_for_conflict.split("/") if p and p != "."]
+        cur = dst_path
+        matched = len(parts) > 0
+        for seg in reversed(parts):
+            if cur.name != seg:
+                matched = False
+                break
+            cur = cur.parent
+        branch_root = cur if matched else dst_path.parent
+    else:
+        branch_root = dst_path.parent
+    dst_disk_lbl = (
+        os.path.basename(job.dst_disk.rstrip("/"))
+        if job.dst_disk
+        else (Path(job.dst_branch).parent.name if job.dst_branch else "")
+    )
+    is_sim = backend.is_simulate and isinstance(backend, SimulateOverlayBackend)
+
+    for attempt in range(2):
+        if not backend.path_exists(dst_path):
+            try:
+                fres = copy_file_verified(
+                    src_path,
+                    dst_path,
+                    backend=backend,
+                    verify_checksum=job.verify_checksum,
+                    non_posix=job.non_posix,
+                    cancel_event=cancel_event,
+                    progress_cb=progress_cb,
+                    noreplace=True,
+                )
+            except FileExistsError:
+                if attempt == 0:
+                    continue
+                raise
+            if job.remove_source:
+                safe_remove_copied_file(
+                    src_path,
+                    dst_path,
+                    non_posix=job.non_posix,
+                    backend=backend,
+                )
+            return TransferResult(
+                job=job,
+                success=True,
+                bytes_copied=fres.bytes_copied,
+                files_copied=1,
+                elapsed_seconds=time.monotonic() - started_at,
+            )
+
+        if is_sim:
+            assert isinstance(backend, SimulateOverlayBackend)
+            norm_src = backend._norm(src_path)
+            if os.path.lexists(src_path) and not backend._is_under_deleted(norm_src):
+                s_st = os.lstat(src_path)
+                _validate_regular_lstat(s_st, os.fspath(src_path))
+                src_size = s_st.st_size
+                src_mtime_ns = s_st.st_mtime_ns
+                src_on_disk = True
+            elif norm_src in backend.virtual_files:
+                src_size = backend.virtual_files[norm_src]
+                src_mtime_ns = int(backend.now() * 1_000_000_000)
+                src_on_disk = False
+            else:
+                raise FileNotFoundError(
+                    errno.ENOENT, os.strerror(errno.ENOENT), os.fspath(src_path)
+                )
+
+            norm_dst = backend._norm(dst_path)
+            dst_on_disk = (
+                norm_dst not in backend.virtual_files
+                and os.path.lexists(dst_path)
+                and not backend._is_under_deleted(norm_dst)
+                and os.path.isfile(dst_path)
+                and not os.path.islink(dst_path)
+            )
+            if backend.is_file(dst_path) and dst_on_disk:
+                d_st = os.lstat(dst_path)
+                if (
+                    src_on_disk
+                    and src_size == d_st.st_size
+                    and compute_file_blake2b(src_path, cancel_event=cancel_event)
+                    == compute_file_blake2b(dst_path, cancel_event=cancel_event)
+                ):
+                    if job.remove_source:
+                        safe_remove_copied_file(
+                            src_path,
+                            dst_path,
+                            non_posix=job.non_posix,
+                            backend=backend,
+                        )
+                    return TransferResult(
+                        job=job,
+                        success=True,
+                        bytes_copied=0,
+                        files_copied=0,
+                        elapsed_seconds=time.monotonic() - started_at,
+                    )
+                same_mtime = d_st.st_mtime_ns == src_mtime_ns or (
+                    job.non_posix
+                    and abs(d_st.st_mtime_ns - src_mtime_ns) <= NON_POSIX_MTIME_TOLERANCE_NS
+                )
+                if (d_st.st_mtime_ns > src_mtime_ns and not (job.non_posix and same_mtime)) or (
+                    same_mtime and d_st.st_size > src_size
+                ):
+                    # Destination wins: keep dst and preserve differing source file.
+                    return TransferResult(
+                        job=job,
+                        success=True,
+                        bytes_copied=0,
+                        files_copied=0,
+                        elapsed_seconds=time.monotonic() - started_at,
+                    )
+
+            archive_to_conflicts(
+                dst_path,
+                branch_root,
+                rel_for_conflict,
+                disk_label=dst_disk_lbl,
+                backend=backend,
+                verify_checksum=job.verify_checksum,
+                non_posix=job.non_posix,
+            )
+            backend.mkdir(dst_path.parent, parents=True, exist_ok=True)
+            backend.simulate_copy(src_path, dst_path, src_size)
+            if progress_cb is not None:
+                progress_cb(src_size, src_size)
+            if job.remove_source:
+                safe_remove_copied_file(
+                    src_path,
+                    dst_path,
+                    non_posix=job.non_posix,
+                    backend=backend,
+                )
+            return TransferResult(
+                job=job,
+                success=True,
+                bytes_copied=src_size,
+                files_copied=1,
+                elapsed_seconds=time.monotonic() - started_at,
+            )
+
+        # Real filesystem collision resolution
+        s_st = os.lstat(src_path)
+        _validate_regular_lstat(s_st, os.fspath(src_path))
+        d_st = os.lstat(dst_path)
+
+        if not stat.S_ISREG(d_st.st_mode):
+            archive_to_conflicts(
+                dst_path,
+                branch_root,
+                rel_for_conflict,
+                disk_label=dst_disk_lbl,
+                backend=backend,
+                verify_checksum=job.verify_checksum,
+                non_posix=job.non_posix,
+            )
+            continue
+
+        if s_st.st_size == d_st.st_size and (
+            compute_file_blake2b(src_path, cancel_event=cancel_event)
+            == compute_file_blake2b(dst_path, cancel_event=cancel_event)
+        ):
+            if s_st.st_mtime_ns > d_st.st_mtime_ns:
+                _apply_path_metadata(
+                    dst_path, s_st, preserve_owner=True, non_posix=job.non_posix
+                )
+            if job.remove_source:
+                safe_remove_copied_file(
+                    src_path,
+                    dst_path,
+                    non_posix=job.non_posix,
+                    backend=backend,
+                )
+            return TransferResult(
+                job=job,
+                success=True,
+                bytes_copied=0,
+                files_copied=0,
+                elapsed_seconds=time.monotonic() - started_at,
+            )
+
+        same_mtime = d_st.st_mtime_ns == s_st.st_mtime_ns or (
+            job.non_posix
+            and abs(d_st.st_mtime_ns - s_st.st_mtime_ns) <= NON_POSIX_MTIME_TOLERANCE_NS
+        )
+        if (d_st.st_mtime_ns > s_st.st_mtime_ns and not (job.non_posix and same_mtime)) or (
+            same_mtime and d_st.st_size > s_st.st_size
+        ):
+            # Destination wins: keep dst and skip source removal because content differs.
+            return TransferResult(
+                job=job,
+                success=True,
+                bytes_copied=0,
+                files_copied=0,
+                elapsed_seconds=time.monotonic() - started_at,
+            )
+
+        archive_to_conflicts(
+            dst_path,
+            branch_root,
+            rel_for_conflict,
+            disk_label=dst_disk_lbl,
+            backend=backend,
+            verify_checksum=job.verify_checksum,
+            non_posix=job.non_posix,
+        )
+
+    raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), os.fspath(dst_path))
+
+
 def execute_transfer_job(
     job: TransferJob,
     *,
@@ -3498,6 +3734,15 @@ def execute_transfer_job(
                 bytes_copied=tres.bytes_copied,
                 files_copied=tres.files_copied,
                 elapsed_seconds=time.monotonic() - t0,
+            )
+
+        if not allow_overwrite and job.kind in _SAFE_FILE_TRANSFER_KINDS:
+            return _execute_safe_single_file_job(
+                job,
+                backend=active_backend,
+                cancel_event=cancel_event,
+                progress_cb=progress_cb,
+                started_at=t0,
             )
 
         fres = copy_file_verified(
