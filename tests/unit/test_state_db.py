@@ -12,7 +12,13 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
-from pelago.models import ActiveTransfer, ReapEvent, TransferKind
+from pelago.models import (
+    ActiveTransfer,
+    ReapEvent,
+    ReplicaConflict,
+    ReplicaManifestEntry,
+    TransferKind,
+)
 from pelago.state_db import (
     CatalogEntry,
     LogSilenceState,
@@ -519,6 +525,384 @@ class TestPoolStateAndLegacyImporter(unittest.TestCase):
             ):
                 self.assertTrue(db.is_legacy_imported())
                 self.assertEqual(empty_log.read_text(encoding="utf-8"), "legacy line 1\nlegacy line 2\n")
+
+
+class TestReplicaManifestAndConflictsV2(unittest.TestCase):
+    def test_v1_readonly_fallback_and_inplace_upgrade_to_v2(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+            db_path = state_dir / "vaults" / "images.db"
+            db_path.parent.mkdir(parents=True)
+
+            # Build an authentic 1.0.0 (schema_version=1) DB lacking replica_* tables.
+            raw_conn = sqlite3.connect(str(db_path))
+            try:
+                raw_conn.executescript(
+                    """
+                    PRAGMA journal_mode = TRUNCATE;
+                    CREATE TABLE staging_catalog (
+                        stage_root TEXT NOT NULL,
+                        rel_path TEXT NOT NULL,
+                        size_bytes INTEGER NOT NULL,
+                        mtime_ns INTEGER NOT NULL,
+                        ctime_ns INTEGER NOT NULL DEFAULT 0,
+                        ino INTEGER NOT NULL DEFAULT 0,
+                        blake2b TEXT NOT NULL DEFAULT '',
+                        legacy_sec_only INTEGER NOT NULL DEFAULT 0,
+                        disks_csv TEXT NOT NULL DEFAULT '',
+                        synced_at REAL NOT NULL DEFAULT 0.0,
+                        origin TEXT NOT NULL DEFAULT 'write',
+                        PRIMARY KEY (stage_root, rel_path)
+                    );
+                    CREATE TABLE mirror_state (
+                        dest_path TEXT PRIMARY KEY,
+                        status TEXT NOT NULL DEFAULT '',
+                        last_ok REAL NOT NULL DEFAULT 0.0,
+                        last_attempt REAL NOT NULL DEFAULT 0.0,
+                        copied_units INTEGER NOT NULL DEFAULT 0,
+                        copied_bytes INTEGER NOT NULL DEFAULT 0,
+                        deleted_units INTEGER NOT NULL DEFAULT 0,
+                        pending_units INTEGER NOT NULL DEFAULT 0,
+                        pending_bytes INTEGER NOT NULL DEFAULT 0,
+                        last_err TEXT NOT NULL DEFAULT '',
+                        updated_at REAL NOT NULL DEFAULT 0.0
+                    );
+                    CREATE TABLE log_silence (
+                        channel TEXT PRIMARY KEY,
+                        sig TEXT NOT NULL DEFAULT '',
+                        tag TEXT NOT NULL DEFAULT '',
+                        first_ts REAL NOT NULL DEFAULT 0.0,
+                        silenced INTEGER NOT NULL DEFAULT 0,
+                        suppressed_count INTEGER NOT NULL DEFAULT 0,
+                        updated_at REAL NOT NULL DEFAULT 0.0
+                    );
+                    CREATE TABLE active_transfers (
+                        transfer_id TEXT PRIMARY KEY,
+                        kind TEXT NOT NULL,
+                        vault TEXT NOT NULL,
+                        src_label TEXT NOT NULL,
+                        dst_label TEXT NOT NULL,
+                        unit_type TEXT NOT NULL,
+                        rel_path TEXT NOT NULL,
+                        total_bytes INTEGER NOT NULL,
+                        bytes_done INTEGER NOT NULL DEFAULT 0,
+                        started_at REAL NOT NULL DEFAULT 0.0,
+                        updated_at REAL NOT NULL DEFAULT 0.0,
+                        pid INTEGER NOT NULL DEFAULT 0
+                    );
+                    CREATE TABLE db_meta (
+                        key TEXT PRIMARY KEY,
+                        value TEXT NOT NULL
+                    );
+                    INSERT INTO db_meta(key, value) VALUES ('schema_version', '1');
+                    INSERT INTO staging_catalog(
+                        stage_root, rel_path, size_bytes, mtime_ns, disks_csv
+                    ) VALUES ('/mnt/nvme/images', 'albums/a.jpg', 4096, 1700000000, 'disk01,disk02');
+                    INSERT INTO mirror_state(dest_path, status, copied_units)
+                    VALUES ('/mnt/backup/images', 'ok', 3);
+                    """
+                )
+                raw_conn.commit()
+            finally:
+                raw_conn.close()
+
+            # Unprivileged ?mode=ro reader on older v1 DB returns safe empty defaults.
+            with VaultStateDB("images", state_dir=state_dir, readonly=True) as ro_v1:
+                self.assertEqual(ro_v1.schema_version, "1")
+                self.assertEqual(len(ro_v1.list_catalog_entries()), 1)
+                self.assertEqual(len(ro_v1.get_mirror_states()), 1)
+                self.assertIsNone(ro_v1.get_replica_manifest("albums", "a.jpg"))
+                self.assertEqual(ro_v1.get_replica_manifest_for_unit("albums"), {})
+                self.assertEqual(ro_v1.list_replica_manifest(), [])
+                self.assertIsNone(ro_v1.get_replica_conflict("c1"))
+                self.assertEqual(ro_v1.list_replica_conflicts(), [])
+                self.assertEqual(
+                    ro_v1.list_replica_conflicts(status="open", unit_rel="albums"), []
+                )
+                self.assertEqual(ro_v1.count_open_conflicts(), 0)
+
+            # RW open auto-upgrades v1 -> v2 idempotently while preserving all v1 rows.
+            with VaultStateDB("images", state_dir=state_dir, auto_import=False) as rw_db:
+                self.assertEqual(rw_db.schema_version, "2")
+                self.assertEqual(stat.S_IMODE(rw_db.db_path.stat().st_mode), 0o644)
+                cat = rw_db.get_catalog_entry("/mnt/nvme/images", "albums/a.jpg")
+                self.assertIsNotNone(cat)
+                assert cat is not None
+                self.assertEqual(cat.disks, ("disk01", "disk02"))
+                mir = rw_db.get_mirror_state("/mnt/backup/images")
+                self.assertIsNotNone(mir)
+                assert mir is not None
+                self.assertEqual(mir.copied_units, 3)
+
+                # Verify new tables and indexes exist.
+                assert rw_db._conn is not None
+                objs = {
+                    (str(r["type"]), str(r["name"]))
+                    for r in rw_db._conn.execute(
+                        "SELECT type, name FROM sqlite_master;"
+                    ).fetchall()
+                }
+                self.assertIn(("table", "replica_manifest"), objs)
+                self.assertIn(("index", "idx_replica_manifest_unit"), objs)
+                self.assertIn(("table", "replica_conflicts"), objs)
+                self.assertIn(("index", "idx_replica_conflicts_status"), objs)
+
+            # Reopening again stays at schema_version=2 cleanly.
+            with VaultStateDB("images", state_dir=state_dir, auto_import=False) as rw_again:
+                self.assertEqual(rw_again.schema_version, "2")
+
+            # PoolStateDB remains at schema_version=1.
+            with PoolStateDB("main", state_dir=state_dir, auto_import=False) as pdb:
+                self.assertEqual(pdb.schema_version, "1")
+
+    def test_replica_manifest_crud_and_surrogateescape(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+            bad_unit = os.fsdecode(b"albums/\xfftrip")
+            bad_file = os.fsdecode(b"sub/\xfeimg.jpg")
+            bad_target = os.fsdecode(b"../raw/\x80target.jpg")
+
+            with VaultStateDB("images", state_dir=state_dir, auto_import=False) as db:
+                self.assertEqual(db.schema_version, "2")
+                self.assertEqual(db.delete_replica_manifest_entries([]), 0)
+                db.upsert_replica_manifest_batch([])
+
+                e1 = ReplicaManifestEntry(
+                    unit_rel=bad_unit,
+                    file_rel=bad_file,
+                    entry_type="file",
+                    size_bytes=2048,
+                    mtime_ns=1_700_000_000_111_222_333,
+                    blake2b="aa" * 32,
+                    disks_csv="disk01,disk02",
+                    synced_at=100.5,
+                )
+                e2 = ReplicaManifestEntry(
+                    unit_rel=bad_unit,
+                    file_rel="sub/link.jpg",
+                    entry_type="symlink",
+                    size_bytes=0,
+                    mtime_ns=1_700_000_001_000_000_000,
+                    symlink_target=bad_target,
+                    disks_csv="disk01,disk02",
+                    synced_at=101.0,
+                )
+                e3 = ReplicaManifestEntry(
+                    unit_rel="albums/clean",
+                    file_rel="a.jpg",
+                    entry_type="file",
+                    size_bytes=512,
+                    mtime_ns=1_700_000_002_000_000_000,
+                    blake2b="bb" * 32,
+                    disks_csv="disk02,disk03",
+                    synced_at=102.0,
+                )
+
+                db.upsert_replica_manifest(e1)
+                db.upsert_replica_manifest_batch([e2, e3])
+
+                got1 = db.get_replica_manifest(bad_unit, bad_file)
+                self.assertEqual(got1, e1)
+                assert got1 is not None
+                self.assertEqual(os.fsencode(got1.unit_rel), b"albums/\xfftrip")
+                self.assertEqual(os.fsencode(got1.file_rel), b"sub/\xfeimg.jpg")
+                self.assertEqual(got1.disks, ("disk01", "disk02"))
+
+                # Upsert updates existing row without duplicating.
+                e1_updated = ReplicaManifestEntry(
+                    unit_rel=bad_unit,
+                    file_rel=bad_file,
+                    entry_type="file",
+                    size_bytes=4096,
+                    mtime_ns=1_700_000_005_000_000_000,
+                    blake2b="cc" * 32,
+                    disks_csv="disk01,disk02,disk03",
+                    synced_at=200.0,
+                )
+                db.upsert_replica_manifest(e1_updated)
+                self.assertEqual(db.get_replica_manifest(bad_unit, bad_file), e1_updated)
+
+                unit_map = db.get_replica_manifest_for_unit(bad_unit)
+                self.assertEqual(set(unit_map.keys()), {bad_file, "sub/link.jpg"})
+                self.assertEqual(unit_map["sub/link.jpg"], e2)
+                self.assertEqual(
+                    os.fsencode(unit_map["sub/link.jpg"].symlink_target),
+                    b"../raw/\x80target.jpg",
+                )
+
+                all_entries = db.list_replica_manifest()
+                self.assertEqual(len(all_entries), 3)
+                self.assertIn(e3, all_entries)
+
+                # Delete with missing + duplicate pairs returns exact deleted row count.
+                deleted = db.delete_replica_manifest_entries(
+                    [
+                        (bad_unit, bad_file),
+                        (bad_unit, bad_file),
+                        (bad_unit, "nonexistent.jpg"),
+                    ]
+                )
+                self.assertEqual(deleted, 1)
+                self.assertIsNone(db.get_replica_manifest(bad_unit, bad_file))
+                self.assertEqual(len(db.list_replica_manifest()), 2)
+
+            # Readonly enforcement & missing DB graceful returns.
+            with VaultStateDB("images", state_dir=state_dir, readonly=True) as ro_db:
+                self.assertEqual(len(ro_db.list_replica_manifest()), 2)
+                with self.assertRaises(sqlite3.OperationalError):
+                    ro_db.upsert_replica_manifest(e3)
+                with self.assertRaises(sqlite3.OperationalError):
+                    ro_db.delete_replica_manifest_entries([("albums/clean", "a.jpg")])
+
+            with VaultStateDB("absent", state_dir=state_dir, readonly=True) as miss:
+                self.assertIsNone(miss.get_replica_manifest("u", "f"))
+                self.assertEqual(miss.get_replica_manifest_for_unit("u"), {})
+                self.assertEqual(miss.list_replica_manifest(), [])
+
+    def test_replica_conflicts_crud_filters_counts_and_status(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+            bad_unit = os.fsdecode(b"unit/\xffone")
+            bad_file = os.fsdecode(b"dir/\xfeconflict.bin")
+            bad_archive = os.fsdecode(
+                b".pelago-conflicts/20261124-000000/disk02/unit/\xffone/dir/\xfeconflict.bin"
+            )
+            bad_reason = os.fsdecode(b"hash-mismatch: \xffdetail")
+            bad_note = os.fsdecode(b"note-\xfe-text")
+
+            with VaultStateDB("images", state_dir=state_dir, auto_import=False) as db:
+                self.assertEqual(db.count_open_conflicts(), 0)
+                self.assertIsNone(db.get_replica_conflict("missing"))
+                self.assertFalse(db.delete_replica_conflict("missing"))
+
+                c1 = ReplicaConflict(
+                    conflict_id="conf-1",
+                    unit_rel=bad_unit,
+                    file_rel=bad_file,
+                    reason=bad_reason,
+                    winner_disk="disk01",
+                    winner_size=1000,
+                    winner_mtime_ns=200,
+                    winner_blake2b="11" * 32,
+                    loser_disk="disk02",
+                    loser_size=900,
+                    loser_mtime_ns=150,
+                    loser_blake2b="22" * 32,
+                    archive_rel=bad_archive,
+                    archive_disks_csv="disk01,disk02",
+                    detected_at=1000.0,
+                    status="open",
+                    resolved_at=0.0,
+                    note=bad_note,
+                )
+                c2 = ReplicaConflict(
+                    conflict_id="conf-2",
+                    unit_rel="unit/two",
+                    file_rel="photo.jpg",
+                    reason="type-collision",
+                    winner_disk="disk02",
+                    winner_size=500,
+                    winner_mtime_ns=300,
+                    winner_blake2b="33" * 32,
+                    loser_disk="disk03",
+                    archive_rel=".pelago-conflicts/20261124-000001/disk03/unit/two/photo.jpg",
+                    archive_disks_csv="disk02,disk03",
+                    detected_at=1005.0,
+                    status="open",
+                )
+                db.record_replica_conflict(c1)
+                db.record_replica_conflict(c2)
+
+                got1 = db.get_replica_conflict("conf-1")
+                self.assertIsNotNone(got1)
+                assert got1 is not None
+                self.assertEqual(os.fsencode(got1.unit_rel), b"unit/\xffone")
+                self.assertEqual(os.fsencode(got1.file_rel), b"dir/\xfeconflict.bin")
+                self.assertEqual(os.fsencode(got1.archive_rel), os.fsencode(bad_archive))
+                self.assertIn("\ufffd", got1.reason)
+                self.assertIn("\ufffd", got1.note)
+                self.assertEqual(got1.archive_disks, ("disk01", "disk02"))
+
+                self.assertEqual(db.count_open_conflicts(), 2)
+                self.assertEqual(
+                    [c.conflict_id for c in db.list_replica_conflicts()],
+                    ["conf-1", "conf-2"],
+                )
+                self.assertEqual(
+                    [c.conflict_id for c in db.list_replica_conflicts(unit_rel=bad_unit)],
+                    ["conf-1"],
+                )
+                self.assertEqual(
+                    [c.conflict_id for c in db.list_replica_conflicts(status="open")],
+                    ["conf-1", "conf-2"],
+                )
+
+                # Resolve conf-1 with updated note; archive_disks_csv stays intact.
+                self.assertTrue(
+                    db.update_conflict_status("conf-1", "resolved", note="restored to canonical")
+                )
+                got1_res = db.get_replica_conflict("conf-1")
+                assert got1_res is not None
+                self.assertEqual(got1_res.status, "resolved")
+                self.assertGreater(got1_res.resolved_at, 0.0)
+                self.assertEqual(got1_res.note, "restored to canonical")
+                self.assertEqual(got1_res.archive_disks, ("disk01", "disk02"))
+                self.assertEqual(db.count_open_conflicts(), 1)
+
+                # Dismiss conf-2 clearing archive_disks_csv without touching note.
+                self.assertTrue(
+                    db.update_conflict_status("conf-2", "dismissed", archive_disks_csv="")
+                )
+                got2_dis = db.get_replica_conflict("conf-2")
+                assert got2_dis is not None
+                self.assertEqual(got2_dis.status, "dismissed")
+                self.assertGreater(got2_dis.resolved_at, 0.0)
+                self.assertEqual(got2_dis.archive_disks, ())
+                self.assertEqual(db.count_open_conflicts(), 0)
+
+                self.assertEqual(
+                    [c.conflict_id for c in db.list_replica_conflicts(status="resolved")],
+                    ["conf-1"],
+                )
+                self.assertEqual(
+                    [
+                        c.conflict_id
+                        for c in db.list_replica_conflicts(
+                            status="dismissed", unit_rel="unit/two"
+                        )
+                    ],
+                    ["conf-2"],
+                )
+
+                # Re-open conf-1 resets resolved_at to 0.0 while keeping note if omitted.
+                self.assertTrue(db.update_conflict_status("conf-1", "open"))
+                got1_reopen = db.get_replica_conflict("conf-1")
+                assert got1_reopen is not None
+                self.assertEqual(got1_reopen.status, "open")
+                self.assertEqual(got1_reopen.resolved_at, 0.0)
+                self.assertEqual(got1_reopen.note, "restored to canonical")
+                self.assertEqual(db.count_open_conflicts(), 1)
+
+                self.assertFalse(db.update_conflict_status("no-such-id", "resolved"))
+                with self.assertRaises(ValueError):
+                    db.update_conflict_status("conf-1", "bogus")  # type: ignore[arg-type]
+
+                self.assertTrue(db.delete_replica_conflict("conf-2"))
+                self.assertIsNone(db.get_replica_conflict("conf-2"))
+
+            with VaultStateDB("images", state_dir=state_dir, readonly=True) as ro_db:
+                self.assertEqual(ro_db.count_open_conflicts(), 1)
+                with self.assertRaises(sqlite3.OperationalError):
+                    ro_db.record_replica_conflict(c2)
+                with self.assertRaises(sqlite3.OperationalError):
+                    ro_db.update_conflict_status("conf-1", "resolved")
+                with self.assertRaises(sqlite3.OperationalError):
+                    ro_db.delete_replica_conflict("conf-1")
+
+            with VaultStateDB("absent", state_dir=state_dir, readonly=True) as miss:
+                self.assertIsNone(miss.get_replica_conflict("c1"))
+                self.assertEqual(miss.list_replica_conflicts(), [])
+                self.assertEqual(miss.count_open_conflicts(), 0)
 
 
 if __name__ == "__main__":

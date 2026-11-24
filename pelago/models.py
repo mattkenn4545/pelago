@@ -127,6 +127,8 @@ class TransferKind(StrEnum):
     STAGE_BACKFILL = "stage-backfill"
     MIRROR = "mirror"
     MIGRATE = "migrate"
+    SCRUB_HEAL = "scrub-heal"
+    CONFLICT_ARCHIVE = "conflict-archive"
 
 
 def validate_name(name: str) -> None:
@@ -496,6 +498,21 @@ class UnitInfo:
 
 
 @dataclass(frozen=True, slots=True)
+class UnitEntryInfo:
+    """Metadata for a single filesystem entry inside a co-located unit."""
+
+    rel_path: str
+    entry_type: Literal["file", "dir", "symlink"]
+    size_bytes: int = 0
+    mtime_ns: int = 0
+    ctime_ns: int = 0
+    ino: int = 0
+    dev: int = 0
+    symlink_target: str = ""
+    is_excluded: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class BranchInfo:
     """Runtime status and capacity snapshot for a vault branch."""
 
@@ -739,3 +756,83 @@ class ReapEvent:
     unit_type: str
     rel_path: str
     size_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class ReplicaManifestEntry:
+    """Persisted 3-way reconciliation baseline for a replicated file or symlink."""
+
+    unit_rel: str
+    file_rel: str
+    entry_type: Literal["file", "symlink"] = "file"
+    size_bytes: int = 0
+    mtime_ns: int = 0
+    blake2b: str = ""
+    symlink_target: str = ""
+    disks_csv: str = ""
+    synced_at: float = 0.0
+
+    @property
+    def disks(self) -> tuple[str, ...]:
+        """Return backing disk labels as a tuple."""
+        return tuple(d for d in self.disks_csv.split(",") if d)
+
+
+@dataclass(frozen=True, slots=True)
+class ReplicaConflict:
+    """Persisted conflict record when divergent branch versions are archived."""
+
+    conflict_id: str
+    unit_rel: str
+    file_rel: str
+    reason: str
+    winner_disk: str
+    winner_size: int = 0
+    winner_mtime_ns: int = 0
+    winner_blake2b: str = ""
+    loser_disk: str = ""
+    loser_size: int = 0
+    loser_mtime_ns: int = 0
+    loser_blake2b: str = ""
+    archive_rel: str = ""
+    archive_disks_csv: str = ""
+    detected_at: float = 0.0
+    status: Literal["open", "resolved", "dismissed"] = "open"
+    resolved_at: float = 0.0
+    note: str = ""
+
+    @property
+    def archive_disks(self) -> tuple[str, ...]:
+        """Return disk labels holding the archived conflict payload as a tuple."""
+        return tuple(d for d in self.archive_disks_csv.split(",") if d)
+
+
+@dataclass(frozen=True, slots=True)
+class ScrubIssue:
+    """Single integrity discrepancy detected during a vault BLAKE2b scrub."""
+
+    unit_rel: str
+    file_rel: str
+    disk_name: str
+    branch_path: str
+    issue_type: Literal["corrupt", "missing", "mismatch", "unseeded"]
+    expected_blake2b: str = ""
+    actual_blake2b: str = ""
+    repaired: bool = False
+    detail: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ScrubReport:
+    """Summary report returned by a vault BLAKE2b bit-rot scrub pass."""
+
+    vault: str
+    files_checked: int = 0
+    bytes_hashed: int = 0
+    seeded_count: int = 0
+    corrupt_count: int = 0
+    repaired_count: int = 0
+    mismatch_count: int = 0
+    skipped_count: int = 0
+    elapsed_seconds: float = 0.0
+    issues: tuple[ScrubIssue, ...] = ()

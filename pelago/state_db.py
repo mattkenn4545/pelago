@@ -14,11 +14,18 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Self
+from typing import Literal, Self
 
 from pelago import get_log_dir, get_state_dir
 from pelago.conf import atomic_write_text
-from pelago.models import ActiveTransfer, ReapEvent, TransferKind, validate_name
+from pelago.models import (
+    ActiveTransfer,
+    ReapEvent,
+    ReplicaConflict,
+    ReplicaManifestEntry,
+    TransferKind,
+    validate_name,
+)
 
 __all__ = [
     "CatalogEntry",
@@ -90,6 +97,44 @@ CREATE TABLE IF NOT EXISTS active_transfers (
     updated_at REAL NOT NULL DEFAULT 0.0,
     pid INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS replica_manifest (
+    unit_rel TEXT NOT NULL,
+    file_rel TEXT NOT NULL,
+    entry_type TEXT NOT NULL DEFAULT 'file',
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    mtime_ns INTEGER NOT NULL DEFAULT 0,
+    blake2b TEXT NOT NULL DEFAULT '',
+    symlink_target TEXT NOT NULL DEFAULT '',
+    disks_csv TEXT NOT NULL DEFAULT '',
+    synced_at REAL NOT NULL DEFAULT 0.0,
+    PRIMARY KEY (unit_rel, file_rel)
+);
+
+CREATE INDEX IF NOT EXISTS idx_replica_manifest_unit ON replica_manifest(unit_rel);
+
+CREATE TABLE IF NOT EXISTS replica_conflicts (
+    conflict_id TEXT PRIMARY KEY,
+    unit_rel TEXT NOT NULL,
+    file_rel TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    winner_disk TEXT NOT NULL DEFAULT '',
+    winner_size INTEGER NOT NULL DEFAULT 0,
+    winner_mtime_ns INTEGER NOT NULL DEFAULT 0,
+    winner_blake2b TEXT NOT NULL DEFAULT '',
+    loser_disk TEXT NOT NULL DEFAULT '',
+    loser_size INTEGER NOT NULL DEFAULT 0,
+    loser_mtime_ns INTEGER NOT NULL DEFAULT 0,
+    loser_blake2b TEXT NOT NULL DEFAULT '',
+    archive_rel TEXT NOT NULL DEFAULT '',
+    archive_disks_csv TEXT NOT NULL DEFAULT '',
+    detected_at REAL NOT NULL DEFAULT 0.0,
+    status TEXT NOT NULL DEFAULT 'open',
+    resolved_at REAL NOT NULL DEFAULT 0.0,
+    note TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_replica_conflicts_status ON replica_conflicts(status);
 
 CREATE TABLE IF NOT EXISTS db_meta (
     key TEXT PRIMARY KEY,
@@ -236,6 +281,11 @@ def _pid_is_alive(pid: int) -> bool:
     return True
 
 
+def _is_missing_table_error(exc: sqlite3.OperationalError) -> bool:
+    """Return True when SQLite OperationalError indicates a missing table (v1 ?mode=ro)."""
+    return "no such table" in str(exc).lower()
+
+
 class _SQLiteBase:
     """Shared SQLite lifecycle using TRUNCATE journal mode, 0644 perms, and ?mode=ro."""
 
@@ -245,6 +295,7 @@ class _SQLiteBase:
         *,
         schema_sql: str,
         readonly: bool,
+        schema_version: str = "1",
     ) -> None:
         self._db_path = db_path
         self._readonly = readonly
@@ -280,10 +331,18 @@ class _SQLiteBase:
         conn.execute("PRAGMA synchronous = NORMAL;")
         conn.executescript(schema_sql)
         conn.execute(
-            "INSERT OR IGNORE INTO db_meta(key, value) VALUES ('schema_version', '1');"
+            "INSERT INTO db_meta(key, value) VALUES ('schema_version', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value "
+            "WHERE CAST(db_meta.value AS INTEGER) < CAST(excluded.value AS INTEGER);",
+            (schema_version,),
         )
         os.chmod(db_path, 0o644)
         self._conn = conn
+
+    @property
+    def schema_version(self) -> str:
+        """Return persisted schema_version from db_meta (empty string if absent)."""
+        return self._get_meta("schema_version") or ""
 
     @property
     def db_path(self) -> Path:
@@ -572,7 +631,12 @@ class VaultStateDB(_SQLiteBase):
         self._log_dir_override = Path(log_dir) if log_dir is not None else None
         self._vault_user = vault_user
         db_path = self._state_dir / "vaults" / f"{vault_name}.db"
-        super().__init__(db_path, schema_sql=_VAULT_SCHEMA_SQL, readonly=readonly)
+        super().__init__(
+            db_path,
+            schema_sql=_VAULT_SCHEMA_SQL,
+            readonly=readonly,
+            schema_version="2",
+        )
 
         if auto_import and not readonly:
             self._auto_import_legacy(legacy_dir=legacy_dir)
@@ -1270,6 +1334,321 @@ class VaultStateDB(_SQLiteBase):
                 [(tid,) for tid in stale_ids],
             )
         return len(stale_ids)
+
+    # --- replica_manifest ---
+
+    @staticmethod
+    def _row_to_replica_manifest(row: sqlite3.Row) -> ReplicaManifestEntry:
+        raw_type = str(row["entry_type"])
+        entry_type: Literal["file", "symlink"] = (
+            "symlink" if raw_type == "symlink" else "file"
+        )
+        return ReplicaManifestEntry(
+            unit_rel=decode_fs_text(str(row["unit_rel"])),
+            file_rel=decode_fs_text(str(row["file_rel"])),
+            entry_type=entry_type,
+            size_bytes=int(row["size_bytes"]),
+            mtime_ns=int(row["mtime_ns"]),
+            blake2b=str(row["blake2b"]),
+            symlink_target=decode_fs_text(str(row["symlink_target"])),
+            disks_csv=str(row["disks_csv"]),
+            synced_at=float(row["synced_at"]),
+        )
+
+    def upsert_replica_manifest(self, entry: ReplicaManifestEntry) -> None:
+        """Insert or update a single replica_manifest entry."""
+        self.upsert_replica_manifest_batch([entry])
+
+    def upsert_replica_manifest_batch(self, entries: Sequence[ReplicaManifestEntry]) -> None:
+        """Atomically insert or update a batch of replica_manifest entries."""
+        if not entries:
+            return
+        rows: list[tuple[object, ...]] = []
+        for entry in entries:
+            if entry.entry_type not in ("file", "symlink"):
+                raise ValueError(
+                    f"Invalid replica manifest entry_type {entry.entry_type!r}: "
+                    "expected file or symlink"
+                )
+            rows.append(
+                (
+                    encode_fs_text(entry.unit_rel),
+                    encode_fs_text(entry.file_rel),
+                    entry.entry_type,
+                    entry.size_bytes,
+                    entry.mtime_ns,
+                    _sanitize_utf8_text(entry.blake2b),
+                    encode_fs_text(entry.symlink_target),
+                    _sanitize_utf8_text(entry.disks_csv),
+                    entry.synced_at,
+                )
+            )
+        with self._write_tx() as conn:
+            conn.executemany(
+                "INSERT INTO replica_manifest("
+                "unit_rel, file_rel, entry_type, size_bytes, mtime_ns, "
+                "blake2b, symlink_target, disks_csv, synced_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(unit_rel, file_rel) DO UPDATE SET "
+                "entry_type = excluded.entry_type, "
+                "size_bytes = excluded.size_bytes, "
+                "mtime_ns = excluded.mtime_ns, "
+                "blake2b = excluded.blake2b, "
+                "symlink_target = excluded.symlink_target, "
+                "disks_csv = excluded.disks_csv, "
+                "synced_at = excluded.synced_at;",
+                rows,
+            )
+
+    def get_replica_manifest(self, unit_rel: str, file_rel: str) -> ReplicaManifestEntry | None:
+        """Fetch a single replica_manifest entry by (unit_rel, file_rel)."""
+        with self._lock:
+            if self._conn is None:
+                return None
+            try:
+                row = self._conn.execute(
+                    "SELECT * FROM replica_manifest WHERE unit_rel = ? AND file_rel = ?;",
+                    (encode_fs_text(unit_rel), encode_fs_text(file_rel)),
+                ).fetchone()
+            except sqlite3.OperationalError as exc:
+                if _is_missing_table_error(exc):
+                    return None
+                raise
+            return self._row_to_replica_manifest(row) if row is not None else None
+
+    def get_replica_manifest_for_unit(self, unit_rel: str) -> dict[str, ReplicaManifestEntry]:
+        """Return all replica_manifest entries for unit_rel keyed by file_rel."""
+        with self._lock:
+            if self._conn is None:
+                return {}
+            try:
+                rows = self._conn.execute(
+                    "SELECT * FROM replica_manifest WHERE unit_rel = ? ORDER BY file_rel ASC;",
+                    (encode_fs_text(unit_rel),),
+                ).fetchall()
+            except sqlite3.OperationalError as exc:
+                if _is_missing_table_error(exc):
+                    return {}
+                raise
+            entries = [self._row_to_replica_manifest(r) for r in rows]
+            return {e.file_rel: e for e in entries}
+
+    def list_replica_manifest(self) -> list[ReplicaManifestEntry]:
+        """Return all replica_manifest entries ordered by (unit_rel, file_rel)."""
+        with self._lock:
+            if self._conn is None:
+                return []
+            try:
+                rows = self._conn.execute(
+                    "SELECT * FROM replica_manifest ORDER BY unit_rel ASC, file_rel ASC;"
+                ).fetchall()
+            except sqlite3.OperationalError as exc:
+                if _is_missing_table_error(exc):
+                    return []
+                raise
+            return [self._row_to_replica_manifest(r) for r in rows]
+
+    def delete_replica_manifest_entries(self, pairs: Sequence[tuple[str, str]]) -> int:
+        """Delete specified (unit_rel, file_rel) rows from replica_manifest."""
+        if not pairs:
+            return 0
+        deleted = 0
+        with self._write_tx() as conn:
+            for unit_rel, file_rel in pairs:
+                cur = conn.execute(
+                    "DELETE FROM replica_manifest WHERE unit_rel = ? AND file_rel = ?;",
+                    (encode_fs_text(unit_rel), encode_fs_text(file_rel)),
+                )
+                if cur.rowcount > 0:
+                    deleted += cur.rowcount
+        return deleted
+
+    # --- replica_conflicts ---
+
+    @staticmethod
+    def _row_to_replica_conflict(row: sqlite3.Row) -> ReplicaConflict:
+        raw_status = str(row["status"])
+        status: Literal["open", "resolved", "dismissed"]
+        if raw_status == "resolved":
+            status = "resolved"
+        elif raw_status == "dismissed":
+            status = "dismissed"
+        else:
+            status = "open"
+        return ReplicaConflict(
+            conflict_id=str(row["conflict_id"]),
+            unit_rel=decode_fs_text(str(row["unit_rel"])),
+            file_rel=decode_fs_text(str(row["file_rel"])),
+            reason=str(row["reason"]),
+            winner_disk=str(row["winner_disk"]),
+            winner_size=int(row["winner_size"]),
+            winner_mtime_ns=int(row["winner_mtime_ns"]),
+            winner_blake2b=str(row["winner_blake2b"]),
+            loser_disk=str(row["loser_disk"]),
+            loser_size=int(row["loser_size"]),
+            loser_mtime_ns=int(row["loser_mtime_ns"]),
+            loser_blake2b=str(row["loser_blake2b"]),
+            archive_rel=decode_fs_text(str(row["archive_rel"])),
+            archive_disks_csv=str(row["archive_disks_csv"]),
+            detected_at=float(row["detected_at"]),
+            status=status,
+            resolved_at=float(row["resolved_at"]),
+            note=str(row["note"]),
+        )
+
+    def record_replica_conflict(self, conflict: ReplicaConflict) -> None:
+        """Insert or update a replica_conflicts record."""
+        if conflict.status not in ("open", "resolved", "dismissed"):
+            raise ValueError(
+                f"Invalid conflict status {conflict.status!r}: "
+                "expected open, resolved, or dismissed"
+            )
+        with self._write_tx() as conn:
+            conn.execute(
+                "INSERT INTO replica_conflicts("
+                "conflict_id, unit_rel, file_rel, reason, "
+                "winner_disk, winner_size, winner_mtime_ns, winner_blake2b, "
+                "loser_disk, loser_size, loser_mtime_ns, loser_blake2b, "
+                "archive_rel, archive_disks_csv, detected_at, status, resolved_at, note"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(conflict_id) DO UPDATE SET "
+                "unit_rel = excluded.unit_rel, "
+                "file_rel = excluded.file_rel, "
+                "reason = excluded.reason, "
+                "winner_disk = excluded.winner_disk, "
+                "winner_size = excluded.winner_size, "
+                "winner_mtime_ns = excluded.winner_mtime_ns, "
+                "winner_blake2b = excluded.winner_blake2b, "
+                "loser_disk = excluded.loser_disk, "
+                "loser_size = excluded.loser_size, "
+                "loser_mtime_ns = excluded.loser_mtime_ns, "
+                "loser_blake2b = excluded.loser_blake2b, "
+                "archive_rel = excluded.archive_rel, "
+                "archive_disks_csv = excluded.archive_disks_csv, "
+                "detected_at = excluded.detected_at, "
+                "status = excluded.status, "
+                "resolved_at = excluded.resolved_at, "
+                "note = excluded.note;",
+                (
+                    _sanitize_utf8_text(conflict.conflict_id),
+                    encode_fs_text(conflict.unit_rel),
+                    encode_fs_text(conflict.file_rel),
+                    _sanitize_utf8_text(conflict.reason),
+                    _sanitize_utf8_text(conflict.winner_disk),
+                    conflict.winner_size,
+                    conflict.winner_mtime_ns,
+                    _sanitize_utf8_text(conflict.winner_blake2b),
+                    _sanitize_utf8_text(conflict.loser_disk),
+                    conflict.loser_size,
+                    conflict.loser_mtime_ns,
+                    _sanitize_utf8_text(conflict.loser_blake2b),
+                    encode_fs_text(conflict.archive_rel),
+                    _sanitize_utf8_text(conflict.archive_disks_csv),
+                    conflict.detected_at,
+                    conflict.status,
+                    conflict.resolved_at,
+                    _sanitize_utf8_text(conflict.note),
+                ),
+            )
+
+    def get_replica_conflict(self, conflict_id: str) -> ReplicaConflict | None:
+        """Fetch a single replica conflict record by conflict_id."""
+        with self._lock:
+            if self._conn is None:
+                return None
+            try:
+                row = self._conn.execute(
+                    "SELECT * FROM replica_conflicts WHERE conflict_id = ?;",
+                    (_sanitize_utf8_text(conflict_id),),
+                ).fetchone()
+            except sqlite3.OperationalError as exc:
+                if _is_missing_table_error(exc):
+                    return None
+                raise
+            return self._row_to_replica_conflict(row) if row is not None else None
+
+    def list_replica_conflicts(
+        self,
+        *,
+        status: str | None = None,
+        unit_rel: str | None = None,
+    ) -> list[ReplicaConflict]:
+        """List replica conflict records, optionally filtered by status or unit_rel."""
+        with self._lock:
+            if self._conn is None:
+                return []
+            clauses: list[str] = []
+            params: list[object] = []
+            if status is not None:
+                clauses.append("status = ?")
+                params.append(_sanitize_utf8_text(status))
+            if unit_rel is not None:
+                clauses.append("unit_rel = ?")
+                params.append(encode_fs_text(unit_rel))
+            where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+            sql = (
+                f"SELECT * FROM replica_conflicts{where_sql} "
+                "ORDER BY detected_at ASC, conflict_id ASC;"
+            )
+            try:
+                rows = self._conn.execute(sql, params).fetchall()
+            except sqlite3.OperationalError as exc:
+                if _is_missing_table_error(exc):
+                    return []
+                raise
+            return [self._row_to_replica_conflict(r) for r in rows]
+
+    def update_conflict_status(
+        self,
+        conflict_id: str,
+        status: Literal["open", "resolved", "dismissed"],
+        *,
+        note: str | None = None,
+        archive_disks_csv: str | None = None,
+    ) -> bool:
+        """Update conflict status (and optionally note / archive_disks_csv)."""
+        if status not in ("open", "resolved", "dismissed"):
+            raise ValueError(
+                f"Invalid conflict status {status!r}: expected open, resolved, or dismissed"
+            )
+        resolved_at = 0.0 if status == "open" else time.time()
+        assignments = ["status = ?", "resolved_at = ?"]
+        params: list[object] = [status, resolved_at]
+        if note is not None:
+            assignments.append("note = ?")
+            params.append(_sanitize_utf8_text(note))
+        if archive_disks_csv is not None:
+            assignments.append("archive_disks_csv = ?")
+            params.append(_sanitize_utf8_text(archive_disks_csv))
+        params.append(_sanitize_utf8_text(conflict_id))
+        sql = f"UPDATE replica_conflicts SET {', '.join(assignments)} WHERE conflict_id = ?;"
+        with self._write_tx() as conn:
+            cur = conn.execute(sql, params)
+            return cur.rowcount > 0
+
+    def delete_replica_conflict(self, conflict_id: str) -> bool:
+        """Delete a single replica conflict record by conflict_id."""
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                "DELETE FROM replica_conflicts WHERE conflict_id = ?;",
+                (_sanitize_utf8_text(conflict_id),),
+            )
+            return cur.rowcount > 0
+
+    def count_open_conflicts(self) -> int:
+        """Return the number of replica conflicts currently in 'open' status."""
+        with self._lock:
+            if self._conn is None:
+                return 0
+            try:
+                row = self._conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM replica_conflicts WHERE status = 'open';"
+                ).fetchone()
+            except sqlite3.OperationalError as exc:
+                if _is_missing_table_error(exc):
+                    return 0
+                raise
+            return int(row["cnt"]) if row is not None else 0
 
 
 class PoolStateDB(_SQLiteBase):

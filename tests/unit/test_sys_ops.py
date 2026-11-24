@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from dataclasses import FrozenInstanceError
 from pathlib import Path
 from unittest import mock
 
@@ -38,6 +39,10 @@ from pelago.models import (
     ReapEvent,
     RebalanceConfig,
     RebalanceScope,
+    ReplicaConflict,
+    ReplicaManifestEntry,
+    ScrubIssue,
+    ScrubReport,
     SeedSpec,
     SplitClass,
     StageSpec,
@@ -47,6 +52,7 @@ from pelago.models import (
     TransferKind,
     TransferResult,
     TriState,
+    UnitEntryInfo,
     UnitInfo,
     VaultConfig,
     format_bytes,
@@ -90,7 +96,7 @@ class TestFhsPaths(unittest.TestCase):
     """Test dynamic FHS path resolution and environment overrides."""
 
     def test_version_and_defaults(self) -> None:
-        self.assertEqual(pelago.__version__, "1.0.0")
+        self.assertEqual(pelago.__version__, "1.1.0")
         env_keys = (
             "PELAGO_CONF_DIR",
             "PELAGO_POOL_DIR",
@@ -216,6 +222,8 @@ class TestModelsAndParsers(unittest.TestCase):
         self.assertEqual(MirrorMode.ARCHIVE, "archive")
         self.assertEqual(SplitClass.FILE_LEVEL, "file")
         self.assertEqual(TransferKind.STAGE_BACKFILL, "stage-backfill")
+        self.assertEqual(TransferKind.SCRUB_HEAL, "scrub-heal")
+        self.assertEqual(TransferKind.CONFLICT_ARCHIVE, "conflict-archive")
         self.assertEqual(TriState.parse("auto"), TriState.AUTO)
         self.assertEqual(TriState.parse(1), TriState.TRUE)
         self.assertEqual(TriState.parse("0"), TriState.FALSE)
@@ -373,6 +381,35 @@ class TestModelsAndParsers(unittest.TestCase):
             rel_path="p1.plot",
             size_bytes=200,
         )
+        entry_info = UnitEntryInfo(rel_path="ep01.mkv", entry_type="file", size_bytes=123)
+        self.assertFalse(entry_info.is_excluded)
+        manifest = ReplicaManifestEntry(
+            unit_rel="series/ShowA",
+            file_rel="ep01.mkv",
+            disks_csv="disk01,disk02",
+        )
+        self.assertEqual(manifest.disks, ("disk01", "disk02"))
+        conflict = ReplicaConflict(
+            conflict_id="c1",
+            unit_rel="series/ShowA",
+            file_rel="ep01.mkv",
+            reason="hash-mismatch",
+            winner_disk="disk01",
+            archive_disks_csv="disk01,disk02",
+        )
+        self.assertEqual(conflict.archive_disks, ("disk01", "disk02"))
+        self.assertEqual(conflict.status, "open")
+        issue = ScrubIssue(
+            unit_rel="series/ShowA",
+            file_rel="ep01.mkv",
+            disk_name="disk02",
+            branch_path="/mnt/d2/media",
+            issue_type="corrupt",
+        )
+        report = ScrubReport(vault="media", files_checked=1, corrupt_count=1, issues=(issue,))
+        self.assertEqual(report.issues[0].issue_type, "corrupt")
+        with self.assertRaises(FrozenInstanceError):
+            manifest.blake2b = "deadbeef"  # type: ignore[misc]
 
 
 class TestSysOpsSyscalls(unittest.TestCase):
