@@ -135,6 +135,7 @@ class CliRoutingTests(unittest.TestCase):
             force_prune=False,
             incoming_size=0,
             json_output=False,
+            full_scan=False,
         ) -> int:
             calls.append(
                 (
@@ -148,6 +149,7 @@ class CliRoutingTests(unittest.TestCase):
                         force_prune,
                         incoming_size,
                         json_output,
+                        full_scan,
                     ),
                 )
             )
@@ -161,8 +163,11 @@ class CliRoutingTests(unittest.TestCase):
             plan_only=False,
             json_output=False,
             force_prune=False,
+            full_scan=False,
         ) -> int:
-            calls.append(("reconcile_pool", (pool_name, simulate, plan_only, json_output, force_prune)))
+            calls.append(
+                ("reconcile_pool", (pool_name, simulate, plan_only, json_output, force_prune, full_scan))
+            )
             return 0
 
         fake_rec = types.SimpleNamespace(
@@ -220,9 +225,9 @@ class CliRoutingTests(unittest.TestCase):
         self.assertEqual(calls[0], ("rebalance", (["--plan"], "media", True, True)))
         self.assertEqual(
             calls[1],
-            ("reconcile_vault", ("media", True, False, True, False, False, 1024**3, False)),
+            ("reconcile_vault", ("media", True, False, True, False, False, 1024**3, False, False)),
         )
-        self.assertEqual(calls[2], ("reconcile_pool", ("main", False, True, True, True)))
+        self.assertEqual(calls[2], ("reconcile_pool", ("main", False, True, True, True, False)))
         self.assertEqual(calls[3], ("migrate", (["add", "/legacy/src"], "media", True, False)))
 
     def test_pelago_top_argv0_and_bin_wrappers(self) -> None:
@@ -332,8 +337,9 @@ class CliRoutingTests(unittest.TestCase):
             force_prune: bool = False,
             incoming_size: int = 0,
             json_output: bool = False,
+            full_scan: bool = False,
         ) -> int:
-            calls.append(("reconcile_vault", (vault_name, simulate, plan_only, json_output)))
+            calls.append(("reconcile_vault", (vault_name, simulate, plan_only, json_output, full_scan)))
             return 0
 
         def _rec_pool(
@@ -344,8 +350,9 @@ class CliRoutingTests(unittest.TestCase):
             plan_only: bool = False,
             json_output: bool = False,
             force_prune: bool = False,
+            full_scan: bool = False,
         ) -> int:
-            calls.append(("reconcile_pool", (pool_name, simulate, plan_only, json_output)))
+            calls.append(("reconcile_pool", (pool_name, simulate, plan_only, json_output, full_scan)))
             return 0
 
         fake_rec = types.SimpleNamespace(reconcile_vault=_rec_vault, reconcile_pool=_rec_pool)
@@ -396,6 +403,10 @@ class CliRoutingTests(unittest.TestCase):
                         0,
                     )
                     self.assertEqual(
+                        cli_main(["reconcile", "-v", "media", "--plan"]),
+                        0,
+                    )
+                    self.assertEqual(
                         cli_main(["reconcile", "--pool", "main", "--full-scan", "--json"]),
                         0,
                     )
@@ -403,11 +414,17 @@ class CliRoutingTests(unittest.TestCase):
                         run_pool_cli(["reconcile", "main", "--full-scan", "--simulate"]),
                         0,
                     )
+                    self.assertEqual(
+                        run_pool_cli(["reconcile", "main", "--simulate"]),
+                        0,
+                    )
 
         self.assertEqual(calls[0], ("db", (["repair", "--force"], "media", True, True)))
-        self.assertEqual(calls[1], ("reconcile_vault", ("media", False, True, False)))
-        self.assertEqual(calls[2], ("reconcile_pool", ("main", False, False, True)))
-        self.assertEqual(calls[3], ("reconcile_pool", ("main", True, False, False)))
+        self.assertEqual(calls[1], ("reconcile_vault", ("media", False, True, False, True)))
+        self.assertEqual(calls[2], ("reconcile_vault", ("media", False, True, False, False)))
+        self.assertEqual(calls[3], ("reconcile_pool", ("main", False, False, True, True)))
+        self.assertEqual(calls[4], ("reconcile_pool", ("main", True, False, False, True)))
+        self.assertEqual(calls[5], ("reconcile_pool", ("main", True, False, False, False)))
 
 
 class CtlCommandsTests(unittest.TestCase):

@@ -293,7 +293,6 @@ def run_reconcile_cli(
     active_backend = backend or get_backend()
     from pelago.reconcile import reconcile_pool, reconcile_vault
 
-    _ = use_full_scan  # Wave3-wire: pass full_scan=use_full_scan
     if pool_arg:
         try:
             pcfg = load_pool_config(pool_arg)
@@ -307,7 +306,8 @@ def run_reconcile_cli(
             plan_only=plan_only,
             json_output=use_json,
             force_prune=force_prune,
-        )  # Wave3-wire: pass full_scan=use_full_scan
+            full_scan=use_full_scan,
+        )
         return int(rc)
 
     try:
@@ -326,7 +326,8 @@ def run_reconcile_cli(
         force_prune=force_prune,
         incoming_size=incoming_size,
         json_output=use_json,
-    )  # Wave3-wire: pass full_scan=use_full_scan
+        full_scan=use_full_scan,
+    )
     return int(rc)
 
 

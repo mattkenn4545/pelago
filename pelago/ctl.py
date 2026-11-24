@@ -2911,7 +2911,6 @@ def _pool_reconcile_cmd(
 
     from pelago.reconcile import reconcile_pool
 
-    _ = use_full_scan  # Wave3-wire: pass full_scan=use_full_scan
     rc = reconcile_pool(
         pcfg.name,
         backend=backend,
@@ -2919,7 +2918,8 @@ def _pool_reconcile_cmd(
         plan_only=plan_only,
         json_output=use_json,
         force_prune=force_prune,
-    )  # Wave3-wire: pass full_scan=use_full_scan
+        full_scan=use_full_scan,
+    )
     return int(rc)
 
 
