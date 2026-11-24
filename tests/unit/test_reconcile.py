@@ -13,6 +13,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
+import pelago.reconcile as pelago_reconcile
 from pelago import get_state_dir
 from pelago.conf import (
     load_pool_config,
@@ -27,6 +28,7 @@ from pelago.models import (
     ColocateConfig,
     DiskSpec,
     DiskState,
+    IntegrityConfig,
     MigrationSource,
     MirrorMode,
     MirrorsConfig,
@@ -161,6 +163,7 @@ class _ReconcileTestBase(unittest.TestCase):
         log_quiet_after_seconds: int = 900,
         log_quiet_after_raw: str = "15m",
         disks: tuple[DiskSpec, ...] = (),
+        integrity: IntegrityConfig | None = None,
     ) -> VaultConfig:
         subdir = branch_subdir or name
         if pool:
@@ -204,6 +207,7 @@ class _ReconcileTestBase(unittest.TestCase):
             ),
             staging=staging if staging is not None else StagingConfig(),
             mirrors=mirrors if mirrors is not None else MirrorsConfig(),
+            integrity=integrity if integrity is not None else IntegrityConfig(),
             migration_sources=migration_sources,
             chia_bin=chia_bin,
         )
@@ -1757,8 +1761,8 @@ class TestReplicaConsistency110(_ReconcileTestBase):
         self._make_vault("docs", replication=2, colocate=ColocateConfig(depth=1))
 
         t0 = 1_700_000_000.0
-        # a.txt replicated from disk01 -> disk02 (populates blake2b immediately);
-        # b.txt pre-existing identical on both disks (bootstraps unseeded blake2b == "" without re-hash).
+        # a.txt replicated from disk01 -> disk02 (inline blake2b capture);
+        # b.txt pre-existing identical on both disks (auto-baselined in decoupled Phase 1).
         d1_a = self._write_file(
             self.disks_base / "disk01" / "docs" / "Project" / "a.txt", b"V1_BASE", mtime_sec=t0
         )
@@ -1778,7 +1782,8 @@ class TestReplicaConsistency110(_ReconcileTestBase):
             ent_b = db.get_replica_manifest("Project", "b.txt")
             self.assertIsNotNone(ent_b)
             assert ent_b is not None
-            self.assertEqual(ent_b.blake2b, "")
+            self.assertEqual(ent_b.blake2b, compute_file_blake2b(d1_b))
+            self.assertGreater(ent_b.verified_at, 0.0)
 
         # Single-side edit on disk02 (even with older mtime rollback!) fast-forwards vs manifest
         # for BOTH seeded (a.txt) and unseeded (b.txt) baselines, while split creates union-merge!
@@ -2140,7 +2145,7 @@ class TestScrubAndNeverClobber(_ReconcileTestBase):
         self.assertFalse(d2_b.exists())
         self.assertFalse((self.disks_base / "disk01" / "docs" / CONFLICT_DIR_NAME).exists())
 
-        # Live repair restores a.bin (archiving corrupt copy to BOTH disks) and heals b.bin
+        # Live repair restores a.bin (discarding corrupt bytes without archiving) and heals b.bin
         buf_rep = io.StringIO()
         with contextlib.redirect_stdout(buf_rep):
             rc_rep = run_scrub_cli(["docs", "--repair", "--json"])
@@ -2152,11 +2157,13 @@ class TestScrubAndNeverClobber(_ReconcileTestBase):
         with VaultStateDB("docs", state_dir=get_state_dir(), readonly=True) as db:
             scrub_confs = [c for c in db.list_replica_conflicts() if c.reason == "scrub-corrupt"]
             self.assertEqual(len(scrub_confs), 1)
-            self.assertEqual(set(scrub_confs[0].archive_disks), {"disk01", "disk02"})
-            self.assertEqual(
-                (self.disks_base / "disk01" / "docs" / scrub_confs[0].archive_rel).read_bytes()[:1],
-                b"X",
-            )
+            self.assertEqual(scrub_confs[0].archive_rel, "")
+            self.assertEqual(scrub_confs[0].archive_disks, ())
+            self.assertEqual(scrub_confs[0].winner_disk, "disk01")
+            self.assertEqual(scrub_confs[0].loser_disk, "disk02")
+            self.assertIn("corrupt copy discarded", scrub_confs[0].note)
+            self.assertFalse((self.disks_base / "disk01" / "docs" / CONFLICT_DIR_NAME).exists())
+            self.assertFalse((self.disks_base / "disk02" / "docs" / CONFLICT_DIR_NAME).exists())
 
         # Clean run via --all returns 0
         self.assertEqual(run_scrub_cli(["--all"]), 0)
@@ -2784,6 +2791,720 @@ class TestSingleCopyCrashRecoveryHardening(_ReconcileTestBase):
         self.assertTrue(d2.is_file())
         with VaultStateDB("plots", state_dir=get_state_dir(), readonly=True) as db:
             self.assertEqual(db.count_open_conflicts(), 1)
+
+
+class TestIntegrityAndScaling120(_ReconcileTestBase):
+    """Comprehensive tests for Pelago 1.2.0 scaling, inline BLAKE2b, integrity & DB isolation."""
+
+    def test_dir_cache_fast_skip_zero_idle_walks_streaming_and_full_scan(self) -> None:
+        disks = (
+            self._make_disk("01", total_bytes=1_000_000),
+            self._make_disk("02", total_bytes=1_000_000),
+        )
+        self._make_pool("main", disks=disks)
+        self._make_vault(
+            "docs",
+            replication=2,
+            colocate=ColocateConfig(depth=1),
+            integrity=IntegrityConfig(verify_deadline_seconds=86400),
+        )
+        t0 = 1_700_000_000.0
+        for idx in range(25):
+            self._write_file(
+                self.disks_base / "disk01" / "docs" / f"Unit{idx:02d}" / "f.txt",
+                f"data-{idx:02d}".encode() * 4,
+                mtime_sec=t0,
+            )
+
+        with (
+            mock.patch.dict(os.environ, {"PELAGO_TEST_NOW": str(int(t0))}),
+            mock.patch.object(
+                VaultStateDB,
+                "list_replica_manifest",
+                side_effect=AssertionError("list_replica_manifest must not be called"),
+            ),
+        ):
+            self.assertEqual(reconcile_vault("docs"), 0)
+            # Second pass converges dir_cache for newly replicated disk02 copies
+            self.assertEqual(reconcile_vault("docs"), 0)
+
+        # Steady-state idle pass with dir_cache must perform ZERO scan_unit_entries & ZERO _recompute_branch_unit_info!
+        orig_scan = pelago_reconcile.scan_unit_entries
+        orig_recomp = pelago_reconcile._recompute_branch_unit_info
+        scanned_units: list[str] = []
+        recomp_units: list[str] = []
+
+        def _count_scan(*args: object, **kwargs: object) -> object:
+            u_rel = kwargs.get("unit_rel")
+            if isinstance(u_rel, str):
+                scanned_units.append(u_rel)
+            return orig_scan(*args, **kwargs)  # type: ignore[arg-type]
+
+        def _count_recomp(
+            vault: VaultConfig,
+            br: object,
+            unit_rel: str,
+            *args: object,
+            **kwargs: object,
+        ) -> object:
+            recomp_units.append(unit_rel)
+            return orig_recomp(vault, br, unit_rel, *args, **kwargs)  # type: ignore[arg-type]
+
+        with (
+            mock.patch.dict(os.environ, {"PELAGO_TEST_NOW": str(int(t0))}),
+            mock.patch("pelago.reconcile.scan_unit_entries", side_effect=_count_scan),
+            mock.patch("pelago.reconcile._recompute_branch_unit_info", side_effect=_count_recomp),
+            mock.patch.object(
+                VaultStateDB,
+                "list_replica_manifest",
+                side_effect=AssertionError("list_replica_manifest must not be called"),
+            ),
+        ):
+            self.assertEqual(reconcile_vault("docs"), 0)
+        self.assertEqual(scanned_units, [])
+        self.assertEqual(recomp_units, [])
+
+        # Create new file inside Unit05 (updates Unit05 dir mtime_ns/ctime_ns) -> ONLY Unit05 is scanned and recomputed!
+        self._write_file(
+            self.disks_base / "disk01" / "docs" / "Unit05" / "g.txt",
+            b"added-05" * 4,
+            mtime_sec=t0 + 10,
+        )
+        scanned_units.clear()
+        recomp_units.clear()
+        with (
+            mock.patch.dict(os.environ, {"PELAGO_TEST_NOW": str(int(t0 + 10))}),
+            mock.patch("pelago.reconcile.scan_unit_entries", side_effect=_count_scan),
+            mock.patch("pelago.reconcile._recompute_branch_unit_info", side_effect=_count_recomp),
+        ):
+            self.assertEqual(reconcile_vault("docs"), 0)
+        self.assertTrue(all(u == "Unit05" for u in scanned_units))
+        self.assertGreaterEqual(len(scanned_units), 1)
+        self.assertEqual(set(recomp_units), {"Unit05"})
+        self.assertEqual(
+            (self.disks_base / "disk02" / "docs" / "Unit05" / "g.txt").read_bytes(),
+            b"added-05" * 4,
+        )
+
+        # Converge dir_cache for Unit05 on disk02, then verify --full-scan scans all 25 units
+        # while doing ZERO _recompute_branch_unit_info calls on unmodified units!
+        with mock.patch.dict(os.environ, {"PELAGO_TEST_NOW": str(int(t0 + 15))}):
+            self.assertEqual(reconcile_vault("docs"), 0)
+
+        scanned_units.clear()
+        recomp_units.clear()
+        with (
+            mock.patch.dict(os.environ, {"PELAGO_TEST_NOW": str(int(t0 + 20))}),
+            mock.patch("pelago.reconcile.scan_unit_entries", side_effect=_count_scan),
+            mock.patch("pelago.reconcile._recompute_branch_unit_info", side_effect=_count_recomp),
+        ):
+            self.assertEqual(run_rebalance_cli(["docs", "--full-scan"]), 0)
+        self.assertEqual(len(set(scanned_units)), 25)
+        self.assertEqual(recomp_units, [])
+
+        # Scaling / chunked-flush test (> 2000 units flushed without holding all plans)
+        for idx in range(25, 2100):
+            u_dir = self.disks_base / "disk01" / "docs" / f"Bulk{idx:04d}"
+            u_dir.mkdir(parents=True, exist_ok=True)
+            f_p = u_dir / "x.bin"
+            f_p.write_bytes(b"Z" * 16)
+            ns = int(t0 * 1_000_000_000)
+            os.utime(f_p, ns=(ns, ns))
+        with mock.patch.dict(os.environ, {"PELAGO_TEST_NOW": str(int(t0 + 30))}):
+            self.assertEqual(reconcile_vault("docs"), 0)
+        with VaultStateDB("docs", state_dir=get_state_dir(), readonly=True) as db:
+            self.assertEqual(len(db.list_manifest_unit_rels()), 2100)
+
+    def test_inline_blake2b_capture_staging_equalize_drain_and_migrate(self) -> None:
+        disks = (
+            self._make_disk("01", total_bytes=100_000),
+            self._make_disk("02", total_bytes=100_000),
+        )
+        nvme_dir = self.root / "nvme_inline"
+        nvme_dir.mkdir(parents=True, exist_ok=True)
+        (nvme_dir / ".pelago-test-df").write_text("50000 0\n", encoding="utf-8")
+        self._make_pool(
+            "main",
+            disks=disks,
+            staging=(StageSpec(path=str(nvme_dir), root_path=str(nvme_dir)),),
+        )
+        self._make_vault(
+            "media",
+            replication=1,
+            threshold_bytes=100,
+            hysteresis_bytes=20,
+            colocate=ColocateConfig(depth=1),
+            staging=StagingConfig(ttl_seconds=0, sync_delay_seconds=0),
+            integrity=IntegrityConfig(enabled=TriState.TRUE, verify_deadline_seconds=86400),
+        )
+        t0 = 1_700_000_000.0
+        staged = self._write_file(nvme_dir / "media" / "ShowA" / "ep1.bin", b"STAGED1" * 200, mtime_sec=t0 - 10)
+        exp_stage_b2 = compute_file_blake2b(staged)
+
+        # Fail if _run_integrity_pass has to re-hash already-inline-baselined files in Phase 1
+        with (
+            mock.patch.dict(os.environ, {"PELAGO_TEST_NOW": str(int(t0))}),
+            mock.patch(
+                "pelago.reconcile.compute_file_blake2b",
+                side_effect=AssertionError("Phase 1 should not re-hash inline-baselined file"),
+            ),
+        ):
+            self.assertEqual(reconcile_vault("media"), 0)
+
+        with VaultStateDB("media", state_dir=get_state_dir(), readonly=True) as db:
+            row = db.get_replica_manifest("ShowA", "ep1.bin")
+            self.assertIsNotNone(row)
+            assert row is not None
+            self.assertEqual(row.blake2b, exp_stage_b2)
+            self.assertAlmostEqual(row.verified_at, t0, places=2)
+            orig_disks = row.disks_csv
+
+        # Force equalize move onto the other disk and confirm inline BLAKE2b & disks_csv update
+        other_slot = "02" if orig_disks == "disk01" else "01"
+        keep_slot = "01" if other_slot == "02" else "02"
+        d1_fill = self._write_file(
+            self.disks_base / f"disk{keep_slot}" / "media" / "BigUnit" / "blob.bin",
+            b"B" * 4000,
+            mtime_sec=t0 + 5,
+        )
+        exp_big_b2 = compute_file_blake2b(d1_fill)
+        with mock.patch.dict(os.environ, {"PELAGO_TEST_NOW": str(int(t0 + 10))}):
+            self.assertEqual(reconcile_vault("media"), 0)
+
+        with VaultStateDB("media", state_dir=get_state_dir(), readonly=True) as db:
+            big_row = db.get_replica_manifest("BigUnit", "blob.bin")
+            self.assertIsNotNone(big_row)
+            assert big_row is not None
+            self.assertEqual(big_row.blake2b, exp_big_b2)
+            self.assertGreater(big_row.verified_at, 0.0)
+
+        # Drain disk01 -> remaining unit moves to disk02 keeping inline blake2b
+        cfg_pool = load_pool_config("main")
+        save_pool_config(
+            replace(
+                cfg_pool,
+                disks=tuple(
+                    replace(d, state=DiskState.DRAINED) if d.slot == "01" else d
+                    for d in cfg_pool.disks
+                ),
+            )
+        )
+        with mock.patch.dict(os.environ, {"PELAGO_TEST_NOW": str(int(t0 + 20))}):
+            self.assertEqual(reconcile_vault("media"), 0)
+        with VaultStateDB("media", state_dir=get_state_dir(), readonly=True) as db:
+            for u in ("ShowA", "BigUnit"):
+                umap = db.get_replica_manifest_for_unit(u)
+                for m_row in umap.values():
+                    self.assertEqual(m_row.disks, ("disk02",))
+                    self.assertTrue(bool(m_row.blake2b))
+
+        # Restore disk01 & verify migrate_vault inline BLAKE2b capture
+        save_pool_config(cfg_pool)
+        mig_src = self.root / "legacy_src"
+        m_file = self._write_file(mig_src / "Album" / "track1.flac", b"FLACDATA" * 50, mtime_sec=t0 + 30)
+        exp_mig_b2 = compute_file_blake2b(m_file)
+        v_cfg = load_vault_config("media")
+        with mock.patch.dict(os.environ, {"PELAGO_TEST_NOW": str(int(t0 + 30))}):
+            mrc, _ = migrate_vault(
+                v_cfg,
+                sources=(MigrationSource(path=str(mig_src), streams=1),),
+                skip_hooks=True,
+            )
+            self.assertEqual(mrc, 0)
+        with VaultStateDB("media", state_dir=get_state_dir(), readonly=True) as db:
+            mig_row = db.get_replica_manifest("Album", "track1.flac")
+            self.assertIsNotNone(mig_row)
+            assert mig_row is not None
+            self.assertEqual(mig_row.blake2b, exp_mig_b2)
+            self.assertGreater(mig_row.verified_at, 0.0)
+
+    def test_single_copy_manifest_sync_and_edit_vs_bitrot(self) -> None:
+        disks = (
+            self._make_disk("01", total_bytes=50_000),
+            self._make_disk("02", total_bytes=50_000),
+        )
+        self._make_pool("main", disks=disks)
+        self._make_vault(
+            "media",
+            replication=1,
+            colocate=ColocateConfig(depth=1),
+            integrity=IntegrityConfig(
+                enabled=TriState.TRUE,
+                verify_deadline_seconds=100,
+                verify_deadline_raw="100s",
+            ),
+        )
+        t0 = 1_700_000_000.0
+        fa = self._write_file(self.disks_base / "disk01" / "media" / "UnitA" / "a.bin", b"AAA" * 40, mtime_sec=t0)
+        fb = self._write_file(self.disks_base / "disk02" / "media" / "UnitB" / "b.bin", b"BBB" * 40, mtime_sec=t0)
+        fc = self._write_file(self.disks_base / "disk01" / "media" / "Trash" / "c.bin", b"CCC" * 40, mtime_sec=t0)
+
+        with mock.patch.dict(os.environ, {"PELAGO_TEST_NOW": str(int(t0))}):
+            self.assertEqual(reconcile_vault("media"), 0)
+
+        with VaultStateDB("media", state_dir=get_state_dir(), readonly=True) as db:
+            self.assertEqual(db.get_replica_manifest("UnitA", "a.bin").blake2b, compute_file_blake2b(fa))  # type: ignore[union-attr]
+            self.assertEqual(db.get_replica_manifest("UnitB", "b.bin").blake2b, compute_file_blake2b(fb))  # type: ignore[union-attr]
+            self.assertEqual(db.count_open_conflicts(), 0)
+
+        # Delete Trash/c.bin -> removed cleanly from replica_manifest
+        fc.unlink()
+        (self.disks_base / "disk01" / "media" / "Trash").rmdir()
+        with mock.patch.dict(os.environ, {"PELAGO_TEST_NOW": str(int(t0 + 10))}):
+            self.assertEqual(reconcile_vault("media"), 0)
+        with VaultStateDB("media", state_dir=get_state_dir(), readonly=True) as db:
+            self.assertIsNone(db.get_replica_manifest("Trash", "c.bin"))
+
+        # Advance past deadline * 0.8:
+        # 1) Legitimate edit on a.bin (mtime changed) -> silent re-baseline (ZERO conflicts!)
+        # 2) Silent bit-rot on b.bin (same size + mtime_ns!) -> untouched on disk + open scrub-corrupt conflict!
+        self._write_file(fa, b"AAA_EDITED" * 12, mtime_sec=t0 + 85)
+        fb_st = fb.stat()
+        fb.write_bytes(b"X" + (b"B" * (fb_st.st_size - 1)))
+        os.utime(fb, ns=(fb_st.st_atime_ns, fb_st.st_mtime_ns))
+
+        with mock.patch.dict(os.environ, {"PELAGO_TEST_NOW": str(int(t0 + 90))}):
+            self.assertEqual(reconcile_vault("media"), 0)
+
+        self.assertEqual(fb.read_bytes()[:1], b"X")  # left untouched for single-copy
+        with VaultStateDB("media", state_dir=get_state_dir(), readonly=True) as db:
+            row_a = db.get_replica_manifest("UnitA", "a.bin")
+            assert row_a is not None
+            self.assertEqual(row_a.blake2b, compute_file_blake2b(fa))
+            confs = db.list_replica_conflicts(status="open")
+            self.assertEqual(len(confs), 1)
+            self.assertEqual(confs[0].reason, "scrub-corrupt")
+            self.assertEqual(confs[0].archive_rel, "")
+            self.assertIn("single-copy bit-rot", confs[0].note)
+
+    def test_integrity_pass_decoupled_pacing_oversized_budget_alerts_and_heal(self) -> None:
+        disks = (
+            self._make_disk("01", total_bytes=200_000),
+            self._make_disk("02", total_bytes=200_000),
+        )
+        self._make_pool("main", disks=disks)
+        self._make_vault(
+            "docs",
+            replication=2,
+            colocate=ColocateConfig(depth=1),
+            integrity=IntegrityConfig(
+                enabled=TriState.TRUE,
+                verify_deadline_seconds=100,
+                verify_deadline_raw="100s",
+                budget_seconds=30,
+                budget_bytes=0,
+                budget_bytes_raw="0",
+                auto_repair=True,
+                io_yield_busy=True,
+            ),
+        )
+        t0 = 1_700_000_000.0
+        big = self._write_file(self.disks_base / "disk01" / "docs" / "U_big" / "big.bin", b"H" * 8000, mtime_sec=t0)
+        small = self._write_file(self.disks_base / "disk01" / "docs" / "U_small" / "small.bin", b"S" * 500, mtime_sec=t0)
+
+        # Verify pool_lock is released BEFORE _run_integrity_pass and _run_integrity_pass skips non-eligible modes
+        orig_integrity = pelago_reconcile._run_integrity_pass
+        pass_calls: list[tuple[str, bool, bool]] = []
+
+        def _spy_integrity(
+            v: VaultConfig,
+            snap: object,
+            b: object,
+            db: VaultStateDB | None,
+            lgr: object,
+        ) -> None:
+            p_locked = FileLock(pool_lock_path("main"), blocking=False)
+            p_acquired = False
+            try:
+                p_locked.acquire()
+                p_acquired = True
+            except BlockingIOError:
+                p_acquired = False
+            finally:
+                if p_acquired:
+                    p_locked.release()
+            v_locked = FileLock(vault_lock_path(v.name), blocking=False)
+            v_acquired = False
+            try:
+                v_locked.acquire()
+                v_acquired = True
+            except BlockingIOError:
+                v_acquired = False
+            finally:
+                if v_acquired:
+                    v_locked.release()
+            pass_calls.append((v.name, p_acquired, not v_acquired))
+            orig_integrity(v, snap, b, db, lgr)  # type: ignore[arg-type]
+
+        with (
+            mock.patch.dict(os.environ, {"PELAGO_TEST_NOW": str(int(t0))}),
+            mock.patch("pelago.reconcile._run_integrity_pass", side_effect=_spy_integrity),
+            mock.patch("pelago.reconcile.set_io_priority_idle", return_value=True) as mock_ioprio,
+            mock.patch(
+                "pelago.reconcile.make_disk_busy_yield_cb",
+                wraps=pelago_reconcile.make_disk_busy_yield_cb,
+            ) as mock_yield,
+        ):
+            # Skipped on plan/simulate/sync-dirs/mirrors-only
+            self.assertEqual(reconcile_pool("main", plan_only=True), 0)
+            self.assertEqual(reconcile_pool("main", simulate=True), 0)
+            self.assertEqual(reconcile_vault("docs", sync_dirs_only=True), 0)
+            self.assertEqual(reconcile_vault("docs", mirrors_only=True), 0)
+            self.assertEqual(pass_calls, [])
+
+            # Run full pool pass: must call _run_integrity_pass with pool_lock=FREE, vault_lock=HELD
+            # Inline BLAKE2b capture already baselined copied files, so zero extra Phase 1 hashes needed!
+            self.assertEqual(reconcile_pool("main"), 0)
+            self.assertEqual(pass_calls, [("docs", True, True)])
+            self.assertGreaterEqual(mock_ioprio.call_count, 1)
+            self.assertEqual(mock_yield.call_count, 0)
+
+        # Test oversized single-file carry-over credit:
+        # Mark big.bin old enough for 0.8 * deadline overdue (>= 80s), small.bin only 40s old,
+        # and initialize small positive credit (500B). Verifying 8000B big.bin deducts 8000B -> credit < 0!
+        with VaultStateDB("docs", state_dir=get_state_dir(), readonly=False) as db:
+            mb = db.get_replica_manifest("U_big", "big.bin")
+            ms = db.get_replica_manifest("U_small", "small.bin")
+            assert mb is not None and ms is not None
+            db.upsert_replica_manifest_batch(
+                [
+                    replace(mb, verified_at=t0 - 85),
+                    replace(ms, verified_at=t0 - 40),
+                ]
+            )
+            db.set_integrity_pacing_state({"last_ts": str(t0), "credit_bytes": "500"})
+
+        with (
+            mock.patch.dict(os.environ, {"PELAGO_TEST_NOW": str(int(t0))}),
+            mock.patch(
+                "pelago.reconcile.make_disk_busy_yield_cb",
+                wraps=pelago_reconcile.make_disk_busy_yield_cb,
+            ) as mock_yield_p2,
+        ):
+            self.assertEqual(reconcile_vault("docs"), 0)
+            self.assertGreaterEqual(mock_yield_p2.call_count, 1)
+        with VaultStateDB("docs", state_dir=get_state_dir(), readonly=True) as db:
+            pacing = db.get_integrity_pacing_state()
+            self.assertLess(int(pacing["credit_bytes"]), 0)
+            ms_after = db.get_replica_manifest("U_small", "small.bin")
+            assert ms_after is not None
+            # small.bin must wait until debt is repaid rather than resetting credit
+            self.assertEqual(ms_after.verified_at, t0 - 40)
+
+        # Test 3 consecutive budget-stopped passes -> [INTEGRITY-BUDGET] & [INTEGRITY-OVERDUE], then clear!
+        cfg_docs = load_vault_config("docs")
+        save_vault_config(
+            replace(
+                cfg_docs,
+                integrity=replace(
+                    cfg_docs.integrity,
+                    verify_deadline_seconds=100,
+                    verify_deadline_raw="100s",
+                    budget_bytes=100,
+                    budget_bytes_raw="100",
+                ),
+            )
+        )
+        with VaultStateDB("docs", state_dir=get_state_dir(), readonly=False) as db:
+            mb = db.get_replica_manifest("U_big", "big.bin")
+            ms = db.get_replica_manifest("U_small", "small.bin")
+            assert mb is not None and ms is not None
+            db.upsert_replica_manifest_batch(
+                [
+                    replace(mb, verified_at=t0),
+                    replace(ms, verified_at=t0),
+                ]
+            )
+            db.set_integrity_pacing_state({"last_ts": str(t0 + 100), "credit_bytes": "10000"})
+
+        # Advance >= 120s past verified_at so both files are overdue (> 100s), budget_bytes=100 stops after 1st file!
+        for step in (1, 2, 3):
+            with VaultStateDB("docs", state_dir=get_state_dir(), readonly=False) as db:
+                mb = db.get_replica_manifest("U_big", "big.bin")
+                ms = db.get_replica_manifest("U_small", "small.bin")
+                assert mb is not None and ms is not None
+                db.upsert_replica_manifest_batch(
+                    [
+                        replace(mb, verified_at=t0),
+                        replace(ms, verified_at=t0),
+                    ]
+                )
+            with mock.patch.dict(os.environ, {"PELAGO_TEST_NOW": str(int(t0 + 120 + step))}):
+                self.assertEqual(reconcile_vault("docs"), 0)
+
+        # Surface [INTEGRITY-OVERDUE] & [INTEGRITY-BUDGET] in --plan --json and human plan
+        buf_plan_j = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"PELAGO_TEST_NOW": str(int(t0 + 123))}),
+            contextlib.redirect_stdout(buf_plan_j),
+        ):
+            self.assertEqual(reconcile_vault("docs", plan_only=True, json_output=True), 0)
+        pjson = json.loads(buf_plan_j.getvalue())
+        self.assertTrue(pjson["integrity"]["budget_deficit"])
+        self.assertEqual(pjson["integrity"]["budget_deficit_streak"], 3)
+        self.assertGreater(pjson["integrity"]["overdue_files"], 0)
+        self.assertTrue(any("[INTEGRITY-BUDGET]" in w for w in pjson["warnings"]))
+        self.assertTrue(any("[INTEGRITY-OVERDUE]" in w for w in pjson["warnings"]))
+
+        buf_plan_h = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"PELAGO_TEST_NOW": str(int(t0 + 123))}),
+            contextlib.redirect_stdout(buf_plan_h),
+        ):
+            self.assertEqual(reconcile_vault("docs", plan_only=True), 0)
+        ptext = buf_plan_h.getvalue()
+        self.assertIn("[INTEGRITY-BUDGET]", ptext)
+        self.assertIn("[INTEGRITY-OVERDUE]", ptext)
+
+        # Raise budget_bytes=0 -> catches up cleanly and clears deficit + overdue!
+        save_vault_config(
+            replace(
+                cfg_docs,
+                integrity=replace(
+                    cfg_docs.integrity,
+                    verify_deadline_seconds=100,
+                    verify_deadline_raw="100s",
+                    budget_bytes=0,
+                    budget_bytes_raw="0",
+                ),
+            )
+        )
+        with mock.patch.dict(os.environ, {"PELAGO_TEST_NOW": str(int(t0 + 125))}):
+            self.assertEqual(reconcile_vault("docs"), 0)
+        with VaultStateDB("docs", state_dir=get_state_dir(), readonly=True) as db:
+            summ = db.get_integrity_metrics(now_ts=t0 + 125, verify_deadline_seconds=100)
+            self.assertFalse(summ.budget_deficit)
+            self.assertEqual(summ.budget_deficit_streak, 0)
+            self.assertEqual(summ.overdue_files, 0)
+
+        # Test replication=2 auto_repair=False vs auto_repair=True discard-corrupt heal
+        d2_small = self.disks_base / "disk02" / "docs" / "U_small" / "small.bin"
+        d2_st = d2_small.stat()
+        d2_small.write_bytes(b"X" * 500)
+        os.utime(d2_small, ns=(d2_st.st_atime_ns, d2_st.st_mtime_ns))
+
+        save_vault_config(
+            replace(
+                cfg_docs,
+                integrity=replace(
+                    cfg_docs.integrity,
+                    verify_deadline_seconds=100,
+                    verify_deadline_raw="100s",
+                    auto_repair=False,
+                ),
+            )
+        )
+        with mock.patch.dict(os.environ, {"PELAGO_TEST_NOW": str(int(t0 + 230))}):
+            self.assertEqual(reconcile_vault("docs"), 0)
+        self.assertEqual(d2_small.read_bytes()[:1], b"X")  # left untouched when auto_repair=False
+        self.assertFalse((self.disks_base / "disk02" / "docs" / CONFLICT_DIR_NAME).exists())
+        with VaultStateDB("docs", state_dir=get_state_dir(), readonly=False) as db:
+            confs = db.list_replica_conflicts(status="open")
+            self.assertEqual(len(confs), 1)
+            self.assertEqual(confs[0].reason, "scrub-corrupt")
+            db.update_conflict_status(confs[0].conflict_id, "dismissed")
+
+        # Now auto_repair=True -> atomically overwrites from disk01, discards corrupt bytes, NO .pelago-conflicts/!
+        save_vault_config(
+            replace(
+                cfg_docs,
+                integrity=replace(
+                    cfg_docs.integrity,
+                    verify_deadline_seconds=100,
+                    verify_deadline_raw="100s",
+                    auto_repair=True,
+                ),
+            )
+        )
+        with mock.patch.dict(os.environ, {"PELAGO_TEST_NOW": str(int(t0 + 240))}):
+            self.assertEqual(reconcile_vault("docs"), 0)
+        self.assertEqual(d2_small.read_bytes(), small.read_bytes())
+        self.assertFalse((self.disks_base / "disk01" / "docs" / CONFLICT_DIR_NAME).exists())
+        self.assertFalse((self.disks_base / "disk02" / "docs" / CONFLICT_DIR_NAME).exists())
+        with VaultStateDB("docs", state_dir=get_state_dir(), readonly=True) as db:
+            confs = db.list_replica_conflicts(status="open")
+            self.assertEqual(len(confs), 1)
+            self.assertEqual(confs[0].reason, "scrub-corrupt")
+            self.assertEqual(confs[0].archive_rel, "")
+            self.assertEqual(confs[0].archive_disks, ())
+            self.assertEqual(confs[0].note, "auto-healed from disk01; corrupt copy discarded")
+        self.assertEqual(big.read_bytes(), b"H" * 8000)
+
+    def test_streaming_scrub_single_copy_and_all_skips_disabled(self) -> None:
+        disks = (
+            self._make_disk("01", total_bytes=100_000),
+            self._make_disk("02", total_bytes=100_000),
+        )
+        self._make_pool("main", disks=disks)
+        self._make_vault(
+            "docs",
+            replication=2,
+            colocate=ColocateConfig(depth=1),
+            integrity=IntegrityConfig(enabled=TriState.AUTO),
+        )
+        self._make_vault(
+            "media",
+            replication=1,
+            colocate=ColocateConfig(depth=1),
+            integrity=IntegrityConfig(enabled=TriState.AUTO),
+        )
+        self._make_vault(
+            "plots",
+            replication=-1,
+            colocate=ColocateConfig(depth=0),
+            integrity=IntegrityConfig(enabled=TriState.FALSE),
+        )
+        t0 = 1_700_000_000.0
+        self._write_file(self.disks_base / "disk01" / "docs" / "D1" / "a.txt", b"DOCS_A" * 10, mtime_sec=t0)
+        m1 = self._write_file(self.disks_base / "disk01" / "media" / "M1" / "v.mkv", b"MEDIA_V" * 10, mtime_sec=t0)
+        self._write_file(self.disks_base / "disk01" / "plots" / "p1.plot", b"PLOT_P" * 10, mtime_sec=t0)
+
+        self.assertEqual(reconcile_pool("main"), 0)
+
+        # Streaming scrub must never load all manifest rows via list_replica_manifest()
+        buf_all = io.StringIO()
+        with (
+            mock.patch.object(
+                VaultStateDB,
+                "list_replica_manifest",
+                side_effect=AssertionError("scrub must stream unit-by-unit"),
+            ),
+            mock.patch("pelago.reconcile.set_io_priority_idle", return_value=True) as mock_ioprio,
+            contextlib.redirect_stdout(buf_all),
+        ):
+            self.assertEqual(run_scrub_cli(["--all", "--json"]), 0)
+
+        self.assertGreaterEqual(mock_ioprio.call_count, 2)
+        all_payload = json.loads(buf_all.getvalue())
+        scrubbed_vaults = {r["vault"] for r in all_payload["vaults"]}
+        self.assertEqual(scrubbed_vaults, {"docs", "media"})
+        self.assertNotIn("plots", scrubbed_vaults)
+
+        # Corrupt replication=1 file -> detected cleanly by scrub_vault("media") with exit 2
+        m1_st = m1.stat()
+        m1.write_bytes(b"X" + m1.read_bytes()[1:])
+        os.utime(m1, ns=(m1_st.st_atime_ns, m1_st.st_mtime_ns))
+        self.assertEqual(run_scrub_cli(["media", "--json"]), 2)
+
+    def test_corrupt_db_pool_isolation_and_plan_surface(self) -> None:
+        disks = (
+            self._make_disk("01", total_bytes=100_000),
+            self._make_disk("02", total_bytes=100_000),
+        )
+        self._make_pool("main", disks=disks)
+        self._make_vault("images", replication=2, colocate=ColocateConfig(depth=1))
+        self._make_vault("media", replication=1, colocate=ColocateConfig(depth=1), threshold_bytes=50)
+        self._make_vault("plots", replication=-1, colocate=ColocateConfig(depth=0))
+
+        t0 = 1_700_000_000.0
+        self._write_file(self.disks_base / "disk01" / "images" / "Album" / "pic.jpg", b"IMG", mtime_sec=t0)
+        self._write_file(self.disks_base / "disk01" / "media" / "MovieA" / "a.mkv", b"M" * 4000, mtime_sec=t0)
+        self._write_file(self.disks_base / "disk01" / "plots" / "p1.plot", b"P" * 100, mtime_sec=t0)
+
+        # Corrupt images.db (0-byte first, then B-tree page corruption)
+        img_db = self.state_dir / "vaults" / "images.db"
+        img_db.parent.mkdir(parents=True, exist_ok=True)
+        img_db.write_bytes(b"")  # 0-byte corrupt DB
+
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            rc = reconcile_pool("main")
+        self.assertEqual(rc, 1)
+        self.assertIn("[DB-ERROR]", err_buf.getvalue())
+        self.assertIn("pelago db repair images", err_buf.getvalue())
+        # Sibling media STILL reconciled despite corrupt images DB!
+        self.assertTrue((self.disks_base / "disk02" / "media" / "MovieA" / "a.mkv").is_file())
+        # images was skipped cleanly
+        self.assertFalse((self.disks_base / "disk02" / "images" / "Album" / "pic.jpg").exists())
+        self.assertIn("[DB-ERROR]", (self.log_dir / "images.log").read_text(encoding="utf-8"))
+
+        # Now test real B-tree page corruption on images.db + --plan --json and human output
+        with VaultStateDB("images", state_dir=get_state_dir(), readonly=False):
+            pass
+        raw = bytearray(img_db.read_bytes())
+        for off in range(min(len(raw), 64)):
+            raw[off] = 0xFF
+        img_db.write_bytes(bytes(raw))
+
+        err_buf2 = io.StringIO()
+        with contextlib.redirect_stderr(err_buf2):
+            self.assertEqual(reconcile_vault("images"), 1)
+        self.assertIn("[DB-ERROR]", err_buf2.getvalue())
+
+        plan_j_buf = io.StringIO()
+        with contextlib.redirect_stdout(plan_j_buf):
+            self.assertEqual(reconcile_pool("main", plan_only=True, json_output=True), 0)
+        plan_payload = json.loads(plan_j_buf.getvalue())
+        img_plan = next(v for v in plan_payload["vaults"] if v["vault"] == "images")
+        self.assertEqual(img_plan["db_health"]["status"], "corrupt")
+        self.assertTrue(any("[DB-ERROR]" in w for w in img_plan["warnings"]))
+
+        plan_t_buf = io.StringIO()
+        with contextlib.redirect_stdout(plan_t_buf):
+            self.assertEqual(reconcile_pool("main", plan_only=True), 0)
+        self.assertIn("[DB-ERROR]", plan_t_buf.getvalue())
+
+    def test_phase1_unbaselined_mismatch_majority_and_tie(self) -> None:
+        disks = (
+            self._make_disk("01", total_bytes=50_000),
+            self._make_disk("02", total_bytes=50_000),
+            self._make_disk("03", total_bytes=50_000),
+        )
+        self._make_pool("main", disks=disks)
+        self._make_vault(
+            "docs3",
+            replication=3,
+            colocate=ColocateConfig(depth=1),
+            integrity=IntegrityConfig(enabled=TriState.TRUE, verify_deadline_seconds=86400),
+        )
+        t0 = 1_700_000_000.0
+        f1 = self._write_file(self.disks_base / "disk01" / "docs3" / "Maj" / "m.bin", b"GOOD_MAJ", mtime_sec=t0)
+        self._write_file(self.disks_base / "disk02" / "docs3" / "Maj" / "m.bin", b"GOOD_MAJ", mtime_sec=t0)
+        self._write_file(self.disks_base / "disk03" / "docs3" / "Maj" / "m.bin", b"BAD_MIN_", mtime_sec=t0)
+
+        with VaultStateDB("docs3", state_dir=get_state_dir(), readonly=False) as db:
+            db.upsert_replica_manifest_batch(
+                [
+                    ReplicaManifestEntry(
+                        unit_rel="Maj",
+                        file_rel="m.bin",
+                        entry_type="file",
+                        size_bytes=8,
+                        mtime_ns=f1.stat().st_mtime_ns,
+                        blake2b="",
+                        symlink_target="",
+                        disks_csv="disk01,disk02,disk03",
+                        synced_at=t0,
+                    ),
+                ]
+            )
+        self.assertEqual(reconcile_vault("docs3"), 0)
+        with VaultStateDB("docs3", state_dir=get_state_dir(), readonly=True) as db:
+            maj_row = db.get_replica_manifest("Maj", "m.bin")
+            assert maj_row is not None
+            self.assertEqual(maj_row.blake2b, compute_file_blake2b(f1))
+            mm = [c for c in db.list_replica_conflicts(status="open") if c.reason == "scrub-mismatch"]
+            self.assertEqual(len(mm), 1)
+            self.assertEqual(mm[0].loser_disk, "disk03")
+            self.assertEqual(mm[0].archive_rel, "")
+
+        # Now verify 2-replica unbaselined tie stays unbaselined and records scrub-mismatch
+        self._make_vault(
+            "docs2",
+            replication=2,
+            colocate=ColocateConfig(depth=1),
+            integrity=IntegrityConfig(enabled=TriState.TRUE, verify_deadline_seconds=86400),
+        )
+        self._write_file(self.disks_base / "disk01" / "docs2" / "Tie2" / "t.bin", b"TIE_AAAA", mtime_sec=t0)
+        self._write_file(self.disks_base / "disk02" / "docs2" / "Tie2" / "t.bin", b"TIE_BBBB", mtime_sec=t0)
+        # Reconcile populates unbaselined row because same size+mtime, then Phase 1 hashes and sees 1v1 tie!
+        self.assertEqual(reconcile_vault("docs2"), 0)
+        with VaultStateDB("docs2", state_dir=get_state_dir(), readonly=True) as db:
+            tie_row = db.get_replica_manifest("Tie2", "t.bin")
+            assert tie_row is not None
+            self.assertEqual(tie_row.blake2b, "")
+            mm2 = [c for c in db.list_replica_conflicts(status="open") if c.reason == "scrub-mismatch"]
+            self.assertEqual(len(mm2), 1)
 
 
 if __name__ == "__main__":

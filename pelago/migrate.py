@@ -8,6 +8,7 @@ import os
 import pwd
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -50,7 +51,13 @@ from pelago.planner import (
     resolve_pool_roles,
     resolve_vault_role,
 )
-from pelago.reconcile import _execute_never_clobber_job, _make_conflict_recorder
+from pelago.reconcile import (
+    _emit_db_corruption_error,
+    _execute_never_clobber_job,
+    _make_conflict_recorder,
+    _open_checked_vault_db,
+    _record_unit_transfer_manifest,
+)
 from pelago.scanner import (
     branch_disk_name,
     branch_unit_exists,
@@ -753,17 +760,15 @@ def _prepare_migrate_user_paths(
     except OSError:
         pass
 
-    with VaultStateDB(
-        vault.name,
-        state_dir=get_state_dir(),
-        readonly=False,
-        vault_user=vault.user,
-    ) as db:
-        for suffix in ("", "-journal"):
-            p = Path(f"{db.db_path}{suffix}")
-            if p.exists():
-                with suppress(OSError):
-                    os.chown(p, uid, gid)
+    try:
+        with _open_checked_vault_db(vault, readonly=False, run_quick_check=True) as db:
+            for suffix in ("", "-journal"):
+                p = Path(f"{db.db_path}{suffix}")
+                if p.exists():
+                    with suppress(OSError):
+                        os.chown(p, uid, gid)
+    except sqlite3.DatabaseError as exc:
+        _emit_db_corruption_error(vault.name, exc, backend=backend)
 
 
 def migrate_vault(
@@ -925,12 +930,12 @@ def migrate_vault(
         sim_snapshot = snapshot.clone()
         db: VaultStateDB | None = None
         if not eff_sim:
-            db = VaultStateDB(
-                vault.name,
-                state_dir=get_state_dir(),
-                readonly=False,
-                vault_user=vault.user,
-            )
+            try:
+                db = _open_checked_vault_db(vault, readonly=False, run_quick_check=True)
+            except sqlite3.DatabaseError as exc:
+                _emit_db_corruption_error(vault.name, exc, backend=eff_backend)
+                logger.log(f"[MIGRATE] Database integrity error: {exc}", error=True)
+                return 1, {"vault": vault.name, "status": "error", "error": str(exc)}
 
         total_streams = sum(max(1, q.source.streams) for q in source_queues)
         max_workers = max(1, min(total_streams, max(len(rw_branches), total_streams), 32))
@@ -962,6 +967,7 @@ def migrate_vault(
         )
 
         job_meta: dict[str, tuple[_SourceQueueState, int, UnitInfo, BranchInfo]] = {}
+        copied_files_out: dict[str, tuple[tuple[str, int, int, str], ...]] = {}
         active_ids: set[str] = set()
         progress_lock = threading.Lock()
         last_progress_ts: dict[str, float] = {}
@@ -1080,6 +1086,7 @@ def migrate_vault(
 
         def _on_complete(res: TransferResult) -> list[TransferJob]:
             meta = job_meta.pop(res.job.job_id, None)
+            copied_files = copied_files_out.pop(res.job.job_id, ())
             if meta is None:
                 return []
             q, slot, unit, dst_br = meta
@@ -1092,6 +1099,16 @@ def migrate_vault(
             if res.success:
                 if need_chown:
                     _chown_tree_to_vault(res.job.dst_path, drop_uid, drop_gid)
+                if vault.integrity_active and not eff_sim and db is not None and copied_files:
+                    _record_unit_transfer_manifest(
+                        db,
+                        unit_rel=unit.rel_path,
+                        copied_files=copied_files,
+                        src_disk_name="",
+                        dst_disk_name=dst_br.disk_name,
+                        src_removed=False,
+                        now_ts=float(eff_backend.now()),
+                    )
                 q.copied_units += 1
                 q.copied_bytes += res.bytes_copied
                 logger.log(
@@ -1135,6 +1152,7 @@ def migrate_vault(
                 progress_cb=lambda done, total: _on_progress(job, done, total),
                 conflict_recorder=conflict_recorder,
                 branch_subdir=vault.branch_subdir,
+                copied_files_out=copied_files_out,
             )
 
         initial_jobs: list[TransferJob] = []
