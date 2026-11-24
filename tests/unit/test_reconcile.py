@@ -429,6 +429,14 @@ class TestRecoveryConsolidationReplicationAndReap(_ReconcileTestBase):
         self.assertFalse(dup_old.exists())
         self.assertTrue(dup_new.exists())
         self.assertEqual(dup_new.read_bytes(), b"new_data")
+        with VaultStateDB("media", state_dir=get_state_dir(), readonly=True) as db:
+            confs = db.list_replica_conflicts(unit_rel="dup.mkv")
+            self.assertEqual(len(confs), 1)
+            self.assertEqual(confs[0].reason, "content-conflict")
+            self.assertEqual(confs[0].winner_disk, "disk02")
+            self.assertEqual(confs[0].loser_disk, "disk01")
+            arch_p = self.disks_base / "disk01" / "media" / confs[0].archive_rel
+            self.assertEqual(arch_p.read_bytes(), b"old")
 
     def test_split_unit_consolidation(self) -> None:
         disks = (
@@ -2447,6 +2455,335 @@ class TestScrubAndNeverClobber(_ReconcileTestBase):
         st_payload = json.loads(out_status_json.getvalue())
         self.assertEqual(st_payload["open_conflicts"], expected_open)
         self.assertEqual(st_payload["plan"]["open_conflicts"], expected_open)
+
+
+class TestSingleCopyCrashRecoveryHardening(_ReconcileTestBase):
+    """Tests for replication <= 1 crash-recovery deduplication and conflict safety."""
+
+    def test_crash_recovery_single_copy_identical_dedup_across_replication_modes(self) -> None:
+        now_s = 1_700_000_000.0
+        for idx, rep in enumerate((-1, 0, 1)):
+            vname = f"sc_ident_{idx}"
+            pool_name = f"p_ident_{idx}"
+            disks = (
+                self._make_disk(f"0{idx * 2 + 1}", total_bytes=100_000, base_used=20_000),
+                self._make_disk(f"0{idx * 2 + 2}", total_bytes=100_000, base_used=0),
+            )
+            self._make_pool(pool_name, disks=disks)
+            self._make_vault(
+                vname,
+                pool=pool_name,
+                replication=rep,
+                colocate=ColocateConfig(depth=0),
+                threshold_bytes=90_000,
+                min_free_bytes=100,
+            )
+            vcfg = load_vault_config(vname)
+            b1 = self.disks_base / f"disk0{idx * 2 + 1}" / vname
+            b2 = self.disks_base / f"disk0{idx * 2 + 2}" / vname
+
+            # Equal mtime + identical content -> freer disk (disk02) wins
+            f1 = self._write_file(b1 / "same.plot", b"IDENTICAL" * 50, mtime_sec=now_s - 100)
+            f2 = self._write_file(b2 / "same.plot", b"IDENTICAL" * 50, mtime_sec=now_s - 100)
+
+            # Strictly newer mtime on fuller disk01 -> disk01 wins
+            n1 = self._write_file(b1 / "newer_d1.plot", b"SAME_NEW" * 20, mtime_sec=now_s - 20)
+            n2 = self._write_file(b2 / "newer_d1.plot", b"SAME_NEW" * 20, mtime_sec=now_s - 80)
+
+            # Simulate mode must leave all files untouched and record 0 conflicts
+            with mock.patch.dict(os.environ, {"PELAGO_TEST_NOW": str(int(now_s))}):
+                self.assertEqual(reconcile_vault(vname, simulate=True), 0)
+            self.assertTrue(f1.is_file() and f2.is_file())
+            self.assertTrue(n1.is_file() and n2.is_file())
+
+            with mock.patch.dict(os.environ, {"PELAGO_TEST_NOW": str(int(now_s))}):
+                self.assertEqual(reconcile_vault(vname), 0)
+
+            self.assertFalse(os.path.lexists(f1))
+            self.assertTrue(f2.is_file())
+            self.assertTrue(n1.is_file())
+            self.assertFalse(os.path.lexists(n2))
+            self.assertFalse((b1 / CONFLICT_DIR_NAME).exists())
+            self.assertFalse((b2 / CONFLICT_DIR_NAME).exists())
+            with VaultStateDB(vname, state_dir=get_state_dir(), readonly=True) as db:
+                self.assertEqual(db.count_open_conflicts(), 0)
+
+            # Identical symlink deduplication & virtual-only simulate check in _run_crash_recovery
+            if rep == -1:
+                from pelago.models import UnitInfo
+                from pelago.reconcile import (
+                    _run_crash_recovery,
+                    _SimCounters,
+                    _VaultLogger,
+                )
+                from pelago.scanner import scan_pool_snapshot
+                from pelago.sys_ops import SimulateOverlayBackend
+
+                l1 = b1 / "same.link"
+                l2 = b2 / "same.link"
+                os.symlink("target/sub.bin", l1)
+                os.symlink("target/sub.bin", l2)
+                ns_t = int((now_s - 100) * 1e9)
+                os.utime(l1, ns=(ns_t, ns_t), follow_symlinks=False)
+                os.utime(l2, ns=(ns_t, ns_t), follow_symlinks=False)
+                snap_lnk = scan_pool_snapshot(vcfg.pool_config, vaults=[vcfg], backend=get_backend())  # type: ignore[arg-type]
+                snap_lnk.branch_units[(vname, str(b1))]["same.link"] = UnitInfo(
+                    unit_type="file",
+                    rel_path="same.link",
+                    size_bytes=0,
+                    max_mtime_ns=ns_t,
+                    branch_path=str(b1),
+                    disk_name=f"disk0{idx * 2 + 1}",
+                )
+                snap_lnk.branch_units[(vname, str(b2))]["same.link"] = UnitInfo(
+                    unit_type="file",
+                    rel_path="same.link",
+                    size_bytes=0,
+                    max_mtime_ns=ns_t,
+                    branch_path=str(b2),
+                    disk_name=f"disk0{idx * 2 + 2}",
+                )
+                rec_logger = _VaultLogger(
+                    vcfg, get_backend(), None, simulate=False, quiet_stdout=True
+                )
+                with VaultStateDB(vname, state_dir=get_state_dir()) as db_rw:
+                    _run_crash_recovery(
+                        vcfg,
+                        snap_lnk,
+                        get_backend(),
+                        db_rw,
+                        rec_logger,
+                        _SimCounters(),
+                        simulate=False,
+                    )
+                self.assertFalse(os.path.lexists(l1))
+                self.assertTrue(l2.is_symlink())
+                self.assertFalse((b1 / CONFLICT_DIR_NAME).exists())
+
+                virt = b1 / "virt_only.plot"
+                self._write_file(b2 / "virt_only.plot", b"V" * 100, mtime_sec=now_s - 50)
+                sim_be = SimulateOverlayBackend(get_backend())
+                sim_be.simulate_copy(b2 / "virt_only.plot", virt, 100, dst_root=str(b1.parent))
+                snap = scan_pool_snapshot(
+                    vcfg.pool_config,  # type: ignore[arg-type]
+                    vaults=[vcfg],
+                    backend=sim_be,
+                )
+                sim_counters = _SimCounters()
+                sim_logger = _VaultLogger(
+                    vcfg, sim_be, None, simulate=True, quiet_stdout=True
+                )
+                _run_crash_recovery(
+                    vcfg,
+                    snap,
+                    sim_be,
+                    None,
+                    sim_logger,
+                    sim_counters,
+                    simulate=True,
+                )
+                self.assertGreaterEqual(sim_counters.delete_count, 1)
+
+    def test_crash_recovery_single_copy_conflicts_and_error_safety(self) -> None:
+        now_s = 1_700_000_000.0
+        disks = (
+            self._make_disk("01", total_bytes=100_000, base_used=20_000),
+            self._make_disk("02", total_bytes=100_000, base_used=0),
+        )
+        self._make_pool("main", disks=disks)
+        self._make_vault(
+            "plots",
+            replication=-1,
+            colocate=ColocateConfig(depth=0),
+            threshold_bytes=90_000,
+            min_free_bytes=100,
+        )
+        b1 = self.disks_base / "disk01" / "plots"
+        b2 = self.disks_base / "disk02" / "plots"
+
+        # 1) Same size, equal mtime, different BLAKE2b -> disk01 wins (lexicographical tie-break)
+        s1 = self._write_file(b1 / "same_sz.plot", b"AAAA", mtime_sec=now_s - 50)
+        s2 = self._write_file(b2 / "same_sz.plot", b"BBBB", mtime_sec=now_s - 50)
+        s1_hash = compute_file_blake2b(s1)
+        s2_hash = compute_file_blake2b(s2)
+
+        # 2) Different size & equal mtime -> larger size wins (disk02)
+        big1 = self._write_file(b1 / "diff_sz.plot", b"SMALL", mtime_sec=now_s - 50)
+        big2 = self._write_file(b2 / "diff_sz.plot", b"MUCH_LARGER_DATA", mtime_sec=now_s - 50)
+        big1_hash = compute_file_blake2b(big1)
+        big2_hash = compute_file_blake2b(big2)
+
+        # Simulate mode must NOT write archives or DB conflicts
+        with mock.patch.dict(os.environ, {"PELAGO_TEST_NOW": str(int(now_s))}):
+            self.assertEqual(reconcile_vault("plots", simulate=True), 0)
+        self.assertTrue(s1.is_file() and s2.is_file())
+        self.assertTrue(big1.is_file() and big2.is_file())
+        self.assertFalse((b1 / CONFLICT_DIR_NAME).exists())
+        self.assertFalse((b2 / CONFLICT_DIR_NAME).exists())
+        with VaultStateDB("plots", state_dir=get_state_dir(), readonly=True) as db:
+            self.assertEqual(db.count_open_conflicts(), 0)
+
+        # Archival OSError safety: failing archive_to_conflicts must leave victim untouched & 0 DB rows
+        with (
+            mock.patch.dict(os.environ, {"PELAGO_TEST_NOW": str(int(now_s))}),
+            mock.patch(
+                "pelago.reconcile.archive_to_conflicts",
+                side_effect=OSError(28, "No space left on device"),
+            ),
+        ):
+            self.assertEqual(reconcile_vault("plots"), 0)
+        self.assertTrue(s1.is_file() and s2.is_file())
+        self.assertTrue(big1.is_file() and big2.is_file())
+        with VaultStateDB("plots", state_dir=get_state_dir(), readonly=True) as db:
+            self.assertEqual(db.count_open_conflicts(), 0)
+
+        # Live pass resolves regular-file conflicts cleanly and preserves every loser
+        with mock.patch.dict(os.environ, {"PELAGO_TEST_NOW": str(int(now_s))}):
+            self.assertEqual(reconcile_vault("plots"), 0)
+
+        self.assertTrue(s1.is_file())
+        self.assertFalse(os.path.lexists(s2))
+        self.assertFalse(os.path.lexists(big1))
+        self.assertTrue(big2.is_file())
+
+        # 3) Type-conflict cases (regular vs symlink, symlink vs regular) via _run_crash_recovery
+        from pelago.models import UnitInfo
+        from pelago.reconcile import _run_crash_recovery, _SimCounters, _VaultLogger
+        from pelago.scanner import scan_pool_snapshot
+
+        vcfg = load_vault_config("plots")
+        t_reg = self._write_file(b1 / "type_mix.plot", b"REG_DATA", mtime_sec=now_s - 200)
+        t_reg_hash = compute_file_blake2b(t_reg)
+        t_lnk = b2 / "type_mix.plot"
+        os.symlink("dest/link_target", t_lnk)
+        os.utime(t_lnk, ns=(int((now_s - 10) * 1e9), int((now_s - 10) * 1e9)), follow_symlinks=False)
+
+        k_lnk = b1 / "lnk_lose.plot"
+        os.symlink("old/target", k_lnk)
+        os.utime(k_lnk, ns=(int((now_s - 200) * 1e9), int((now_s - 200) * 1e9)), follow_symlinks=False)
+        k_reg = self._write_file(b2 / "lnk_lose.plot", b"NEW_REG", mtime_sec=now_s - 10)
+        k_reg_hash = compute_file_blake2b(k_reg)
+
+        snap_type = scan_pool_snapshot(vcfg.pool_config, vaults=[vcfg], backend=get_backend())  # type: ignore[arg-type]
+        snap_type.branch_units[(vcfg.name, str(b2))]["type_mix.plot"] = UnitInfo(
+            unit_type="file",
+            rel_path="type_mix.plot",
+            size_bytes=0,
+            max_mtime_ns=int((now_s - 10) * 1e9),
+            branch_path=str(b2),
+            disk_name="disk02",
+        )
+        snap_type.branch_units[(vcfg.name, str(b1))]["lnk_lose.plot"] = UnitInfo(
+            unit_type="file",
+            rel_path="lnk_lose.plot",
+            size_bytes=0,
+            max_mtime_ns=int((now_s - 200) * 1e9),
+            branch_path=str(b1),
+            disk_name="disk01",
+        )
+        type_logger = _VaultLogger(vcfg, get_backend(), None, simulate=False, quiet_stdout=True)
+        with (
+            mock.patch.dict(os.environ, {"PELAGO_TEST_NOW": str(int(now_s))}),
+            VaultStateDB("plots", state_dir=get_state_dir()) as db_rw,
+        ):
+            _run_crash_recovery(
+                vcfg,
+                snap_type,
+                get_backend(),
+                db_rw,
+                type_logger,
+                _SimCounters(),
+                simulate=False,
+            )
+
+        self.assertFalse(os.path.lexists(t_reg))
+        self.assertTrue(t_lnk.is_symlink())
+        self.assertFalse(os.path.lexists(k_lnk))
+        self.assertTrue(k_reg.is_file())
+
+        with VaultStateDB("plots", state_dir=get_state_dir(), readonly=True) as db:
+            self.assertEqual(db.count_open_conflicts(), 4)
+            by_unit = {c.unit_rel: c for c in db.list_replica_conflicts()}
+
+            c_same = by_unit["same_sz.plot"]
+            self.assertEqual(c_same.file_rel, ".")
+            self.assertEqual(c_same.reason, "content-conflict")
+            self.assertEqual(c_same.winner_disk, "disk01")
+            self.assertEqual(c_same.loser_disk, "disk02")
+            self.assertEqual(c_same.winner_blake2b, s1_hash)
+            self.assertEqual(c_same.loser_blake2b, s2_hash)
+            self.assertEqual(c_same.archive_disks, ("disk02",))
+            self.assertEqual((b2 / c_same.archive_rel).read_bytes(), b"BBBB")
+
+            c_big = by_unit["diff_sz.plot"]
+            self.assertEqual(c_big.reason, "content-conflict")
+            self.assertEqual(c_big.winner_disk, "disk02")
+            self.assertEqual(c_big.loser_disk, "disk01")
+            self.assertEqual(c_big.winner_blake2b, big2_hash)
+            self.assertEqual(c_big.loser_blake2b, big1_hash)
+            self.assertEqual((b1 / c_big.archive_rel).read_bytes(), b"SMALL")
+
+            c_type1 = by_unit["type_mix.plot"]
+            self.assertEqual(c_type1.reason, "type-conflict")
+            self.assertEqual(c_type1.winner_disk, "disk02")
+            self.assertEqual(c_type1.winner_blake2b, "")
+            self.assertEqual(c_type1.loser_disk, "disk01")
+            self.assertEqual(c_type1.loser_blake2b, t_reg_hash)
+            self.assertEqual((b1 / c_type1.archive_rel).read_bytes(), b"REG_DATA")
+
+            c_type2 = by_unit["lnk_lose.plot"]
+            self.assertEqual(c_type2.reason, "type-conflict")
+            self.assertEqual(c_type2.winner_disk, "disk02")
+            self.assertEqual(c_type2.winner_blake2b, k_reg_hash)
+            self.assertEqual(c_type2.loser_disk, "disk01")
+            self.assertEqual(c_type2.loser_blake2b, "")
+            self.assertTrue((b1 / c_type2.archive_rel).is_symlink())
+            self.assertEqual(os.readlink(b1 / c_type2.archive_rel), "old/target")
+
+    def test_crash_recovery_single_copy_open_writer_guard(self) -> None:
+        now_s = 1_700_000_000.0
+        disks = (
+            self._make_disk("01", total_bytes=100_000, base_used=20_000),
+            self._make_disk("02", total_bytes=100_000, base_used=0),
+        )
+        self._make_pool("main", disks=disks)
+        self._make_vault(
+            "plots",
+            replication=-1,
+            colocate=ColocateConfig(depth=0),
+            threshold_bytes=90_000,
+            min_free_bytes=100,
+        )
+        b1 = self.disks_base / "disk01" / "plots"
+        b2 = self.disks_base / "disk02" / "plots"
+
+        s1 = self._write_file(b1 / "same_open.plot", b"SAME" * 20, mtime_sec=now_s - 50)
+        s2 = self._write_file(b2 / "same_open.plot", b"SAME" * 20, mtime_sec=now_s - 50)
+        d1 = self._write_file(b1 / "diff_open.plot", b"OLD_OPEN", mtime_sec=now_s - 100)
+        d2 = self._write_file(b2 / "diff_open.plot", b"NEW_OPEN", mtime_sec=now_s - 10)
+
+        wfd1 = os.open(s1, os.O_WRONLY | os.O_APPEND)
+        wfd2 = os.open(d2, os.O_WRONLY | os.O_APPEND)
+        try:
+            with mock.patch.dict(os.environ, {"PELAGO_TEST_NOW": str(int(now_s))}):
+                self.assertEqual(reconcile_vault("plots"), 0)
+            self.assertTrue(s1.is_file() and s2.is_file())
+            self.assertTrue(d1.is_file() and d2.is_file())
+            with VaultStateDB("plots", state_dir=get_state_dir(), readonly=True) as db:
+                self.assertEqual(db.count_open_conflicts(), 0)
+        finally:
+            os.close(wfd1)
+            os.close(wfd2)
+
+        # Once writers close, next pass deduplicates identical & conflict-archives differing copy
+        with mock.patch.dict(os.environ, {"PELAGO_TEST_NOW": str(int(now_s))}):
+            self.assertEqual(reconcile_vault("plots"), 0)
+        self.assertFalse(os.path.lexists(s1))
+        self.assertTrue(s2.is_file())
+        self.assertFalse(os.path.lexists(d1))
+        self.assertTrue(d2.is_file())
+        with VaultStateDB("plots", state_dir=get_state_dir(), readonly=True) as db:
+            self.assertEqual(db.count_open_conflicts(), 1)
 
 
 if __name__ == "__main__":

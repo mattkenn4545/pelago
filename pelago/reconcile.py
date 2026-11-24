@@ -1596,35 +1596,225 @@ def _run_crash_recovery(
                         with suppress(OSError):
                             os.unlink(entry.path)
 
-    # REPLICATION == 1 file unit duplicate deduplication
-    if vault.storage.replication == 1 and len(rw) >= 2:
-        seen: dict[str, tuple[BranchInfo, UnitInfo]] = {}
-        for br in rw:
-            units = list(snapshot.branch_units.get((vault.name, br.path), {}).values())
-            units.sort(key=lambda u: fs_key(u.rel_path))
-            for unit in units:
-                if unit.unit_type != "file" or unit.has_excluded:
-                    continue
-                if unit.rel_path not in seen:
-                    seen[unit.rel_path] = (br, unit)
-                    continue
-                prev_br, prev_unit = seen[unit.rel_path]
-                keep_cur = False
-                if unit.max_mtime_ns > prev_unit.max_mtime_ns or (
-                    unit.max_mtime_ns == prev_unit.max_mtime_ns
-                    and prev_unit.size_bytes > 0
-                    and prev_unit.size_bytes == unit.size_bytes
-                    and br.avail_bytes >= prev_br.avail_bytes
-                ):
-                    keep_cur = True
+    # Single-copy (replication <= 1) file unit duplicate deduplication
+    if vault.storage.replication <= 1 and len(rw) >= 2:
+        _dedup_single_copy_duplicates(
+            vault,
+            snapshot,
+            backend,
+            db,
+            logger,
+            counters,
+            rw=rw,
+            simulate=simulate,
+            sim_backend=sim_backend,
+        )
 
+
+def _classify_crash_recovery_pair(
+    prev_file: Path,
+    cur_file: Path,
+    prev_br: BranchInfo,
+    br: BranchInfo,
+    prev_unit: UnitInfo,
+    unit: UnitInfo,
+    vault: VaultConfig,
+    backend: SystemBackend,
+    *,
+    simulate: bool,
+    sim_backend: SimulateOverlayBackend | None,
+) -> tuple[bool, bool, str, int, int, int, int, str, str, bool, bool] | None:
+    """Inspect a duplicate file-unit pair and return (ok, is_identical, reason, ...)."""
+    prev_virtual = sim_backend is not None and (
+        sim_backend._norm(prev_file) in sim_backend.virtual_files
+        or sim_backend._is_under_deleted(sim_backend._norm(prev_file))
+        or not os.path.lexists(prev_file)
+    )
+    cur_virtual = sim_backend is not None and (
+        sim_backend._norm(cur_file) in sim_backend.virtual_files
+        or sim_backend._is_under_deleted(sim_backend._norm(cur_file))
+        or not os.path.lexists(cur_file)
+    )
+
+    if simulate and (prev_virtual or cur_virtual):
+        prev_sz = prev_unit.size_bytes
+        cur_sz = unit.size_bytes
+        is_identical = prev_sz == cur_sz
+        reason = "" if is_identical else "content-conflict"
+        return (
+            False,
+            is_identical,
+            reason,
+            prev_sz,
+            cur_sz,
+            prev_unit.max_mtime_ns,
+            unit.max_mtime_ns,
+            "",
+            "",
+            False,
+            False,
+        )
+
+    try:
+        prev_st = os.lstat(prev_file)
+    except OSError:
+        if not simulate:
+            try:
+                os.lstat(cur_file)
+            except OSError:
+                return None
+            return (True, False, "", 0, 0, 0, 0, "", "", False, False)
+        return None
+
+    try:
+        cur_st = os.lstat(cur_file)
+    except OSError:
+        return None
+
+    prev_is_reg = stat.S_ISREG(prev_st.st_mode)
+    cur_is_reg = stat.S_ISREG(cur_st.st_mode)
+    prev_is_lnk = stat.S_ISLNK(prev_st.st_mode)
+    cur_is_lnk = stat.S_ISLNK(cur_st.st_mode)
+
+    if not simulate and (
+        (
+            prev_is_reg
+            and has_open_writer(
+                prev_file,
+                staging_root=prev_br.path,
+                vault_mount=vault.mount,
+                backend=backend,
+            )
+        )
+        or (
+            cur_is_reg
+            and has_open_writer(
+                cur_file,
+                staging_root=br.path,
+                vault_mount=vault.mount,
+                backend=backend,
+            )
+        )
+    ):
+        return None
+
+    prev_sz = int(prev_st.st_size)
+    cur_sz = int(cur_st.st_size)
+    prev_mt = int(prev_st.st_mtime_ns)
+    cur_mt = int(cur_st.st_mtime_ns)
+    prev_b2 = ""
+    cur_b2 = ""
+
+    if prev_is_reg and cur_is_reg:
+        if prev_sz != cur_sz:
+            is_identical = False
+            reason = "content-conflict"
+        else:
+            try:
+                prev_b2 = compute_file_blake2b(prev_file)
+                cur_b2 = compute_file_blake2b(cur_file)
+            except OSError:
+                return None
+            is_identical = prev_b2 == cur_b2
+            reason = "" if is_identical else "content-conflict"
+    elif prev_is_lnk and cur_is_lnk:
+        try:
+            is_identical = os.readlink(prev_file) == os.readlink(cur_file)
+        except OSError:
+            return None
+        reason = "" if is_identical else "content-conflict"
+    else:
+        is_identical = False
+        reason = (
+            "type-conflict"
+            if stat.S_IFMT(prev_st.st_mode) != stat.S_IFMT(cur_st.st_mode)
+            else "content-conflict"
+        )
+
+    return (
+        False,
+        is_identical,
+        reason,
+        prev_sz,
+        cur_sz,
+        prev_mt,
+        cur_mt,
+        prev_b2,
+        cur_b2,
+        prev_is_reg,
+        cur_is_reg,
+    )
+
+
+def _dedup_single_copy_duplicates(
+    vault: VaultConfig,
+    snapshot: PoolSnapshot,
+    backend: SystemBackend,
+    db: VaultStateDB | None,
+    logger: _VaultLogger,
+    counters: _SimCounters,
+    *,
+    rw: Sequence[BranchInfo],
+    simulate: bool,
+    sim_backend: SimulateOverlayBackend | None,
+) -> None:
+    """Deduplicate identical file-unit leftovers and conflict-archive differing ones."""
+    seen: dict[str, tuple[BranchInfo, UnitInfo]] = {}
+    for br in rw:
+        units = list(snapshot.branch_units.get((vault.name, br.path), {}).values())
+        units.sort(key=lambda u: fs_key(u.rel_path))
+        for unit in units:
+            if unit.unit_type != "file" or unit.has_excluded:
+                continue
+            if unit.rel_path not in seen:
+                seen[unit.rel_path] = (br, unit)
+                continue
+            prev_br, prev_unit = seen[unit.rel_path]
+            prev_file = Path(prev_br.path) / prev_unit.rel_path
+            cur_file = Path(br.path) / unit.rel_path
+
+            info = _classify_crash_recovery_pair(
+                prev_file,
+                cur_file,
+                prev_br,
+                br,
+                prev_unit,
+                unit,
+                vault,
+                backend,
+                simulate=simulate,
+                sim_backend=sim_backend,
+            )
+            if info is None:
+                continue
+            (
+                replace_seen_only,
+                is_identical,
+                reason,
+                prev_sz,
+                cur_sz,
+                prev_mt,
+                cur_mt,
+                prev_b2,
+                cur_b2,
+                prev_is_reg,
+                cur_is_reg,
+            ) = info
+            if replace_seen_only:
+                seen[unit.rel_path] = (br, unit)
+                continue
+
+            if is_identical:
+                keep_cur = cur_mt > prev_mt or (
+                    cur_mt == prev_mt and br.avail_bytes >= prev_br.avail_bytes
+                )
                 victim_br, victim_u = (prev_br, prev_unit) if keep_cur else (br, unit)
                 keep_br = br if keep_cur else prev_br
-                logger.log(
-                    f"[RECOVERY] Removing duplicate file {victim_br.path}/{victim_u.rel_path} "
-                    f"(keeping copy on {keep_br.path})"
-                )
                 victim_file = Path(victim_br.path) / victim_u.rel_path
+                logger.log(
+                    f"[RECOVERY] Removing identical duplicate file "
+                    f"{victim_br.path}/{victim_u.rel_path} (keeping copy on {keep_br.path})"
+                )
                 if simulate:
                     if sim_backend is not None:
                         sim_backend.simulate_delete(
@@ -1644,6 +1834,122 @@ def _run_crash_recovery(
                 )
                 if keep_cur:
                     seen[unit.rel_path] = (br, unit)
+                continue
+
+            prev_disk_lbl = _resolve_job_disk_label(
+                prev_br.path, prev_br.disk_name, Path(prev_br.path), vault.branch_subdir
+            )
+            cur_disk_lbl = _resolve_job_disk_label(
+                br.path, br.disk_name, Path(br.path), vault.branch_subdir
+            )
+            keep_cur = (cur_mt, cur_sz) > (prev_mt, prev_sz) or (
+                (cur_mt, cur_sz) == (prev_mt, prev_sz) and cur_disk_lbl < prev_disk_lbl
+            )
+            victim_br, victim_u, victim_file, victim_disk_lbl = (
+                (prev_br, prev_unit, prev_file, prev_disk_lbl)
+                if keep_cur
+                else (br, unit, cur_file, cur_disk_lbl)
+            )
+            keep_br, keep_disk_lbl = (
+                (br, cur_disk_lbl) if keep_cur else (prev_br, prev_disk_lbl)
+            )
+            victim_sz, victim_mt = (prev_sz, prev_mt) if keep_cur else (cur_sz, cur_mt)
+            keep_sz, keep_mt = (cur_sz, cur_mt) if keep_cur else (prev_sz, prev_mt)
+
+            if simulate:
+                logger.log(
+                    f"[RECOVERY] (simulate) Would archive conflicting duplicate "
+                    f"{victim_br.path}/{victim_u.rel_path} -> {CONFLICT_DIR_NAME}/ "
+                    f"(keeping {keep_br.path}, reason={reason})"
+                )
+                if sim_backend is not None:
+                    sim_backend.simulate_delete(
+                        victim_file, victim_u.size_bytes, root=victim_br.disk_root
+                    )
+                counters.delete_count += 1
+                counters.delete_bytes += victim_u.size_bytes
+                snapshot.apply_delete(
+                    vault.name,
+                    victim_br.path,
+                    victim_u.rel_path,
+                    victim_u.size_bytes,
+                    victim_br.disk_root,
+                )
+                if keep_cur:
+                    seen[unit.rel_path] = (br, unit)
+                continue
+
+            if prev_is_reg and not prev_b2:
+                try:
+                    prev_b2 = compute_file_blake2b(prev_file)
+                except OSError:
+                    continue
+            if cur_is_reg and not cur_b2:
+                try:
+                    cur_b2 = compute_file_blake2b(cur_file)
+                except OSError:
+                    continue
+            victim_b2 = prev_b2 if keep_cur else cur_b2
+            keep_b2 = cur_b2 if keep_cur else prev_b2
+
+            try:
+                _abs_arch, arch_rel = archive_to_conflicts(
+                    victim_file,
+                    victim_br.path,
+                    victim_u.rel_path,
+                    disk_label=victim_disk_lbl,
+                    backend=backend,
+                    verify_checksum=vault.rebalance.verify_checksum,
+                    non_posix=backend.is_non_posix(victim_br.disk_root),
+                )
+            except OSError as exc:
+                logger.log(
+                    f"[ERROR] Failed archiving conflicting duplicate "
+                    f"{victim_br.path}/{victim_u.rel_path}: {exc}"
+                )
+                continue
+
+            with suppress(OSError):
+                os.unlink(victim_file)
+
+            recorder = _make_conflict_recorder(
+                vault,
+                snapshot,
+                backend,
+                db,
+                logger,
+                simulate=simulate,
+                default_branch_root=victim_br.path,
+            )
+            recorder(
+                ReplicaConflict(
+                    conflict_id=f"conf-{uuid.uuid4().hex[:12]}",
+                    unit_rel=victim_u.rel_path,
+                    file_rel=".",
+                    reason=reason,
+                    winner_disk=keep_disk_lbl,
+                    winner_size=keep_sz,
+                    winner_mtime_ns=keep_mt,
+                    winner_blake2b=keep_b2,
+                    loser_disk=victim_disk_lbl,
+                    loser_size=victim_sz,
+                    loser_mtime_ns=victim_mt,
+                    loser_blake2b=victim_b2,
+                    archive_rel=arch_rel,
+                    archive_disks_csv=victim_disk_lbl,
+                    detected_at=float(backend.now()),
+                    status="open",
+                )
+            )
+            snapshot.apply_delete(
+                vault.name,
+                victim_br.path,
+                victim_u.rel_path,
+                victim_u.size_bytes,
+                victim_br.disk_root,
+            )
+            if keep_cur:
+                seen[unit.rel_path] = (br, unit)
 
 
 # ---------------------------------------------------------------------------
