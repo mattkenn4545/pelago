@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
@@ -20,6 +21,7 @@ from pelago.models import (
     MIB,
     FileInfo,
     MirrorMode,
+    ReplicaConflict,
     TransferJob,
     TransferKind,
     TransferResult,
@@ -36,6 +38,7 @@ DEFAULT_CHUNK_SIZE = 4 * MIB
 DEFAULT_FADVISE_INTERVAL = 64 * MIB
 DEFAULT_PROGRESS_INTERVAL = 0.25
 NON_POSIX_MTIME_TOLERANCE_NS = 2_000_000_000
+CONFLICT_DIR_NAME = ".pelago-conflicts"
 
 _SEEK_DATA = getattr(os, "SEEK_DATA", 3)
 _SEEK_HOLE = getattr(os, "SEEK_HOLE", 4)
@@ -45,6 +48,7 @@ DEFAULT_SYNC_EXCLUDES: frozenset[str] = frozenset(
     {
         ".mergerfs",
         ".pelago-archive",
+        CONFLICT_DIR_NAME,
         ".pelago-mirror-id",
         ".pelago-test-df",
         ".pelago-meta",
@@ -293,6 +297,49 @@ def _hash_fd_blake2b(
     return hasher.hexdigest()
 
 
+def compute_file_blake2b(
+    path: str | Path,
+    *,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    cancel_event: threading.Event | None = None,
+    context: str = "",
+) -> str:
+    """Stream-hash a regular file with BLAKE2b and fadvise(DONTNEED) to protect page cache."""
+    file_path = Path(path)
+    disp = os.fspath(file_path)
+    eff_ctx = context or disp
+    _check_cancelled(cancel_event, eff_ctx)
+    pre_st = os.lstat(file_path)
+    _validate_regular_lstat(pre_st, disp)
+    eff_chunk = max(1, int(chunk_size))
+
+    fd = os.open(file_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    fadvise_done_at_eof = False
+    try:
+        st = os.fstat(fd)
+        _validate_regular_lstat(st, disp)
+        hasher = hashlib.blake2b()
+        unflushed = 0
+        while True:
+            _check_cancelled(cancel_event, eff_ctx)
+            buf = os.read(fd, eff_chunk)
+            if not buf:
+                break
+            hasher.update(buf)
+            unflushed += len(buf)
+            if unflushed >= DEFAULT_FADVISE_INTERVAL:
+                _safe_fadvise_dontneed(fd, 0, 0)
+                unflushed = 0
+        _safe_fadvise_dontneed(fd, 0, 0)
+        fadvise_done_at_eof = True
+        return hasher.hexdigest()
+    finally:
+        if not fadvise_done_at_eof:
+            with suppress(OSError):
+                _safe_fadvise_dontneed(fd, 0, 0)
+        os.close(fd)
+
+
 def _apply_fd_metadata(
     dst_fd: int,
     src_st: os.stat_result,
@@ -390,6 +437,12 @@ def _commit_temp_file(
     try:
         backend.renameat2(None, tmp_path, None, dst_path, RENAME_NOREPLACE)
     except OSError as exc:
+        if exc.errno == errno.EEXIST:
+            if isinstance(exc, FileExistsError):
+                raise
+            raise FileExistsError(
+                errno.EEXIST, os.strerror(errno.EEXIST), os.fspath(dst_path)
+            ) from exc
         if exc.errno not in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP, errno.ENOTSUP):
             raise
         try:
@@ -423,6 +476,8 @@ def copy_file_verified(
     atomic: bool = True,
     noreplace: bool = False,
     temp_dir: str | Path | None = None,
+    sync_file: bool = True,
+    sync_parent_dir: bool = True,
 ) -> FileCopyResult:
     """Copy a regular file with sparse-hole detection, fadvise/fdatasync, and BLAKE2b verification."""
     active_backend = _resolve_backend(backend)
@@ -622,7 +677,8 @@ def copy_file_verified(
 
         _check_cancelled(cancel_event, f"{src_disp} -> {dst_disp}")
         os.ftruncate(dst_fd, total_size)
-        _safe_fdatasync(dst_fd)
+        if sync_file:
+            _safe_fdatasync(dst_fd)
         _safe_fadvise_dontneed(src_fd, 0, 0)
         _safe_fadvise_dontneed(dst_fd, 0, 0)
 
@@ -675,13 +731,15 @@ def copy_file_verified(
             preserve_owner=preserve_owner,
             non_posix=non_posix,
         )
-        _safe_fdatasync(dst_fd)
+        if sync_file:
+            _safe_fdatasync(dst_fd)
         os.close(dst_fd)
         dst_fd = None
 
         if tmp_path != dst_path:
             _commit_temp_file(tmp_path, dst_path, active_backend, noreplace=noreplace)
-        _fsync_dir(dst_path.parent)
+        if sync_parent_dir:
+            _fsync_dir(dst_path.parent)
         committed = True
         _maybe_report(force=True)
 
@@ -724,7 +782,14 @@ def _scan_src_tree_bytes(src_root: Path, exclude_names: frozenset[str]) -> int:
     return total
 
 
-def _create_temp_symlink(target: str, dst_path: Path, src_st: os.stat_result) -> None:
+def _create_temp_symlink(
+    target: str,
+    dst_path: Path,
+    src_st: os.stat_result,
+    *,
+    backend: SystemBackend | None = None,
+    noreplace: bool = False,
+) -> None:
     os.makedirs(dst_path.parent, exist_ok=True)
     tmp_link = dst_path.parent / f".pelago-tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
     try:
@@ -738,7 +803,10 @@ def _create_temp_symlink(target: str, dst_path: Path, src_st: os.stat_result) ->
                 ns=(src_st.st_atime_ns, src_st.st_mtime_ns),
                 follow_symlinks=False,
             )
-        os.replace(tmp_link, dst_path)
+        if noreplace:
+            _commit_temp_file(tmp_link, dst_path, _resolve_backend(backend), noreplace=True)
+        else:
+            os.replace(tmp_link, dst_path)
     finally:
         if os.path.lexists(tmp_link):
             with suppress(OSError):
@@ -754,6 +822,8 @@ def _try_hardlink_or_copy(
     non_posix: bool,
     atomic: bool,
     copy_fn: Callable[[Path, Path], FileCopyResult],
+    backend: SystemBackend | None = None,
+    noreplace: bool = False,
 ) -> tuple[bool, FileCopyResult | None]:
     ino_key = (src_st.st_dev, src_st.st_ino)
     existing_target = inode_map.get(ino_key)
@@ -763,7 +833,12 @@ def _try_hardlink_or_copy(
             tmp_link = dst_file.parent / f".pelago-tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
             try:
                 os.link(existing_target, tmp_link)
-                os.replace(tmp_link, dst_file)
+                if noreplace:
+                    _commit_temp_file(
+                        tmp_link, dst_file, _resolve_backend(backend), noreplace=True
+                    )
+                else:
+                    os.replace(tmp_link, dst_file)
                 return True, None
             except OSError as exc:
                 with suppress(OSError):
@@ -795,50 +870,780 @@ def _try_hardlink_or_copy(
     return False, res
 
 
+def _normalize_conflict_relpath(rel_path: str, fallback_name: str = "") -> str:
+    p = rel_path.lstrip("/")
+    while p.startswith("./"):
+        p = p[2:]
+    p = p.rstrip("/")
+    while "//" in p:
+        p = p.replace("//", "/")
+    parts = [seg for seg in p.split("/") if seg and seg != "."]
+    if any(seg == ".." for seg in parts):
+        raise ValueError(f"Unsafe conflict relative path: {rel_path!r}")
+    if not parts:
+        if fallback_name and fallback_name not in (".", ".."):
+            return fallback_name
+        raise ValueError(f"Conflict relative path cannot be empty: {rel_path!r}")
+    return "/".join(parts)
+
+
+def _sim_collect_children(
+    cur_dir: Path,
+    backend: SimulateOverlayBackend,
+    exclude_names: frozenset[str],
+) -> list[tuple[str, Path, str, int, int]]:
+    """List merged on-disk + virtual entries under cur_dir for SimulateOverlayBackend."""
+    norm_cur = backend._norm(cur_dir)
+    by_name: dict[str, tuple[str, Path, str, int, int]] = {}
+    if os.path.isdir(cur_dir) and not os.path.islink(cur_dir) and not backend._is_under_deleted(norm_cur):
+        with os.scandir(cur_dir) as it:
+            for entry in it:
+                if _is_ignored_sync_name(entry.name, exclude_names):
+                    continue
+                ep = Path(entry.path)
+                norm_ep = backend._norm(ep)
+                if backend._is_under_deleted(norm_ep):
+                    continue
+                st = entry.stat(follow_symlinks=False)
+                if stat.S_ISDIR(st.st_mode):
+                    etype = "dir"
+                    sz = 0
+                elif stat.S_ISLNK(st.st_mode):
+                    etype = "symlink"
+                    sz = 0
+                elif stat.S_ISREG(st.st_mode):
+                    etype = "file"
+                    sz = backend.virtual_files.get(norm_ep, st.st_size)
+                else:
+                    _validate_regular_lstat(st, entry.path)
+                    continue
+                by_name[entry.name] = (entry.name, ep, etype, sz, st.st_mtime_ns)
+
+    prefix = "/" if norm_cur == "/" else norm_cur.rstrip("/") + "/"
+    for d_str in list(backend.created_dirs):
+        if not d_str.startswith(prefix):
+            continue
+        rest = d_str[len(prefix) :]
+        if "/" in rest or not rest:
+            continue
+        if _is_ignored_sync_name(rest, exclude_names):
+            continue
+        by_name.setdefault(rest, (rest, Path(d_str), "dir", 0, int(backend.now() * 1_000_000_000)))
+
+    for f_str, f_sz in list(backend.virtual_files.items()):
+        if not f_str.startswith(prefix):
+            continue
+        rest = f_str[len(prefix) :]
+        if "/" in rest or not rest:
+            continue
+        if _is_ignored_sync_name(rest, exclude_names):
+            continue
+        if rest in by_name and by_name[rest][2] == "file":
+            old = by_name[rest]
+            by_name[rest] = (old[0], old[1], "file", f_sz, old[4])
+        else:
+            by_name[rest] = (rest, Path(f_str), "file", f_sz, int(backend.now() * 1_000_000_000))
+
+    return [by_name[name] for name in sorted(by_name, key=os.fsencode)]
+
+
+def _sim_tree_bytes(
+    src_root: Path,
+    backend: SimulateOverlayBackend,
+    exclude_names: frozenset[str],
+) -> int:
+    total = 0
+    stack: list[Path] = [src_root]
+    while stack:
+        cur = stack.pop()
+        for _name, ep, etype, sz, _mt in _sim_collect_children(cur, backend, exclude_names):
+            if etype == "dir":
+                stack.append(ep)
+            elif etype == "file":
+                total += sz
+    return total
+
+
+def _archive_sim_tree_or_entry(
+    src_path: Path,
+    target_path: Path,
+    backend: SimulateOverlayBackend,
+) -> None:
+    if backend.is_dir(src_path):
+        backend.mkdir(target_path, parents=True, exist_ok=True)
+        stack: list[tuple[Path, Path]] = [(src_path, target_path)]
+        while stack:
+            cur_s, cur_d = stack.pop()
+            for name, ep, etype, sz, _mt in _sim_collect_children(cur_s, backend, frozenset()):
+                d_child = cur_d / name
+                if etype == "dir":
+                    backend.mkdir(d_child, parents=True, exist_ok=True)
+                    stack.append((ep, d_child))
+                else:
+                    backend.simulate_move(ep, d_child, sz)
+        backend.simulate_delete(src_path, 0)
+        return
+
+    norm_s = backend._norm(src_path)
+    if norm_s in backend.virtual_files:
+        sz = backend.virtual_files[norm_s]
+    elif os.path.lexists(src_path) and os.path.isfile(src_path) and not os.path.islink(src_path):
+        sz = os.lstat(src_path).st_size
+    else:
+        sz = 0
+    backend.mkdir(target_path.parent, parents=True, exist_ok=True)
+    backend.simulate_move(src_path, target_path, sz)
+
+
+def archive_to_conflicts(
+    src_entry: str | Path,
+    branch_root: str | Path,
+    rel_path: str,
+    *,
+    disk_label: str = "",
+    timestamp_label: str | None = None,
+    token: str | None = None,
+    conflict_root: str | Path | None = None,
+    backend: SystemBackend | None = None,
+    verify_checksum: bool = True,
+    non_posix: bool = False,
+) -> tuple[Path, str]:
+    """Archive a losing file, symlink, or dir tree into .pelago-conflicts without overwriting."""
+    active_backend = _resolve_backend(backend)
+    src_path = Path(src_entry)
+    branch_path = Path(branch_root)
+    conflict_base = (
+        Path(conflict_root) if conflict_root is not None else (branch_path / CONFLICT_DIR_NAME)
+    )
+    clean_rel = _normalize_conflict_relpath(rel_path, fallback_name=src_path.name)
+    clean_disk = disk_label.strip("/").replace("/", "_")
+    ts_label = timestamp_label or datetime.fromtimestamp(active_backend.now()).strftime(
+        "%Y%m%d-%H%M%S"
+    )
+    if token is None:
+        snapshot_base = f"{ts_label}-{uuid.uuid4().hex[:4]}"
+    elif token == "":
+        snapshot_base = ts_label
+    else:
+        snapshot_base = f"{ts_label}-{token}"
+
+    def _build_target(attempt_idx: int) -> tuple[Path, Path]:
+        snap_dir = snapshot_base if attempt_idx == 0 else f"{snapshot_base}-{attempt_idx}"
+        rel_under = (
+            Path(snap_dir) / clean_disk / clean_rel
+            if clean_disk
+            else Path(snap_dir) / clean_rel
+        )
+        return conflict_base / rel_under, rel_under
+
+    if active_backend.is_simulate and isinstance(active_backend, SimulateOverlayBackend):
+        norm_src = active_backend._norm(src_path)
+        on_disk = os.path.lexists(src_path) and not active_backend._is_under_deleted(norm_src)
+        in_sim = norm_src in active_backend.virtual_files or norm_src in active_backend.created_dirs
+        if not (on_disk or in_sim):
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), os.fspath(src_path))
+        attempt = 0
+        while True:
+            target_path, rel_under = _build_target(attempt)
+            if active_backend.path_exists(target_path) or os.path.lexists(target_path):
+                attempt += 1
+                continue
+            blocked_ancestor = False
+            cur_anc = target_path.parent
+            while cur_anc != conflict_base and cur_anc != cur_anc.parent:
+                if active_backend.is_file(cur_anc) or (
+                    os.path.lexists(cur_anc) and not os.path.isdir(cur_anc)
+                ):
+                    blocked_ancestor = True
+                    break
+                cur_anc = cur_anc.parent
+            if blocked_ancestor:
+                attempt += 1
+                continue
+            break
+        _archive_sim_tree_or_entry(src_path, target_path, active_backend)
+    else:
+        st = os.lstat(src_path)
+        attempt = 0
+        while True:
+            target_path, rel_under = _build_target(attempt)
+            if os.path.lexists(target_path):
+                attempt += 1
+                continue
+            try:
+                os.makedirs(target_path.parent, exist_ok=True)
+            except OSError as exc:
+                if exc.errno in (errno.EEXIST, errno.ENOTDIR):
+                    attempt += 1
+                    continue
+                raise
+
+            moved_or_copied = False
+            exdev = False
+            try:
+                active_backend.renameat2(None, src_path, None, target_path, RENAME_NOREPLACE)
+                moved_or_copied = True
+            except OSError as exc:
+                if exc.errno == errno.EEXIST:
+                    attempt += 1
+                    continue
+                if exc.errno in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP, errno.ENOTSUP):
+                    if os.path.lexists(target_path):
+                        attempt += 1
+                        continue
+                    try:
+                        os.replace(src_path, target_path)
+                        moved_or_copied = True
+                    except OSError as rep_exc:
+                        if rep_exc.errno == errno.EXDEV:
+                            exdev = True
+                        else:
+                            raise
+                elif exc.errno == errno.EXDEV:
+                    exdev = True
+                else:
+                    raise
+
+            if exdev:
+                if stat.S_ISDIR(st.st_mode):
+                    copy_tree_verified(
+                        src_path,
+                        target_path,
+                        backend=active_backend,
+                        verify_checksum=verify_checksum,
+                        non_posix=non_posix,
+                        allow_overwrite=False,
+                        exclude_names=frozenset(),
+                    )
+                    rem = safe_remove_copied_tree(
+                        src_path,
+                        target_path,
+                        non_posix=non_posix,
+                        backend=active_backend,
+                    )
+                    if rem.files_preserved == 0 and os.path.isdir(src_path):
+                        with suppress(OSError):
+                            os.rmdir(src_path)
+                elif stat.S_ISLNK(st.st_mode):
+                    _create_temp_symlink(
+                        os.readlink(src_path),
+                        target_path,
+                        st,
+                        backend=active_backend,
+                        noreplace=True,
+                    )
+                    os.unlink(src_path)
+                elif stat.S_ISREG(st.st_mode):
+                    copy_file_verified(
+                        src_path,
+                        target_path,
+                        backend=active_backend,
+                        verify_checksum=verify_checksum,
+                        non_posix=non_posix,
+                        noreplace=True,
+                    )
+                    safe_remove_copied_file(
+                        src_path,
+                        target_path,
+                        non_posix=non_posix,
+                        backend=active_backend,
+                    )
+                else:
+                    _validate_regular_lstat(st, os.fspath(src_path))
+                moved_or_copied = True
+
+            if moved_or_copied:
+                _fsync_dir(target_path.parent)
+                _fsync_dir(src_path.parent)
+                break
+
+    norm_branch = os.path.abspath(os.fspath(branch_path)).rstrip("/") or "/"
+    norm_target = os.path.abspath(os.fspath(target_path))
+    prefix = "/" if norm_branch == "/" else norm_branch + "/"
+    if norm_target.startswith(prefix):
+        branch_rel = os.path.relpath(norm_target, norm_branch)
+    else:
+        branch_rel = f"{CONFLICT_DIR_NAME}/{os.fspath(rel_under)}"
+    return target_path, branch_rel
+
+
+def _archive_trees_identical(src_dir: Path, dst_dir: Path) -> bool:
+    if not (os.path.isdir(dst_dir) and not os.path.islink(dst_dir)):
+        return False
+    stack: list[tuple[Path, Path]] = [(src_dir, dst_dir)]
+    while stack:
+        cur_s, cur_d = stack.pop()
+        with os.scandir(cur_s) as sit, os.scandir(cur_d) as dit:
+            s_entries = {e.name: e for e in sit if not e.name.startswith(".pelago-tmp.")}
+            d_entries = {e.name: e for e in dit if not e.name.startswith(".pelago-tmp.")}
+        if s_entries.keys() != d_entries.keys():
+            return False
+        for name, se in s_entries.items():
+            de = d_entries[name]
+            sst = se.stat(follow_symlinks=False)
+            dst = de.stat(follow_symlinks=False)
+            if stat.S_ISDIR(sst.st_mode):
+                if not stat.S_ISDIR(dst.st_mode):
+                    return False
+                stack.append((Path(se.path), Path(de.path)))
+            elif stat.S_ISLNK(sst.st_mode):
+                if not stat.S_ISLNK(dst.st_mode):
+                    return False
+                if os.readlink(se.path) != os.readlink(de.path):
+                    return False
+            elif stat.S_ISREG(sst.st_mode):
+                if not stat.S_ISREG(dst.st_mode) or sst.st_size != dst.st_size:
+                    return False
+                if compute_file_blake2b(se.path) != compute_file_blake2b(de.path):
+                    return False
+            else:
+                return False
+    return True
+
+
+def _sim_archive_trees_identical(
+    src_dir: Path,
+    dst_dir: Path,
+    backend: SimulateOverlayBackend,
+) -> bool:
+    if not backend.is_dir(dst_dir):
+        return False
+    stack: list[tuple[Path, Path]] = [(src_dir, dst_dir)]
+    while stack:
+        cur_s, cur_d = stack.pop()
+        s_items = {
+            name: (ep, etype, sz)
+            for name, ep, etype, sz, _ in _sim_collect_children(cur_s, backend, frozenset())
+        }
+        d_items = {
+            name: (ep, etype, sz)
+            for name, ep, etype, sz, _ in _sim_collect_children(cur_d, backend, frozenset())
+        }
+        if s_items.keys() != d_items.keys():
+            return False
+        for name, (s_ep, s_type, s_sz) in s_items.items():
+            d_ep, d_type, d_sz = d_items[name]
+            if s_type != d_type:
+                return False
+            if s_type == "dir":
+                stack.append((s_ep, d_ep))
+            elif s_type == "file" and s_sz != d_sz:
+                return False
+    return True
+
+
+def replicate_conflict_archive(
+    src_archive_abs: str | Path,
+    archive_rel: str,
+    target_branch_roots: Sequence[str | Path],
+    *,
+    backend: SystemBackend | None = None,
+    verify_checksum: bool = True,
+    non_posix: bool = False,
+) -> tuple[str, ...]:
+    """Replicate a .pelago-conflicts archive across target branch roots without overwriting."""
+    active_backend = _resolve_backend(backend)
+    src_path = Path(src_archive_abs)
+    clean_rel = _normalize_conflict_relpath(archive_rel)
+    is_sim = active_backend.is_simulate and isinstance(active_backend, SimulateOverlayBackend)
+
+    src_hash: str | None = None
+    src_link_target: str | None = None
+    src_st: os.stat_result | None = None
+    src_is_dir = False
+    src_is_link = False
+    src_is_reg = False
+    src_sim_size = 0
+
+    if is_sim:
+        assert isinstance(active_backend, SimulateOverlayBackend)
+        norm_src = active_backend._norm(src_path)
+        on_disk = os.path.lexists(src_path) and not active_backend._is_under_deleted(norm_src)
+        in_sim = norm_src in active_backend.virtual_files or norm_src in active_backend.created_dirs
+        if not (on_disk or in_sim):
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), os.fspath(src_path))
+        if active_backend.is_dir(src_path):
+            src_is_dir = True
+        elif on_disk and os.path.islink(src_path):
+            src_is_link = True
+            src_link_target = os.readlink(src_path)
+        else:
+            src_is_reg = True
+            if norm_src in active_backend.virtual_files:
+                src_sim_size = active_backend.virtual_files[norm_src]
+            elif on_disk:
+                src_sim_size = os.lstat(src_path).st_size
+    else:
+        src_st = os.lstat(src_path)
+        if stat.S_ISDIR(src_st.st_mode):
+            src_is_dir = True
+        elif stat.S_ISLNK(src_st.st_mode):
+            src_is_link = True
+            src_link_target = os.readlink(src_path)
+        elif stat.S_ISREG(src_st.st_mode):
+            src_is_reg = True
+        else:
+            _validate_regular_lstat(src_st, os.fspath(src_path))
+
+    present_roots: list[str] = []
+    seen_norm_roots: set[str] = set()
+    norm_src_abs = os.path.normpath(os.path.abspath(os.fspath(src_path)))
+
+    for raw_root in target_branch_roots:
+        br_path = Path(raw_root)
+        br_disp = os.fspath(br_path)
+        norm_br = os.path.normpath(os.path.abspath(br_disp))
+        if norm_br in seen_norm_roots:
+            continue
+        seen_norm_roots.add(norm_br)
+
+        dst_abs = br_path / clean_rel
+        norm_dst_abs = os.path.normpath(os.path.abspath(os.fspath(dst_abs)))
+        if norm_dst_abs == norm_src_abs:
+            present_roots.append(br_disp)
+            continue
+
+        if is_sim:
+            assert isinstance(active_backend, SimulateOverlayBackend)
+            if active_backend.path_exists(br_path) and not active_backend.is_dir(br_path):
+                continue
+            if src_is_dir:
+                if active_backend.path_exists(dst_abs):
+                    if _sim_archive_trees_identical(src_path, dst_abs, active_backend):
+                        present_roots.append(br_disp)
+                        continue
+                    if not active_backend.is_dir(dst_abs):
+                        continue
+                copy_tree_verified(
+                    src_path,
+                    dst_abs,
+                    backend=active_backend,
+                    verify_checksum=verify_checksum,
+                    non_posix=non_posix,
+                    allow_overwrite=False,
+                    exclude_names=frozenset(),
+                )
+                present_roots.append(br_disp)
+            elif src_is_link:
+                if active_backend.path_exists(dst_abs):
+                    if os.path.islink(dst_abs) and os.readlink(dst_abs) == src_link_target:
+                        present_roots.append(br_disp)
+                    continue
+                if not non_posix:
+                    active_backend.mkdir(dst_abs.parent, parents=True, exist_ok=True)
+                    active_backend.simulate_copy(src_path, dst_abs, 0)
+                    present_roots.append(br_disp)
+            elif src_is_reg:
+                if active_backend.path_exists(dst_abs):
+                    if active_backend.is_file(dst_abs):
+                        norm_d = active_backend._norm(dst_abs)
+                        d_sz = (
+                            active_backend.virtual_files[norm_d]
+                            if norm_d in active_backend.virtual_files
+                            else (os.lstat(dst_abs).st_size if os.path.isfile(dst_abs) else -1)
+                        )
+                        if d_sz == src_sim_size:
+                            present_roots.append(br_disp)
+                    continue
+                copy_file_verified(
+                    src_path,
+                    dst_abs,
+                    backend=active_backend,
+                    verify_checksum=verify_checksum,
+                    non_posix=non_posix,
+                    noreplace=True,
+                )
+                present_roots.append(br_disp)
+            continue
+
+        # Real filesystem replication
+        assert src_st is not None
+        if not os.path.isdir(br_path) or os.path.islink(br_path):
+            continue
+        eff_np = non_posix or active_backend.is_non_posix(br_path)
+        try:
+            if src_is_dir:
+                if os.path.lexists(dst_abs):
+                    if _archive_trees_identical(src_path, dst_abs):
+                        present_roots.append(br_disp)
+                        continue
+                    if not (os.path.isdir(dst_abs) and not os.path.islink(dst_abs)):
+                        continue
+                copy_tree_verified(
+                    src_path,
+                    dst_abs,
+                    backend=active_backend,
+                    verify_checksum=verify_checksum,
+                    non_posix=eff_np,
+                    allow_overwrite=False,
+                    exclude_names=frozenset(),
+                )
+                present_roots.append(br_disp)
+            elif src_is_link:
+                if eff_np:
+                    continue
+                assert src_link_target is not None
+                if os.path.lexists(dst_abs):
+                    if os.path.islink(dst_abs) and os.readlink(dst_abs) == src_link_target:
+                        present_roots.append(br_disp)
+                    continue
+                _create_temp_symlink(
+                    src_link_target,
+                    dst_abs,
+                    src_st,
+                    backend=active_backend,
+                    noreplace=True,
+                )
+                present_roots.append(br_disp)
+            elif src_is_reg:
+                if src_hash is None:
+                    src_hash = compute_file_blake2b(src_path)
+                if os.path.lexists(dst_abs):
+                    d_st = os.lstat(dst_abs)
+                    if (
+                        stat.S_ISREG(d_st.st_mode)
+                        and d_st.st_size == src_st.st_size
+                        and compute_file_blake2b(dst_abs) == src_hash
+                    ):
+                        present_roots.append(br_disp)
+                    continue
+                copy_file_verified(
+                    src_path,
+                    dst_abs,
+                    backend=active_backend,
+                    verify_checksum=verify_checksum,
+                    expected_blake2b=src_hash,
+                    non_posix=eff_np,
+                    noreplace=True,
+                )
+                present_roots.append(br_disp)
+        except OSError:
+            continue
+
+    return tuple(present_roots)
+
+
+@dataclass(slots=True)
+class _ConflictContext:
+    """Resolved conflict archival settings for a copy_tree_verified invocation."""
+
+    branch_root: Path
+    conflict_root: Path | None
+    unit_rel: str
+    disk_label: str
+    src_disk_label: str
+    timestamp_label: str
+    token: str
+    recorder: Callable[[ReplicaConflict], None] | None
+    backend: SystemBackend
+    verify_checksum: bool
+    non_posix: bool
+
+    def archive_and_record(
+        self,
+        loser_entry: Path,
+        file_rel: str,
+        *,
+        reason: str,
+        winner_size: int = 0,
+        winner_mtime_ns: int = 0,
+        winner_blake2b: str = "",
+        loser_size: int = 0,
+        loser_mtime_ns: int = 0,
+        loser_blake2b: str = "",
+    ) -> tuple[Path, str]:
+        full_rel = (
+            f"{self.unit_rel}/{file_rel}"
+            if self.unit_rel and file_rel and file_rel != "."
+            else (self.unit_rel or file_rel or loser_entry.name)
+        )
+        abs_arch, rel_arch = archive_to_conflicts(
+            loser_entry,
+            self.branch_root,
+            full_rel,
+            disk_label=self.disk_label,
+            timestamp_label=self.timestamp_label,
+            token=self.token,
+            conflict_root=self.conflict_root,
+            backend=self.backend,
+            verify_checksum=self.verify_checksum,
+            non_posix=self.non_posix,
+        )
+        if self.recorder is not None:
+            loser_lbl = self.disk_label or self.branch_root.name
+            self.recorder(
+                ReplicaConflict(
+                    conflict_id=f"conf-{uuid.uuid4().hex[:12]}",
+                    unit_rel=self.unit_rel,
+                    file_rel=file_rel or ".",
+                    reason=reason,
+                    winner_disk=self.src_disk_label,
+                    winner_size=winner_size,
+                    winner_mtime_ns=winner_mtime_ns,
+                    winner_blake2b=winner_blake2b,
+                    loser_disk=loser_lbl,
+                    loser_size=loser_size,
+                    loser_mtime_ns=loser_mtime_ns,
+                    loser_blake2b=loser_blake2b,
+                    archive_rel=rel_arch,
+                    archive_disks_csv=loser_lbl,
+                    detected_at=float(self.backend.now()),
+                    status="open",
+                )
+            )
+        return abs_arch, rel_arch
+
+
+def _resolve_conflict_context(
+    src_path: Path,
+    dst_path: Path,
+    *,
+    conflict_archive_root: str | Path | None,
+    conflict_disk_label: str,
+    conflict_recorder: Callable[[ReplicaConflict], None] | None,
+    conflict_unit_rel: str,
+    backend: SystemBackend,
+    verify_checksum: bool,
+    non_posix: bool,
+) -> _ConflictContext:
+    unit_rel = conflict_unit_rel.strip("/") if conflict_unit_rel else dst_path.name
+    if conflict_unit_rel:
+        parts = [p for p in unit_rel.split("/") if p and p != "."]
+        cur = dst_path
+        matched = len(parts) > 0
+        for seg in reversed(parts):
+            if cur.name != seg:
+                matched = False
+                break
+            cur = cur.parent
+        branch_root = cur if matched else dst_path.parent
+    else:
+        branch_root = dst_path.parent
+
+    conflict_root: Path | None = None
+    if conflict_archive_root is not None:
+        car = Path(conflict_archive_root)
+        norm_car = os.path.abspath(os.fspath(car)).rstrip("/") or "/"
+        norm_dst = os.path.abspath(os.fspath(dst_path))
+        prefix = "/" if norm_car == "/" else norm_car + "/"
+        if car.name == CONFLICT_DIR_NAME:
+            conflict_root = car
+            branch_root = car.parent
+        elif norm_dst.startswith(prefix) or norm_dst == norm_car:
+            branch_root = car
+            conflict_root = car / CONFLICT_DIR_NAME
+            if not conflict_unit_rel and norm_dst != norm_car:
+                unit_rel = os.path.relpath(norm_dst, norm_car)
+        else:
+            conflict_root = car
+
+    src_lbl = src_path.parent.name or "source"
+    return _ConflictContext(
+        branch_root=branch_root,
+        conflict_root=conflict_root,
+        unit_rel=unit_rel,
+        disk_label=conflict_disk_label,
+        src_disk_label=src_lbl,
+        timestamp_label=datetime.fromtimestamp(backend.now()).strftime("%Y%m%d-%H%M%S"),
+        token=uuid.uuid4().hex[:4],
+        recorder=conflict_recorder,
+        backend=backend,
+        verify_checksum=verify_checksum,
+        non_posix=non_posix,
+    )
+
+
 def _copy_tree_simulate(
     src_path: Path,
     dst_path: Path,
     backend: SimulateOverlayBackend,
     *,
     update_only: bool,
+    allow_overwrite: bool,
+    archive_dir: Path | None,
+    conflict_ctx: _ConflictContext,
+    verify_checksum: bool,
     cancel_event: threading.Event | None,
     progress_cb: Callable[[int, int], None] | None,
     exclude_names: frozenset[str],
 ) -> TreeCopyResult:
-    total_bytes = _scan_src_tree_bytes(src_path, exclude_names)
+    total_bytes = _sim_tree_bytes(src_path, backend, exclude_names)
     bytes_done = 0
     files_copied = 0
     symlinks_copied = 0
     dirs_synced = 0
+
+    protect_dst = not allow_overwrite and archive_dir is None
+    if protect_dst and backend.path_exists(dst_path) and not backend.is_dir(dst_path):
+        conflict_ctx.archive_and_record(dst_path, ".", reason="type-collision")
     backend.mkdir(dst_path, parents=True, exist_ok=True)
 
-    stack: list[tuple[Path, Path]] = [(src_path, dst_path)]
+    stack: list[tuple[Path, Path, str]] = [(src_path, dst_path, "")]
     while stack:
         _check_cancelled(cancel_event, f"{src_path} -> {dst_path}")
-        cur_src, cur_dst = stack.pop()
+        cur_src, cur_dst, cur_rel = stack.pop()
         dirs_synced += 1
-        with os.scandir(cur_src) as it:
-            entries = sorted(it, key=lambda e: os.fsencode(e.name))
-        for entry in entries:
-            if _is_ignored_sync_name(entry.name, exclude_names):
-                continue
-            st = entry.stat(follow_symlinks=False)
-            target_dst = cur_dst / entry.name
-            if stat.S_ISDIR(st.st_mode):
+        for name, s_entry, etype, sz, s_mtime_ns in _sim_collect_children(
+            cur_src, backend, exclude_names
+        ):
+            rel = f"{cur_rel}/{name}" if cur_rel else name
+            target_dst = cur_dst / name
+            if etype == "dir":
+                if backend.path_exists(target_dst) and not backend.is_dir(target_dst):
+                    conflict_ctx.archive_and_record(target_dst, rel, reason="type-collision")
                 backend.mkdir(target_dst, parents=True, exist_ok=True)
-                stack.append((Path(entry.path), target_dst))
-            elif stat.S_ISLNK(st.st_mode):
+                stack.append((s_entry, target_dst, rel))
+            elif etype == "symlink":
                 symlinks_copied += 1
-            elif stat.S_ISREG(st.st_mode):
-                if update_only and backend.path_exists(target_dst):
-                    continue
-                backend.simulate_copy(entry.path, target_dst, st.st_size)
+            elif etype == "file":
+                if backend.path_exists(target_dst):
+                    if backend.is_dir(target_dst):
+                        conflict_ctx.archive_and_record(target_dst, rel, reason="type-collision")
+                    elif update_only or protect_dst:
+                        norm_t = backend._norm(target_dst)
+                        on_disk = (
+                            norm_t not in backend.virtual_files
+                            and os.path.lexists(target_dst)
+                            and not backend._is_under_deleted(norm_t)
+                            and os.path.isfile(target_dst)
+                        )
+                        if on_disk:
+                            d_st = os.lstat(target_dst)
+                            if d_st.st_mtime_ns > s_mtime_ns:
+                                continue
+                            if (
+                                d_st.st_mtime_ns == s_mtime_ns
+                                and d_st.st_size == sz
+                                and (
+                                    update_only
+                                    or not verify_checksum
+                                    or not os.path.isfile(s_entry)
+                                    or compute_file_blake2b(s_entry)
+                                    == compute_file_blake2b(target_dst)
+                                )
+                            ):
+                                continue
+                            if (
+                                d_st.st_size == sz
+                                and os.path.isfile(s_entry)
+                                and compute_file_blake2b(s_entry) == compute_file_blake2b(target_dst)
+                            ):
+                                continue
+                        elif update_only:
+                            continue
+                        if protect_dst or conflict_ctx.conflict_root is not None:
+                            conflict_ctx.archive_and_record(
+                                target_dst,
+                                rel,
+                                reason="content-conflict",
+                                winner_size=sz,
+                                winner_mtime_ns=s_mtime_ns,
+                            )
+                backend.simulate_copy(s_entry, target_dst, sz)
                 files_copied += 1
-                bytes_done += st.st_size
+                bytes_done += sz
                 if progress_cb is not None:
                     progress_cb(bytes_done, total_bytes)
-            else:
-                _validate_regular_lstat(st, entry.path)
 
     return TreeCopyResult(
         src_dir=os.fspath(src_path),
@@ -881,10 +1686,34 @@ def _commit_staged_dir(
     atomic_swap: bool,
     archive_dir: Path | None,
     token: str,
+    allow_overwrite: bool = False,
 ) -> None:
     dst_exists = os.path.lexists(dst_path)
     if not dst_exists:
-        os.replace(stage_dir, dst_path)
+        if not allow_overwrite:
+            try:
+                backend.renameat2(None, stage_dir, None, dst_path, RENAME_NOREPLACE)
+            except OSError as exc:
+                if exc.errno == errno.EEXIST:
+                    if isinstance(exc, FileExistsError):
+                        raise
+                    raise FileExistsError(
+                        errno.EEXIST, os.strerror(errno.EEXIST), os.fspath(dst_path)
+                    ) from exc
+                if exc.errno not in (
+                    errno.ENOSYS,
+                    errno.EINVAL,
+                    errno.EOPNOTSUPP,
+                    errno.ENOTSUP,
+                ):
+                    raise
+                if os.path.lexists(dst_path):
+                    raise FileExistsError(
+                        errno.EEXIST, os.strerror(errno.EEXIST), os.fspath(dst_path)
+                    ) from exc
+                os.replace(stage_dir, dst_path)
+        else:
+            os.replace(stage_dir, dst_path)
         _fsync_dir(dst_path.parent)
         return
 
@@ -893,6 +1722,9 @@ def _commit_staged_dir(
         os.replace(stage_dir, dst_path)
         _fsync_dir(dst_path.parent)
         return
+
+    if not allow_overwrite:
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), os.fspath(dst_path))
 
     if atomic_swap and os.path.isdir(dst_path) and not os.path.islink(dst_path):
         try:
@@ -921,6 +1753,415 @@ def _commit_staged_dir(
     _fsync_dir(dst_path.parent)
 
 
+def _fsync_staged_file(path: Path) -> None:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return
+    try:
+        _safe_fdatasync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _safe_hash_for_conflict(
+    path: Path,
+    *,
+    verify_checksum: bool,
+    cancel_event: threading.Event | None,
+) -> str:
+    if not verify_checksum:
+        return ""
+    try:
+        return compute_file_blake2b(path, cancel_event=cancel_event)
+    except OSError:
+        return ""
+
+
+def _archive_top_level_collision(
+    dst_path: Path,
+    conflict_ctx: _ConflictContext,
+    *,
+    src_mtime_ns: int,
+    cancel_event: threading.Event | None,
+) -> None:
+    d_st = os.lstat(dst_path)
+    loser_sz = d_st.st_size if stat.S_ISREG(d_st.st_mode) else 0
+    loser_b2 = (
+        _safe_hash_for_conflict(
+            dst_path, verify_checksum=conflict_ctx.verify_checksum, cancel_event=cancel_event
+        )
+        if stat.S_ISREG(d_st.st_mode)
+        else ""
+    )
+    conflict_ctx.archive_and_record(
+        dst_path,
+        ".",
+        reason="type-collision",
+        winner_mtime_ns=src_mtime_ns,
+        loser_size=loser_sz,
+        loser_mtime_ns=d_st.st_mtime_ns,
+        loser_blake2b=loser_b2,
+    )
+
+
+def _merge_tree_into_existing(
+    src_root: Path,
+    dst_root: Path,
+    *,
+    active_backend: SystemBackend,
+    verify_checksum: bool,
+    non_posix: bool,
+    cancel_event: threading.Event | None,
+    progress_cb: Callable[[int, int], None] | None,
+    total_bytes: int,
+    bytes_done_ref: list[int],
+    files_copied_ref: list[int],
+    symlinks_copied_ref: list[int],
+    hardlinks_linked_ref: list[int],
+    preserve_owner: bool,
+    exclude_names: frozenset[str],
+    allow_overwrite: bool,
+    update_only: bool,
+    conflict_ctx: _ConflictContext,
+    from_stage: bool,
+    stage_dir_meta: Mapping[str, os.stat_result] | None = None,
+) -> list[tuple[Path, os.stat_result]]:
+    """Merge src_root (live source or staged dir) into pre-existing dst_root without clobbering."""
+    inode_map: dict[tuple[int, int], Path] = {}
+    dir_meta_records: list[tuple[Path, os.stat_result]] = []
+    should_archive_overwrites = (not allow_overwrite) or (conflict_ctx.conflict_root is not None)
+    noreplace_writes = not allow_overwrite
+
+    def _file_progress(file_base: int) -> Callable[[int, int], None] | None:
+        if progress_cb is None:
+            return None
+
+        def _cb(done_in_file: int, _file_total: int) -> None:
+            progress_cb(min(total_bytes, file_base + done_in_file), total_bytes)
+
+        return _cb
+
+    def _copy_single(src_f: Path, dst_f: Path) -> FileCopyResult:
+        res = copy_file_verified(
+            src_f,
+            dst_f,
+            backend=active_backend,
+            verify_checksum=verify_checksum,
+            non_posix=non_posix,
+            cancel_event=cancel_event,
+            progress_cb=_file_progress(bytes_done_ref[0]),
+            preserve_owner=preserve_owner,
+            atomic=True,
+            noreplace=noreplace_writes,
+            sync_file=True,
+            sync_parent_dir=True,
+        )
+        bytes_done_ref[0] += res.bytes_copied
+        files_copied_ref[0] += 1
+        return res
+
+    def _place_reg_file(s_entry: Path, d_entry: Path, st: os.stat_result) -> str:
+        if from_stage:
+            _fsync_staged_file(s_entry)
+            _commit_temp_file(s_entry, d_entry, active_backend, noreplace=noreplace_writes)
+            return _safe_hash_for_conflict(
+                d_entry, verify_checksum=verify_checksum, cancel_event=cancel_event
+            )
+        linked, res = _try_hardlink_or_copy(
+            s_entry,
+            d_entry,
+            st,
+            inode_map,
+            non_posix=non_posix,
+            atomic=True,
+            copy_fn=_copy_single,
+            backend=active_backend,
+            noreplace=noreplace_writes,
+        )
+        if linked:
+            hardlinks_linked_ref[0] += 1
+            bytes_done_ref[0] += st.st_size
+            if progress_cb is not None:
+                progress_cb(bytes_done_ref[0], total_bytes)
+            return _safe_hash_for_conflict(
+                d_entry, verify_checksum=verify_checksum, cancel_event=cancel_event
+            )
+        assert res is not None
+        return res.blake2b
+
+    def _place_symlink(s_entry: Path, d_entry: Path, target: str, st: os.stat_result) -> None:
+        if from_stage:
+            _commit_temp_file(s_entry, d_entry, active_backend, noreplace=noreplace_writes)
+        else:
+            _create_temp_symlink(
+                target, d_entry, st, backend=active_backend, noreplace=noreplace_writes
+            )
+            symlinks_copied_ref[0] += 1
+
+    stack: list[tuple[Path, Path, str]] = [(src_root, dst_root, "")]
+    while stack:
+        _check_cancelled(cancel_event, f"{src_root} -> {dst_root}")
+        cur_src, cur_dst, cur_rel = stack.pop()
+        if stage_dir_meta is not None and cur_rel in stage_dir_meta:
+            cur_src_st = stage_dir_meta[cur_rel]
+        else:
+            cur_src_st = os.lstat(cur_src)
+        if os.path.lexists(cur_dst) and (not os.path.isdir(cur_dst) or os.path.islink(cur_dst)):
+            d_st = os.lstat(cur_dst)
+            l_b2 = (
+                _safe_hash_for_conflict(
+                    cur_dst, verify_checksum=verify_checksum, cancel_event=cancel_event
+                )
+                if stat.S_ISREG(d_st.st_mode)
+                else ""
+            )
+            conflict_ctx.archive_and_record(
+                cur_dst,
+                cur_rel or ".",
+                reason="type-collision",
+                winner_mtime_ns=cur_src_st.st_mtime_ns,
+                loser_size=d_st.st_size if stat.S_ISREG(d_st.st_mode) else 0,
+                loser_mtime_ns=d_st.st_mtime_ns,
+                loser_blake2b=l_b2,
+            )
+        os.makedirs(cur_dst, exist_ok=True)
+        dir_meta_records.append((cur_dst, cur_src_st))
+
+        with os.scandir(cur_src) as it:
+            entries = sorted(it, key=lambda e: os.fsencode(e.name))
+
+        for entry in entries:
+            if _is_ignored_sync_name(entry.name, exclude_names):
+                continue
+            st = entry.stat(follow_symlinks=False)
+            s_entry = Path(entry.path)
+            d_entry = cur_dst / entry.name
+            rel = f"{cur_rel}/{entry.name}" if cur_rel else entry.name
+
+            if stat.S_ISDIR(st.st_mode):
+                if os.path.lexists(d_entry) and (not os.path.isdir(d_entry) or os.path.islink(d_entry)):
+                    d_st = os.lstat(d_entry)
+                    l_b2 = (
+                        _safe_hash_for_conflict(
+                            d_entry, verify_checksum=verify_checksum, cancel_event=cancel_event
+                        )
+                        if stat.S_ISREG(d_st.st_mode)
+                        else ""
+                    )
+                    conflict_ctx.archive_and_record(
+                        d_entry,
+                        rel,
+                        reason="type-collision",
+                        winner_mtime_ns=st.st_mtime_ns,
+                        loser_size=d_st.st_size if stat.S_ISREG(d_st.st_mode) else 0,
+                        loser_mtime_ns=d_st.st_mtime_ns,
+                        loser_blake2b=l_b2,
+                    )
+                stack.append((s_entry, d_entry, rel))
+                continue
+
+            if stat.S_ISLNK(st.st_mode):
+                if non_posix:
+                    continue
+                target = os.readlink(s_entry)
+                if os.path.lexists(d_entry):
+                    d_st = os.lstat(d_entry)
+                    if stat.S_ISLNK(d_st.st_mode):
+                        if os.readlink(d_entry) == target:
+                            continue
+                        if not allow_overwrite and d_st.st_mtime_ns > st.st_mtime_ns:
+                            continue
+                    if should_archive_overwrites or not stat.S_ISLNK(d_st.st_mode):
+                        l_b2 = (
+                            _safe_hash_for_conflict(
+                                d_entry, verify_checksum=verify_checksum, cancel_event=cancel_event
+                            )
+                            if stat.S_ISREG(d_st.st_mode)
+                            else ""
+                        )
+                        conflict_ctx.archive_and_record(
+                            d_entry,
+                            rel,
+                            reason="type-collision"
+                            if not stat.S_ISLNK(d_st.st_mode)
+                            else "content-conflict",
+                            winner_mtime_ns=st.st_mtime_ns,
+                            loser_size=d_st.st_size if stat.S_ISREG(d_st.st_mode) else 0,
+                            loser_mtime_ns=d_st.st_mtime_ns,
+                            loser_blake2b=l_b2,
+                        )
+                    elif stat.S_ISDIR(d_st.st_mode):
+                        conflict_ctx.archive_and_record(
+                            d_entry,
+                            rel,
+                            reason="type-collision",
+                            winner_mtime_ns=st.st_mtime_ns,
+                            loser_mtime_ns=d_st.st_mtime_ns,
+                        )
+                try:
+                    _place_symlink(s_entry, d_entry, target, st)
+                except FileExistsError:
+                    if os.path.lexists(d_entry) and not allow_overwrite:
+                        d_st = os.lstat(d_entry)
+                        if stat.S_ISLNK(d_st.st_mode) and (
+                            os.readlink(d_entry) == target or d_st.st_mtime_ns > st.st_mtime_ns
+                        ):
+                            continue
+                        l_b2 = (
+                            _safe_hash_for_conflict(
+                                d_entry, verify_checksum=verify_checksum, cancel_event=cancel_event
+                            )
+                            if stat.S_ISREG(d_st.st_mode)
+                            else ""
+                        )
+                        conflict_ctx.archive_and_record(
+                            d_entry,
+                            rel,
+                            reason="type-collision"
+                            if not stat.S_ISLNK(d_st.st_mode)
+                            else "content-conflict",
+                            winner_mtime_ns=st.st_mtime_ns,
+                            loser_size=d_st.st_size if stat.S_ISREG(d_st.st_mode) else 0,
+                            loser_mtime_ns=d_st.st_mtime_ns,
+                            loser_blake2b=l_b2,
+                        )
+                        _place_symlink(s_entry, d_entry, target, st)
+                    else:
+                        raise
+                continue
+
+            if not stat.S_ISREG(st.st_mode):
+                _validate_regular_lstat(st, entry.path)
+
+            # Regular file merge + conflict resolution
+            for _attempt in range(2):
+                if not os.path.lexists(d_entry):
+                    try:
+                        _place_reg_file(s_entry, d_entry, st)
+                        break
+                    except FileExistsError:
+                        if allow_overwrite:
+                            raise
+                        continue
+
+                d_st = os.lstat(d_entry)
+                if not stat.S_ISREG(d_st.st_mode):
+                    conflict_ctx.archive_and_record(
+                        d_entry,
+                        rel,
+                        reason="type-collision",
+                        winner_size=st.st_size,
+                        winner_mtime_ns=st.st_mtime_ns,
+                        winner_blake2b=_safe_hash_for_conflict(
+                            s_entry, verify_checksum=verify_checksum, cancel_event=cancel_event
+                        ),
+                        loser_mtime_ns=d_st.st_mtime_ns,
+                    )
+                    try:
+                        _place_reg_file(s_entry, d_entry, st)
+                        break
+                    except FileExistsError:
+                        if allow_overwrite:
+                            raise
+                        continue
+
+                # Both s_entry and d_entry are regular files
+                same_mtime = d_st.st_mtime_ns == st.st_mtime_ns or (
+                    non_posix
+                    and abs(d_st.st_mtime_ns - st.st_mtime_ns) <= NON_POSIX_MTIME_TOLERANCE_NS
+                )
+                if d_st.st_mtime_ns > st.st_mtime_ns and not (non_posix and same_mtime):
+                    if not from_stage:
+                        bytes_done_ref[0] += st.st_size
+                        if progress_cb is not None:
+                            progress_cb(bytes_done_ref[0], total_bytes)
+                    break
+
+                if same_mtime and d_st.st_size == st.st_size:
+                    if update_only and not from_stage:
+                        bytes_done_ref[0] += st.st_size
+                        if progress_cb is not None:
+                            progress_cb(bytes_done_ref[0], total_bytes)
+                        break
+                    s_hash = _safe_hash_for_conflict(
+                        s_entry, verify_checksum=True, cancel_event=cancel_event
+                    )
+                    d_hash = _safe_hash_for_conflict(
+                        d_entry, verify_checksum=True, cancel_event=cancel_event
+                    )
+                    if not verify_checksum or (s_hash and s_hash == d_hash):
+                        if not from_stage:
+                            bytes_done_ref[0] += st.st_size
+                            if progress_cb is not None:
+                                progress_cb(bytes_done_ref[0], total_bytes)
+                        break
+                    # Same mtime & size, differing content
+                elif same_mtime and d_st.st_size > st.st_size and not allow_overwrite:
+                    if not from_stage:
+                        bytes_done_ref[0] += st.st_size
+                        if progress_cb is not None:
+                            progress_cb(bytes_done_ref[0], total_bytes)
+                    break
+                elif st.st_size == d_st.st_size and (verify_checksum or should_archive_overwrites):
+                    s_hash = _safe_hash_for_conflict(
+                        s_entry, verify_checksum=True, cancel_event=cancel_event
+                    )
+                    d_hash = _safe_hash_for_conflict(
+                        d_entry, verify_checksum=True, cancel_event=cancel_event
+                    )
+                    if s_hash and s_hash == d_hash:
+                        if st.st_mtime_ns > d_st.st_mtime_ns:
+                            _apply_path_metadata(
+                                d_entry,
+                                st,
+                                preserve_owner=preserve_owner,
+                                non_posix=non_posix,
+                            )
+                        if not from_stage:
+                            bytes_done_ref[0] += st.st_size
+                            if progress_cb is not None:
+                                progress_cb(bytes_done_ref[0], total_bytes)
+                        break
+                else:
+                    s_hash = _safe_hash_for_conflict(
+                        s_entry, verify_checksum=verify_checksum, cancel_event=cancel_event
+                    )
+                    d_hash = _safe_hash_for_conflict(
+                        d_entry, verify_checksum=verify_checksum, cancel_event=cancel_event
+                    )
+
+                if should_archive_overwrites:
+                    conflict_ctx.archive_and_record(
+                        d_entry,
+                        rel,
+                        reason="content-conflict",
+                        winner_size=st.st_size,
+                        winner_mtime_ns=st.st_mtime_ns,
+                        winner_blake2b=s_hash,
+                        loser_size=d_st.st_size,
+                        loser_mtime_ns=d_st.st_mtime_ns,
+                        loser_blake2b=d_hash,
+                    )
+                try:
+                    _place_reg_file(s_entry, d_entry, st)
+                    break
+                except FileExistsError:
+                    if allow_overwrite:
+                        raise
+                    continue
+
+    for d_path, d_st in reversed(dir_meta_records):
+        _apply_path_metadata(
+            d_path, d_st, preserve_owner=preserve_owner, non_posix=non_posix
+        )
+        _fsync_dir(d_path)
+    _fsync_dir(dst_root.parent)
+    return dir_meta_records
+
+
 def copy_tree_verified(
     src_dir: str | Path,
     dst_dir: str | Path,
@@ -935,33 +2176,59 @@ def copy_tree_verified(
     archive_dir: str | Path | None = None,
     preserve_owner: bool = True,
     exclude_names: frozenset[str] = DEFAULT_SYNC_EXCLUDES,
+    allow_overwrite: bool = False,
+    conflict_archive_root: str | Path | None = None,
+    conflict_disk_label: str = "",
+    conflict_recorder: Callable[[ReplicaConflict], None] | None = None,
+    conflict_unit_rel: str = "",
 ) -> TreeCopyResult:
-    """Recursively copy a directory tree with symlinks, hardlinks, bottom-up mtimes, and atomic swap."""
+    """Recursively copy a directory tree with symlinks, hardlinks, bottom-up mtimes, and never-clobber."""
     active_backend = _resolve_backend(backend)
     src_path = Path(src_dir)
     dst_path = Path(dst_dir)
     _check_cancelled(cancel_event, f"{src_path} -> {dst_path}")
 
-    src_root_st = os.lstat(src_path)
-    if not stat.S_ISDIR(src_root_st.st_mode):
-        raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), os.fspath(src_path))
+    conflict_ctx = _resolve_conflict_context(
+        src_path,
+        dst_path,
+        conflict_archive_root=conflict_archive_root,
+        conflict_disk_label=conflict_disk_label,
+        conflict_recorder=conflict_recorder,
+        conflict_unit_rel=conflict_unit_rel,
+        backend=active_backend,
+        verify_checksum=verify_checksum,
+        non_posix=non_posix,
+    )
 
     if active_backend.is_simulate and isinstance(active_backend, SimulateOverlayBackend):
+        if not active_backend.is_dir(src_path):
+            raise NotADirectoryError(
+                errno.ENOTDIR, os.strerror(errno.ENOTDIR), os.fspath(src_path)
+            )
+        arch_path = Path(archive_dir) if archive_dir is not None else None
         return _copy_tree_simulate(
             src_path,
             dst_path,
             active_backend,
             update_only=update_only,
+            allow_overwrite=allow_overwrite,
+            archive_dir=arch_path,
+            conflict_ctx=conflict_ctx,
+            verify_checksum=verify_checksum,
             cancel_event=cancel_event,
             progress_cb=progress_cb,
             exclude_names=exclude_names,
         )
 
+    src_root_st = os.lstat(src_path)
+    if not stat.S_ISDIR(src_root_st.st_mode):
+        raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), os.fspath(src_path))
+
     total_bytes = _scan_src_tree_bytes(src_path, exclude_names)
-    bytes_done = 0
-    files_copied = 0
-    symlinks_copied = 0
-    hardlinks_linked = 0
+    bytes_done_ref = [0]
+    files_copied_ref = [0]
+    symlinks_copied_ref = [0]
+    hardlinks_linked_ref = [0]
     dir_meta_records: list[tuple[Path, os.stat_result]] = []
     inode_map: dict[tuple[int, int], Path] = {}
 
@@ -974,8 +2241,7 @@ def copy_tree_verified(
 
         return _cb
 
-    def _copy_single(src_f: Path, dst_f: Path, *, atomic_file: bool) -> FileCopyResult:
-        nonlocal bytes_done, files_copied
+    def _copy_staged_single(src_f: Path, dst_f: Path) -> FileCopyResult:
         res = copy_file_verified(
             src_f,
             dst_f,
@@ -983,106 +2249,60 @@ def copy_tree_verified(
             verify_checksum=verify_checksum,
             non_posix=non_posix,
             cancel_event=cancel_event,
-            progress_cb=_file_progress(bytes_done),
+            progress_cb=_file_progress(bytes_done_ref[0]),
             preserve_owner=preserve_owner,
-            atomic=atomic_file,
+            atomic=False,
+            sync_file=False,
+            sync_parent_dir=False,
         )
-        bytes_done += res.bytes_copied
-        files_copied += 1
+        bytes_done_ref[0] += res.bytes_copied
+        files_copied_ref[0] += 1
         return res
 
-    merge_into_existing = (
-        update_only and os.path.isdir(dst_path) and not os.path.islink(dst_path)
+    dst_is_dir = os.path.isdir(dst_path) and not os.path.islink(dst_path)
+    merge_into_existing = (update_only and dst_is_dir) or (
+        not allow_overwrite and archive_dir is None and dst_is_dir
     )
 
     if merge_into_existing:
-        stack: list[tuple[Path, Path]] = [(src_path, dst_path)]
-        while stack:
-            _check_cancelled(cancel_event, f"{src_path} -> {dst_path}")
-            cur_src, cur_dst = stack.pop()
-            cur_src_st = os.lstat(cur_src)
-            os.makedirs(cur_dst, exist_ok=True)
-            dir_meta_records.append((cur_dst, cur_src_st))
-
-            with os.scandir(cur_src) as it:
-                entries = sorted(it, key=lambda e: os.fsencode(e.name))
-            for entry in entries:
-                if _is_ignored_sync_name(entry.name, exclude_names):
-                    continue
-                st = entry.stat(follow_symlinks=False)
-                s_entry = Path(entry.path)
-                d_entry = cur_dst / entry.name
-                if stat.S_ISDIR(st.st_mode):
-                    if os.path.lexists(d_entry) and not os.path.isdir(d_entry):
-                        os.unlink(d_entry)
-                    stack.append((s_entry, d_entry))
-                elif stat.S_ISLNK(st.st_mode):
-                    if non_posix:
-                        continue
-                    target = os.readlink(s_entry)
-                    should_link = not os.path.lexists(d_entry)
-                    if not should_link:
-                        d_st = os.lstat(d_entry)
-                        if not stat.S_ISLNK(d_st.st_mode) or (
-                            st.st_mtime_ns > d_st.st_mtime_ns
-                            or os.readlink(d_entry) != target
-                        ):
-                            should_link = True
-                    if should_link:
-                        if os.path.isdir(d_entry) and not os.path.islink(d_entry):
-                            shutil.rmtree(d_entry)
-                        _create_temp_symlink(target, d_entry, st)
-                        symlinks_copied += 1
-                elif stat.S_ISREG(st.st_mode):
-                    skip = False
-                    if os.path.lexists(d_entry):
-                        d_st = os.lstat(d_entry)
-                        if stat.S_ISREG(d_st.st_mode):
-                            if d_st.st_mtime_ns > st.st_mtime_ns or (
-                                d_st.st_mtime_ns == st.st_mtime_ns
-                                and d_st.st_size == st.st_size
-                            ):
-                                skip = True
-                        elif stat.S_ISDIR(d_st.st_mode):
-                            shutil.rmtree(d_entry)
-                    if skip:
-                        bytes_done += st.st_size
-                        if progress_cb is not None:
-                            progress_cb(bytes_done, total_bytes)
-                        continue
-                    linked, _ = _try_hardlink_or_copy(
-                        s_entry,
-                        d_entry,
-                        st,
-                        inode_map,
-                        non_posix=non_posix,
-                        atomic=True,
-                        copy_fn=lambda sf, df: _copy_single(sf, df, atomic_file=True),
-                    )
-                    if linked:
-                        hardlinks_linked += 1
-                        bytes_done += st.st_size
-                        if progress_cb is not None:
-                            progress_cb(bytes_done, total_bytes)
-                else:
-                    _validate_regular_lstat(st, entry.path)
-
-        for d_path, d_st in reversed(dir_meta_records):
-            _apply_path_metadata(
-                d_path, d_st, preserve_owner=preserve_owner, non_posix=non_posix
-            )
-            _fsync_dir(d_path)
-        _fsync_dir(dst_path.parent)
+        merged_dirs = _merge_tree_into_existing(
+            src_path,
+            dst_path,
+            active_backend=active_backend,
+            verify_checksum=verify_checksum,
+            non_posix=non_posix,
+            cancel_event=cancel_event,
+            progress_cb=progress_cb,
+            total_bytes=total_bytes,
+            bytes_done_ref=bytes_done_ref,
+            files_copied_ref=files_copied_ref,
+            symlinks_copied_ref=symlinks_copied_ref,
+            hardlinks_linked_ref=hardlinks_linked_ref,
+            preserve_owner=preserve_owner,
+            exclude_names=exclude_names,
+            allow_overwrite=allow_overwrite,
+            update_only=update_only,
+            conflict_ctx=conflict_ctx,
+            from_stage=False,
+        )
         if progress_cb is not None:
             progress_cb(total_bytes, total_bytes)
         return TreeCopyResult(
             src_dir=os.fspath(src_path),
             dst_dir=os.fspath(dst_path),
-            bytes_copied=bytes_done,
-            files_copied=files_copied,
-            symlinks_copied=symlinks_copied,
-            hardlinks_linked=hardlinks_linked,
-            dirs_synced=len(dir_meta_records),
+            bytes_copied=bytes_done_ref[0],
+            files_copied=files_copied_ref[0],
+            symlinks_copied=symlinks_copied_ref[0],
+            hardlinks_linked=hardlinks_linked_ref[0],
+            dirs_synced=len(merged_dirs),
+        )
+
+    if not allow_overwrite and archive_dir is None and os.path.lexists(dst_path) and not dst_is_dir:
+        _archive_top_level_collision(
+            dst_path,
+            conflict_ctx,
+            src_mtime_ns=src_root_st.st_mtime_ns,
+            cancel_event=cancel_event,
         )
 
     os.makedirs(dst_path.parent, exist_ok=True)
@@ -1090,16 +2310,18 @@ def copy_tree_verified(
     stage_dir = dst_path.parent / f".pelago-tmp.{token}"
     os.mkdir(stage_dir, 0o700)
     committed = False
+    stage_rel_meta: dict[str, os.stat_result] = {}
 
     try:
-        stack = [(src_path, stage_dir)]
+        stack: list[tuple[Path, Path, str]] = [(src_path, stage_dir, "")]
         while stack:
             _check_cancelled(cancel_event, f"{src_path} -> {dst_path}")
-            cur_src, cur_dst = stack.pop()
+            cur_src, cur_dst, cur_rel = stack.pop()
             cur_src_st = os.lstat(cur_src)
             if cur_dst != stage_dir:
                 os.mkdir(cur_dst, 0o700)
             dir_meta_records.append((cur_dst, cur_src_st))
+            stage_rel_meta[cur_rel] = cur_src_st
 
             with os.scandir(cur_src) as it:
                 entries = sorted(it, key=lambda e: os.fsencode(e.name))
@@ -1109,8 +2331,9 @@ def copy_tree_verified(
                 st = entry.stat(follow_symlinks=False)
                 s_entry = Path(entry.path)
                 d_entry = cur_dst / entry.name
+                rel = f"{cur_rel}/{entry.name}" if cur_rel else entry.name
                 if stat.S_ISDIR(st.st_mode):
-                    stack.append((s_entry, d_entry))
+                    stack.append((s_entry, d_entry, rel))
                 elif stat.S_ISLNK(st.st_mode):
                     if non_posix:
                         continue
@@ -1124,7 +2347,7 @@ def copy_tree_verified(
                             non_posix=non_posix,
                             follow_symlinks=False,
                         )
-                        symlinks_copied += 1
+                        symlinks_copied_ref[0] += 1
                     except OSError as exc:
                         if not non_posix or exc.errno not in (
                             errno.EPERM,
@@ -1141,13 +2364,13 @@ def copy_tree_verified(
                         inode_map,
                         non_posix=non_posix,
                         atomic=False,
-                        copy_fn=lambda sf, df: _copy_single(sf, df, atomic_file=False),
+                        copy_fn=_copy_staged_single,
                     )
                     if linked:
-                        hardlinks_linked += 1
-                        bytes_done += st.st_size
+                        hardlinks_linked_ref[0] += 1
+                        bytes_done_ref[0] += st.st_size
                         if progress_cb is not None:
-                            progress_cb(bytes_done, total_bytes)
+                            progress_cb(bytes_done_ref[0], total_bytes)
                 else:
                     _validate_regular_lstat(st, entry.path)
 
@@ -1158,28 +2381,97 @@ def copy_tree_verified(
             _fsync_dir(d_path)
 
         arch_path = Path(archive_dir) if archive_dir is not None else None
-        _commit_staged_dir(
-            stage_dir,
-            dst_path,
-            active_backend,
-            atomic_swap=atomic_swap,
-            archive_dir=arch_path,
-            token=token,
-        )
-        committed = True
+        try:
+            _commit_staged_dir(
+                stage_dir,
+                dst_path,
+                active_backend,
+                atomic_swap=atomic_swap,
+                archive_dir=arch_path,
+                token=token,
+                allow_overwrite=allow_overwrite,
+            )
+            committed = True
+        except FileExistsError:
+            if allow_overwrite or arch_path is not None:
+                raise
+            # Mid-copy destination creation race: fall back cleanly without clobbering.
+            for d_path, d_st in dir_meta_records:
+                with suppress(OSError):
+                    os.chmod(d_path, 0o700 | stat.S_IMODE(d_st.st_mode))
+            if os.path.lexists(dst_path) and (
+                not os.path.isdir(dst_path) or os.path.islink(dst_path)
+            ):
+                _archive_top_level_collision(
+                    dst_path,
+                    conflict_ctx,
+                    src_mtime_ns=src_root_st.st_mtime_ns,
+                    cancel_event=cancel_event,
+                )
+                try:
+                    for d_path, d_st in reversed(dir_meta_records):
+                        _apply_path_metadata(
+                            d_path, d_st, preserve_owner=preserve_owner, non_posix=non_posix
+                        )
+                    _commit_staged_dir(
+                        stage_dir,
+                        dst_path,
+                        active_backend,
+                        atomic_swap=atomic_swap,
+                        archive_dir=arch_path,
+                        token=token,
+                        allow_overwrite=False,
+                    )
+                    committed = True
+                except FileExistsError:
+                    for d_path, d_st in dir_meta_records:
+                        with suppress(OSError):
+                            os.chmod(d_path, 0o700 | stat.S_IMODE(d_st.st_mode))
+                    committed = False
+            if not committed:
+                merged_dirs = _merge_tree_into_existing(
+                    stage_dir,
+                    dst_path,
+                    active_backend=active_backend,
+                    verify_checksum=verify_checksum,
+                    non_posix=non_posix,
+                    cancel_event=cancel_event,
+                    progress_cb=progress_cb,
+                    total_bytes=total_bytes,
+                    bytes_done_ref=bytes_done_ref,
+                    files_copied_ref=files_copied_ref,
+                    symlinks_copied_ref=symlinks_copied_ref,
+                    hardlinks_linked_ref=hardlinks_linked_ref,
+                    preserve_owner=preserve_owner,
+                    exclude_names=exclude_names,
+                    allow_overwrite=False,
+                    update_only=update_only,
+                    conflict_ctx=conflict_ctx,
+                    from_stage=True,
+                    stage_dir_meta=stage_rel_meta,
+                )
+                dir_meta_records = merged_dirs
+                committed = True
+
         if progress_cb is not None:
             progress_cb(total_bytes, total_bytes)
         return TreeCopyResult(
             src_dir=os.fspath(src_path),
             dst_dir=os.fspath(dst_path),
-            bytes_copied=bytes_done,
-            files_copied=files_copied,
-            symlinks_copied=symlinks_copied,
-            hardlinks_linked=hardlinks_linked,
+            bytes_copied=bytes_done_ref[0],
+            files_copied=files_copied_ref[0],
+            symlinks_copied=symlinks_copied_ref[0],
+            hardlinks_linked=hardlinks_linked_ref[0],
             dirs_synced=len(dir_meta_records),
         )
     finally:
-        if not committed and os.path.lexists(stage_dir):
+        if os.path.lexists(stage_dir):
+            for root_walk, dirs_walk, _files_walk in os.walk(stage_dir, topdown=True):
+                with suppress(OSError):
+                    os.chmod(root_walk, 0o700)
+                for dw in dirs_walk:
+                    with suppress(OSError):
+                        os.chmod(os.path.join(root_walk, dw), 0o700)
             shutil.rmtree(stage_dir, ignore_errors=True)
 
 
@@ -1259,6 +2551,46 @@ def _matches_include_prefixes(rel_path: str, prefixes: tuple[str, ...]) -> bool:
     return False
 
 
+def _normalize_skip_relpaths(skip_relpaths: AbstractSet[str]) -> frozenset[str]:
+    cleaned: set[str] = set()
+    for raw in skip_relpaths:
+        p = raw.lstrip("/")
+        while p.startswith("./"):
+            p = p[2:]
+        p = p.rstrip("/")
+        while "//" in p:
+            p = p.replace("//", "/")
+        if p and p != ".":
+            cleaned.add(p)
+    return frozenset(cleaned)
+
+
+def _is_skipped_relpath(rel_path: str, skip_set: frozenset[str]) -> bool:
+    if not skip_set:
+        return False
+    cur = rel_path.strip("/")
+    while cur:
+        if cur in skip_set:
+            return True
+        if "/" not in cur:
+            break
+        cur = cur.rsplit("/", 1)[0]
+    return False
+
+
+def _skipped_ancestor_dirs(skip_set: frozenset[str]) -> frozenset[str]:
+    if not skip_set:
+        return frozenset()
+    ancestors: set[str] = set()
+    for rel in skip_set:
+        cur = rel
+        while "/" in cur:
+            cur = cur.rsplit("/", 1)[0]
+            if cur:
+                ancestors.add(cur)
+    return frozenset(ancestors)
+
+
 def _sync_dir_simulate(
     src_path: Path,
     dst_path: Path,
@@ -1273,6 +2605,7 @@ def _sync_dir_simulate(
     progress_cb: Callable[[int, int], None] | None,
     exclude_names: frozenset[str],
     include_prefixes: tuple[str, ...],
+    skip_set: frozenset[str],
 ) -> TransferResult:
     t0 = time.monotonic()
     bytes_copied = 0
@@ -1292,6 +2625,8 @@ def _sync_dir_simulate(
             if _is_ignored_sync_name(entry.name, exclude_names):
                 continue
             rel = f"{cur_rel}/{entry.name}" if cur_rel else entry.name
+            if _is_skipped_relpath(rel, skip_set):
+                continue
             st = entry.stat(follow_symlinks=False)
             dst_entry = dst_path / rel
             if stat.S_ISDIR(st.st_mode):
@@ -1331,6 +2666,8 @@ def _sync_dir_simulate(
                 if _is_ignored_sync_name(entry.name, exclude_names):
                     continue
                 rel = f"{cur_rel}/{entry.name}" if cur_rel else entry.name
+                if _is_skipped_relpath(rel, skip_set):
+                    continue
                 d_entry = Path(entry.path)
                 st = entry.stat(follow_symlinks=False)
                 if stat.S_ISDIR(st.st_mode):
@@ -1372,12 +2709,15 @@ def sync_dir_incremental(
     preserve_owner: bool = True,
     exclude_names: frozenset[str] = DEFAULT_SYNC_EXCLUDES,
     include_prefixes: tuple[str, ...] = (),
+    skip_relpaths: AbstractSet[str] = frozenset(),
 ) -> TransferResult:
     """Perform file-level incremental directory sync supporting mirror/additive/archive modes."""
     t0 = time.monotonic()
     active_backend = _resolve_backend(backend)
     src_path = Path(src_dir)
     dst_path = Path(dst_dir)
+    skip_set = _normalize_skip_relpaths(skip_relpaths)
+    skip_ancestors = _skipped_ancestor_dirs(skip_set)
     is_archive = mode == MirrorMode.ARCHIVE or archive_deleted
     ts = archive_timestamp or datetime.now().strftime("%Y%m%d-%H%M%S")
     effective_archive_root = (
@@ -1419,6 +2759,7 @@ def sync_dir_incremental(
                 progress_cb=progress_cb,
                 exclude_names=exclude_names,
                 include_prefixes=include_prefixes,
+                skip_set=skip_set,
             )
 
         os.makedirs(dst_path, exist_ok=True)
@@ -1444,6 +2785,8 @@ def sync_dir_incremental(
                 if _is_ignored_sync_name(entry.name, exclude_names):
                     continue
                 rel = f"{cur_rel}/{entry.name}" if cur_rel else entry.name
+                if _is_skipped_relpath(rel, skip_set):
+                    continue
                 st = entry.stat(follow_symlinks=False)
                 s_entry = Path(entry.path)
                 if stat.S_ISDIR(st.st_mode):
@@ -1565,6 +2908,8 @@ def sync_dir_incremental(
                     if _is_ignored_sync_name(entry.name, exclude_names):
                         continue
                     rel = f"{cur_rel}/{entry.name}" if cur_rel else entry.name
+                    if _is_skipped_relpath(rel, skip_set):
+                        continue
                     d_entry = Path(entry.path)
                     st = entry.stat(follow_symlinks=False)
                     if stat.S_ISDIR(st.st_mode):
@@ -1584,7 +2929,12 @@ def sync_dir_incremental(
             for d_entry, rel in sorted(
                 dst_dirs_postorder, key=lambda item: item[1].count("/"), reverse=True
             ):
-                if rel not in src_dirs and _matches_include_prefixes(rel, include_prefixes):
+                if (
+                    rel not in src_dirs
+                    and not _is_skipped_relpath(rel, skip_set)
+                    and rel not in skip_ancestors
+                    and _matches_include_prefixes(rel, include_prefixes)
+                ):
                     with suppress(OSError):
                         os.rmdir(d_entry)
 
@@ -2044,6 +3394,7 @@ def execute_transfer_job(
     backend: SystemBackend | None = None,
     cancel_event: threading.Event | None = None,
     progress_cb: Callable[[int, int], None] | None = None,
+    allow_overwrite: bool = False,
 ) -> TransferResult:
     """Execute a structured TransferJob via copier primitives and return TransferResult."""
     t0 = time.monotonic()
@@ -2089,7 +3440,9 @@ def execute_transfer_job(
                 job=job,
             )
 
-        if job.kind == TransferKind.STAGE_BACKFILL or job.noreplace:
+        if job.kind == TransferKind.STAGE_BACKFILL or (
+            job.noreplace and job.unit_type == "file"
+        ):
             fres = promote_backfill_file(
                 job.src_path,
                 job.dst_path,
@@ -2109,6 +3462,14 @@ def execute_transfer_job(
             )
 
         if job.unit_type == "dir":
+            dst_disk_lbl = (
+                os.path.basename(job.dst_disk.rstrip("/"))
+                if job.dst_disk
+                else (os.path.basename(Path(job.dst_branch).parent) if job.dst_branch else "")
+            )
+            conflict_arch_root = (
+                Path(job.dst_branch) / CONFLICT_DIR_NAME if job.dst_branch else None
+            )
             tres = copy_tree_verified(
                 job.src_path,
                 job.dst_path,
@@ -2119,6 +3480,10 @@ def execute_transfer_job(
                 progress_cb=progress_cb,
                 update_only=job.update_only,
                 atomic_swap=job.atomic_swap,
+                allow_overwrite=allow_overwrite,
+                conflict_archive_root=conflict_arch_root,
+                conflict_disk_label=dst_disk_lbl,
+                conflict_unit_rel=job.rel_path,
             )
             if job.remove_source:
                 safe_remove_copied_tree(
@@ -2178,6 +3543,7 @@ def execute_transfer_job(
 
 
 __all__ = [
+    "CONFLICT_DIR_NAME",
     "DEFAULT_CHUNK_SIZE",
     "DEFAULT_FADVISE_INTERVAL",
     "DEFAULT_PROGRESS_INTERVAL",
@@ -2191,10 +3557,13 @@ __all__ = [
     "SpecialFileError",
     "TransferCancelledError",
     "TreeCopyResult",
+    "archive_to_conflicts",
+    "compute_file_blake2b",
     "copy_file_verified",
     "copy_tree_verified",
     "execute_transfer_job",
     "promote_backfill_file",
+    "replicate_conflict_archive",
     "safe_remove_copied_file",
     "safe_remove_copied_tree",
     "sync_dir_incremental",

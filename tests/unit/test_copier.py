@@ -14,14 +14,19 @@ from pathlib import Path
 from unittest import mock
 
 from pelago.copier import (
+    CONFLICT_DIR_NAME,
     ChecksumMismatchError,
     SourceModifiedError,
     SpecialFileError,
     TransferCancelledError,
+    _commit_staged_dir,
+    archive_to_conflicts,
+    compute_file_blake2b,
     copy_file_verified,
     copy_tree_verified,
     execute_transfer_job,
     promote_backfill_file,
+    replicate_conflict_archive,
     safe_remove_copied_tree,
     sync_dir_incremental,
 )
@@ -29,10 +34,17 @@ from pelago.models import (
     MIB,
     FileInfo,
     MirrorMode,
+    ReplicaConflict,
     TransferJob,
     TransferKind,
 )
-from pelago.sys_ops import RENAME_EXCHANGE, SimulateOverlayBackend, TestBackend
+from pelago.sys_ops import (
+    RENAME_EXCHANGE,
+    RENAME_NOREPLACE,
+    RealLinuxBackend,
+    SimulateOverlayBackend,
+    TestBackend,
+)
 
 
 class TestCopierFilesAndTrees(unittest.TestCase):
@@ -311,11 +323,13 @@ class TestCopierFilesAndTrees(unittest.TestCase):
             self.assertEqual(os.lstat(dst_tree / "Season 1").st_mtime_ns, sub_ns[1])
             self.assertEqual(os.lstat(dst_tree).st_mtime_ns, root_ns[1])
 
-            # Atomic swap over existing destination via RENAME_EXCHANGE.
+            # Atomic swap over existing destination via RENAME_EXCHANGE (explicit allow_overwrite).
             (sub / "ep2.mkv").write_bytes(b"episode2")
             os.utime(sub, ns=sub_ns)
             os.utime(src_tree, ns=root_ns)
-            tres2 = copy_tree_verified(src_tree, dst_tree, atomic_swap=True)
+            tres2 = copy_tree_verified(
+                src_tree, dst_tree, atomic_swap=True, allow_overwrite=True
+            )
             self.assertTrue((dst_tree / "Season 1" / "ep2.mkv").is_file())
             self.assertEqual(tres2.files_copied, 2)
 
@@ -325,7 +339,9 @@ class TestCopierFilesAndTrees(unittest.TestCase):
                 "pelago.sys_ops.RealLinuxBackend.renameat2",
                 side_effect=OSError(errno.ENOSYS, "not implemented"),
             ) as mock_r2:
-                copy_tree_verified(src_tree, dst_tree, atomic_swap=True)
+                copy_tree_verified(
+                    src_tree, dst_tree, atomic_swap=True, allow_overwrite=True
+                )
                 self.assertEqual(mock_r2.call_args.args[4], RENAME_EXCHANGE)
             self.assertTrue((dst_tree / "Season 1" / "ep3.mkv").is_file())
 
@@ -618,6 +634,614 @@ class TestSyncBackfillAndSafeRemove(unittest.TestCase):
                 sorted(p.name for p in stage_root.iterdir()),
                 ["recent2.mkv", "sub"],
             )
+
+
+class TestCopierHardeningAndConflicts(unittest.TestCase):
+    """Tests for 1.1.0 copier hardening, small-file sync, conflicts, and skip_relpaths."""
+
+    def test_compute_file_blake2b_streaming_fadvise_cancel_and_specials(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            payload = os.urandom(40_000)
+            f = root / "blob.bin"
+            f.write_bytes(payload)
+
+            empty = root / "empty.bin"
+            empty.write_bytes(b"")
+            self.assertEqual(compute_file_blake2b(empty), hashlib.blake2b(b"").hexdigest())
+
+            fadvise_calls: list[tuple[int, int, int, int]] = []
+            orig_fadvise = getattr(os, "posix_fadvise", None)
+
+            def _spy_fadvise(fd: int, offset: int, length: int, advice: int) -> None:
+                fadvise_calls.append((fd, offset, length, advice))
+                if orig_fadvise is not None:
+                    orig_fadvise(fd, offset, length, advice)
+
+            with (
+                mock.patch("pelago.copier.DEFAULT_FADVISE_INTERVAL", 16_384),
+                mock.patch("os.posix_fadvise", side_effect=_spy_fadvise),
+            ):
+                digest = compute_file_blake2b(f, chunk_size=8_192)
+
+            self.assertEqual(digest, hashlib.blake2b(payload).hexdigest())
+            dontneed_calls = [
+                c for c in fadvise_calls if c[1] == 0 and c[2] == 0 and c[3] == os.POSIX_FADV_DONTNEED
+            ]
+            # At least 2 interval calls (at 16384 and 32768) + 1 EOF call.
+            self.assertGreaterEqual(len(dontneed_calls), 3)
+
+            # Cancel mid-stream after first chunk.
+            cancel_ev = threading.Event()
+            orig_read = os.read
+            reads = 0
+
+            def _cancelling_read(fd: int, n: int) -> bytes:
+                nonlocal reads
+                reads += 1
+                if reads >= 2:
+                    cancel_ev.set()
+                return orig_read(fd, n)
+
+            with (
+                mock.patch("os.read", side_effect=_cancelling_read),
+                self.assertRaises(TransferCancelledError),
+            ):
+                compute_file_blake2b(f, chunk_size=8_192, cancel_event=cancel_ev, context="test")
+
+            # Reject symlink and FIFO cleanly.
+            sym = root / "sym.bin"
+            os.symlink(f, sym)
+            with self.assertRaises(SpecialFileError):
+                compute_file_blake2b(sym)
+
+            fifo = root / "pipe.fifo"
+            os.mkfifo(fifo)
+            with self.assertRaises(SpecialFileError):
+                compute_file_blake2b(fifo)
+
+    def test_copy_file_verified_sync_flags_and_staged_vs_merge_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            small_src = root / "small.bin"
+            small_src.write_bytes(b"small-payload" * 100)
+
+            with (
+                mock.patch("pelago.copier._safe_fdatasync") as mock_fdata,
+                mock.patch("pelago.copier._fsync_dir") as mock_fsync_dir,
+            ):
+                res_true = copy_file_verified(
+                    small_src,
+                    root / "out_true" / "small.bin",
+                    sync_file=True,
+                    sync_parent_dir=True,
+                )
+            self.assertEqual(res_true.blake2b, hashlib.blake2b(small_src.read_bytes()).hexdigest())
+            self.assertEqual(mock_fdata.call_count, 2)
+            self.assertEqual(mock_fsync_dir.call_count, 1)
+
+            with (
+                mock.patch("pelago.copier._safe_fdatasync") as mock_fdata,
+                mock.patch("pelago.copier._fsync_dir") as mock_fsync_dir,
+            ):
+                res_false = copy_file_verified(
+                    small_src,
+                    root / "out_false" / "small.bin",
+                    sync_file=False,
+                    sync_parent_dir=False,
+                )
+            self.assertEqual(res_false.blake2b, res_true.blake2b)
+            self.assertEqual(mock_fdata.call_count, 0)
+            self.assertEqual(mock_fsync_dir.call_count, 0)
+
+            # Large file still executes 64MiB-window _flush_window fdatasync even with sync_file=False.
+            large_src = root / "large.bin"
+            large_src.write_bytes(b"L" * 24_000)
+            with (
+                mock.patch("pelago.copier._safe_fdatasync") as mock_fdata,
+                mock.patch("pelago.copier._fsync_dir") as mock_fsync_dir,
+            ):
+                res_large = copy_file_verified(
+                    large_src,
+                    root / "out_large" / "large.bin",
+                    chunk_size=4_096,
+                    fadvise_interval=8_192,
+                    sync_file=False,
+                    sync_parent_dir=False,
+                )
+            self.assertEqual(res_large.bytes_copied, 24_000)
+            self.assertGreaterEqual(mock_fdata.call_count, 2)
+            self.assertEqual(mock_fsync_dir.call_count, 0)
+
+            # Staged copy_tree_verified passes sync_file=False, sync_parent_dir=False, while
+            # merge_into_existing passes sync_file=True, sync_parent_dir=True.
+            src_tree = root / "tree_src"
+            src_tree.mkdir()
+            (src_tree / "a.bin").write_bytes(b"aaa")
+            dst_tree = root / "tree_dst"
+
+            seen_flags: list[tuple[bool, bool]] = []
+            orig_cfv = copy_file_verified
+
+            def _spy_cfv(*args: object, **kwargs: object) -> object:
+                seen_flags.append(
+                    (bool(kwargs.get("sync_file", True)), bool(kwargs.get("sync_parent_dir", True)))
+                )
+                return orig_cfv(*args, **kwargs)  # type: ignore[arg-type]
+
+            with mock.patch("pelago.copier.copy_file_verified", side_effect=_spy_cfv):
+                copy_tree_verified(src_tree, dst_tree)
+            self.assertEqual(seen_flags, [(False, False)])
+
+            (src_tree / "b.bin").write_bytes(b"bbb")
+            seen_flags.clear()
+            with mock.patch("pelago.copier.copy_file_verified", side_effect=_spy_cfv):
+                copy_tree_verified(src_tree, dst_tree, update_only=True)
+            self.assertEqual(seen_flags, [(True, True)])
+
+    def test_commit_staged_dir_noreplace_and_refuses_preexisting_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            backend = RealLinuxBackend()
+
+            # Pre-existing dst refuses commit when allow_overwrite=False (never RENAME_EXCHANGE/rmtree).
+            stage1 = root / ".pelago-tmp.1"
+            dst1 = root / "Important"
+            stage1.mkdir()
+            (stage1 / "partial.jpg").write_bytes(b"small")
+            dst1.mkdir()
+            (dst1 / "huge.jpg").write_bytes(b"KEEP_ME_SAFE")
+
+            with (
+                mock.patch.object(backend, "renameat2", wraps=backend.renameat2) as mock_r2,
+                mock.patch("pelago.copier.shutil.rmtree") as mock_rm,
+                self.assertRaises(FileExistsError) as ctx,
+            ):
+                _commit_staged_dir(
+                    stage1,
+                    dst1,
+                    backend,
+                    atomic_swap=True,
+                    archive_dir=None,
+                    token="tok1",
+                    allow_overwrite=False,
+                )
+            self.assertEqual(ctx.exception.errno, errno.EEXIST)
+            mock_r2.assert_not_called()
+            mock_rm.assert_not_called()
+            self.assertEqual((dst1 / "huge.jpg").read_bytes(), b"KEEP_ME_SAFE")
+
+            # Non-existing dst attempts RENAME_NOREPLACE first and falls back cleanly on ENOSYS.
+            stage2 = root / ".pelago-tmp.2"
+            dst2 = root / "NewUnit"
+            stage2.mkdir()
+            (stage2 / "ok.txt").write_bytes(b"hello")
+            with mock.patch.object(backend, "renameat2", wraps=backend.renameat2) as mock_r2_ok:
+                _commit_staged_dir(
+                    stage2,
+                    dst2,
+                    backend,
+                    atomic_swap=True,
+                    archive_dir=None,
+                    token="tok2",
+                    allow_overwrite=False,
+                )
+            self.assertEqual(mock_r2_ok.call_args.args[4], RENAME_NOREPLACE)
+            self.assertEqual((dst2 / "ok.txt").read_bytes(), b"hello")
+
+            stage3 = root / ".pelago-tmp.3"
+            dst3 = root / "FallbackUnit"
+            stage3.mkdir()
+            (stage3 / "ok3.txt").write_bytes(b"fallback")
+            with mock.patch.object(
+                backend,
+                "renameat2",
+                side_effect=OSError(errno.ENOSYS, "not supported"),
+            ):
+                _commit_staged_dir(
+                    stage3,
+                    dst3,
+                    backend,
+                    atomic_swap=True,
+                    archive_dir=None,
+                    token="tok3",
+                    allow_overwrite=False,
+                )
+            self.assertEqual((dst3 / "ok3.txt").read_bytes(), b"fallback")
+
+            # ENOSYS fallback also refuses if dst exists right before os.replace.
+            stage4 = root / ".pelago-tmp.4"
+            stage4.mkdir()
+            (stage4 / "x.txt").write_bytes(b"x")
+            with (
+                mock.patch.object(
+                    backend,
+                    "renameat2",
+                    side_effect=OSError(errno.ENOSYS, "not supported"),
+                ),
+                mock.patch("pelago.copier.os.path.lexists", side_effect=[False, True]),
+                self.assertRaises(FileExistsError),
+            ):
+                _commit_staged_dir(
+                    stage4,
+                    dst3,
+                    backend,
+                    atomic_swap=False,
+                    archive_dir=None,
+                    token="tok4",
+                    allow_overwrite=False,
+                )
+            self.assertEqual((dst3 / "ok3.txt").read_bytes(), b"fallback")
+
+            # execute_transfer_job with atomic_swap=True never clobbers pre-existing dir.
+            src_u = root / "disk01" / "data" / "Important"
+            dst_u = root / "disk02" / "data" / "Important"
+            src_u.mkdir(parents=True)
+            dst_u.mkdir(parents=True)
+            (src_u / "from_d1.jpg").write_bytes(b"d1")
+            (dst_u / "from_d2.jpg").write_bytes(b"d2-precious")
+            job = TransferJob(
+                job_id="rep-safe",
+                kind=TransferKind.REPLICATE,
+                vault="images",
+                src_path=str(src_u),
+                dst_path=str(dst_u),
+                rel_path="Important",
+                unit_type="dir",
+                size_bytes=2,
+                src_disk=str(root / "disk01"),
+                dst_disk=str(root / "disk02"),
+                src_branch=str(root / "disk01" / "data"),
+                dst_branch=str(root / "disk02" / "data"),
+                atomic_swap=True,
+                update_only=False,
+            )
+            jres = execute_transfer_job(job)
+            self.assertTrue(jres.success)
+            self.assertEqual((dst_u / "from_d1.jpg").read_bytes(), b"d1")
+            self.assertEqual((dst_u / "from_d2.jpg").read_bytes(), b"d2-precious")
+
+    def test_mid_copy_destination_race_falls_back_to_union_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            branch_src = root / "disk01" / "data"
+            branch_dst = root / "disk02" / "data"
+            src_dir = branch_src / "Important"
+            dst_dir = branch_dst / "Important"
+            src_dir.mkdir(parents=True)
+            branch_dst.mkdir(parents=True)
+
+            (src_dir / "from_src.jpg").write_bytes(b"src-unique")
+            shared_src = src_dir / "shared.jpg"
+            shared_src.write_bytes(b"src-newer-payload")
+            os.utime(shared_src, ns=(1_800_000_000_000_000_000, 1_800_000_000_000_000_000))
+
+            backend = RealLinuxBackend()
+            recorded: list[ReplicaConflict] = []
+
+            def _raced_renameat2(
+                src_dirfd: int | None,
+                src: str | bytes | Path,
+                dst_dirfd: int | None,
+                dst: str | bytes | Path,
+                flags: int = 0,
+            ) -> None:
+                if flags == RENAME_NOREPLACE and Path(dst) == dst_dir:
+                    dst_dir.mkdir(parents=True, exist_ok=True)
+                    (dst_dir / "from_race_dst.jpg").write_bytes(b"concurrent-writer-kept")
+                    shared_dst = dst_dir / "shared.jpg"
+                    shared_dst.write_bytes(b"dst-older-divergent")
+                    os.utime(shared_dst, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+                    raise OSError(errno.EEXIST, os.strerror(errno.EEXIST), os.fspath(dst))
+                RealLinuxBackend.renameat2(backend, src_dirfd, src, dst_dirfd, dst, flags)
+
+            with mock.patch.object(backend, "renameat2", side_effect=_raced_renameat2):
+                tres = copy_tree_verified(
+                    src_dir,
+                    dst_dir,
+                    backend=backend,
+                    allow_overwrite=False,
+                    conflict_archive_root=branch_dst / CONFLICT_DIR_NAME,
+                    conflict_disk_label="disk02",
+                    conflict_recorder=recorded.append,
+                    conflict_unit_rel="Important",
+                )
+
+            self.assertTrue((dst_dir / "from_src.jpg").is_file())
+            self.assertEqual((dst_dir / "from_race_dst.jpg").read_bytes(), b"concurrent-writer-kept")
+            self.assertEqual((dst_dir / "shared.jpg").read_bytes(), b"src-newer-payload")
+            self.assertEqual(len(recorded), 1)
+            self.assertEqual(recorded[0].reason, "content-conflict")
+            self.assertEqual(recorded[0].file_rel, "shared.jpg")
+            self.assertEqual((branch_dst / recorded[0].archive_rel).read_bytes(), b"dst-older-divergent")
+            self.assertFalse(any(p.name.startswith(".pelago-tmp.") for p in branch_dst.iterdir()))
+            self.assertGreaterEqual(tres.files_copied, 2)
+
+            # Top-level race where dst_path is created as a regular file during staged copy.
+            src_top = branch_src / "TopRace"
+            dst_top = branch_dst / "TopRace"
+            src_top.mkdir()
+            (src_top / "inner.txt").write_bytes(b"inner")
+            recorded_top: list[ReplicaConflict] = []
+            raced_once = False
+
+            def _raced_file_renameat2(
+                src_dirfd: int | None,
+                src: str | bytes | Path,
+                dst_dirfd: int | None,
+                dst: str | bytes | Path,
+                flags: int = 0,
+            ) -> None:
+                nonlocal raced_once
+                if not raced_once and flags == RENAME_NOREPLACE and Path(dst) == dst_top:
+                    raced_once = True
+                    dst_top.write_bytes(b"colliding-top-file")
+                    raise OSError(errno.EEXIST, os.strerror(errno.EEXIST), os.fspath(dst))
+                RealLinuxBackend.renameat2(backend, src_dirfd, src, dst_dirfd, dst, flags)
+
+            with mock.patch.object(backend, "renameat2", side_effect=_raced_file_renameat2):
+                copy_tree_verified(
+                    src_top,
+                    dst_top,
+                    backend=backend,
+                    allow_overwrite=False,
+                    conflict_archive_root=branch_dst / CONFLICT_DIR_NAME,
+                    conflict_disk_label="disk02",
+                    conflict_recorder=recorded_top.append,
+                    conflict_unit_rel="TopRace",
+                )
+            self.assertTrue(dst_top.is_dir())
+            self.assertEqual((dst_top / "inner.txt").read_bytes(), b"inner")
+            self.assertEqual(len(recorded_top), 1)
+            self.assertEqual(recorded_top[0].reason, "type-collision")
+            self.assertEqual((branch_dst / recorded_top[0].archive_rel).read_bytes(), b"colliding-top-file")
+
+    def test_file_vs_dir_collision_archiving_and_conflict_recorder(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            branch_src = root / "disk01" / "data"
+            branch_dst = root / "disk02" / "data"
+            src_unit = branch_src / "UnitA"
+            dst_unit = branch_dst / "UnitA"
+            (src_unit / "sub_or_file").mkdir(parents=True)
+            (src_unit / "sub_or_file" / "inner.txt").write_bytes(b"from-src-dir")
+            (src_unit / "file_or_dir").write_bytes(b"from-src-file")
+            (src_unit / "sym_coll").write_bytes(b"reg-over-sym")
+            (src_unit / "same_content.txt").write_bytes(b"identical-bytes")
+            os.utime(
+                src_unit / "same_content.txt",
+                ns=(1_800_000_000_000_000_000, 1_800_000_000_000_000_000),
+            )
+
+            # Pre-existing colliding entries on dst_unit
+            dst_unit.mkdir(parents=True)
+            (dst_unit / "sub_or_file").write_bytes(b"dst-file-colliding-with-dir")
+            (dst_unit / "file_or_dir" / "nested").mkdir(parents=True)
+            (dst_unit / "file_or_dir" / "nested" / "old.txt").write_bytes(b"dst-dir-colliding-with-file")
+            os.symlink("/nowhere/target", dst_unit / "sym_coll")
+            (dst_unit / "same_content.txt").write_bytes(b"identical-bytes")
+            os.utime(
+                dst_unit / "same_content.txt",
+                ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000),
+            )
+            (dst_unit / "dst_unique.txt").write_bytes(b"keep-dst-unique")
+
+            recorded: list[ReplicaConflict] = []
+            copy_tree_verified(
+                src_unit,
+                dst_unit,
+                conflict_archive_root=branch_dst / CONFLICT_DIR_NAME,
+                conflict_disk_label="disk02",
+                conflict_recorder=recorded.append,
+                conflict_unit_rel="UnitA",
+            )
+
+            self.assertEqual((dst_unit / "sub_or_file" / "inner.txt").read_bytes(), b"from-src-dir")
+            self.assertEqual((dst_unit / "file_or_dir").read_bytes(), b"from-src-file")
+            self.assertEqual((dst_unit / "sym_coll").read_bytes(), b"reg-over-sym")
+            self.assertEqual((dst_unit / "dst_unique.txt").read_bytes(), b"keep-dst-unique")
+            # Identical BLAKE2b mtime drift should converge without creating a conflict!
+            self.assertEqual(
+                os.lstat(dst_unit / "same_content.txt").st_mtime_ns,
+                1_800_000_000_000_000_000,
+            )
+
+            self.assertEqual(len(recorded), 3)
+            by_rel = {c.file_rel: c for c in recorded}
+            self.assertEqual(set(by_rel.keys()), {"sub_or_file", "file_or_dir", "sym_coll"})
+            self.assertTrue(all(c.reason == "type-collision" for c in recorded))
+            self.assertEqual(
+                (branch_dst / by_rel["sub_or_file"].archive_rel).read_bytes(),
+                b"dst-file-colliding-with-dir",
+            )
+            self.assertEqual(
+                (branch_dst / by_rel["file_or_dir"].archive_rel / "nested" / "old.txt").read_bytes(),
+                b"dst-dir-colliding-with-file",
+            )
+            self.assertTrue(os.path.islink(branch_dst / by_rel["sym_coll"].archive_rel))
+            self.assertEqual(
+                os.readlink(branch_dst / by_rel["sym_coll"].archive_rel),
+                "/nowhere/target",
+            )
+
+    def test_archive_to_conflicts_and_replicate_conflict_archive(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            b1 = root / "disk01" / "images"
+            b2 = root / "disk02" / "images"
+            b3 = root / "disk03" / "images"
+            for br in (b1, b2, b3):
+                br.mkdir(parents=True)
+
+            # Regular file archival + no-overwrite collision handling on identical timestamp/token.
+            f1 = b1 / "Important" / "foo.jpg"
+            f1.parent.mkdir(parents=True)
+            f1.write_bytes(b"loser-v1")
+            abs1, rel1 = archive_to_conflicts(
+                f1,
+                b1,
+                "Important/foo.jpg",
+                disk_label="disk01",
+                timestamp_label="20261123-195500",
+                token="a1b2",
+            )
+            self.assertFalse(f1.exists())
+            self.assertEqual(
+                rel1,
+                ".pelago-conflicts/20261123-195500-a1b2/disk01/Important/foo.jpg",
+            )
+            self.assertEqual(abs1.read_bytes(), b"loser-v1")
+
+            f2 = b1 / "Important" / "foo.jpg"
+            f2.write_bytes(b"loser-v2")
+            abs2, rel2 = archive_to_conflicts(
+                f2,
+                b1,
+                "Important/foo.jpg",
+                disk_label="disk01",
+                timestamp_label="20261123-195500",
+                token="a1b2",
+            )
+            self.assertNotEqual(abs1, abs2)
+            self.assertEqual(abs1.read_bytes(), b"loser-v1")
+            self.assertEqual(abs2.read_bytes(), b"loser-v2")
+            self.assertIn("20261123-195500-a1b2-1", rel2)
+
+            # Pre-seed identical copy on b2 and verify replicate_conflict_archive skips re-copying b2
+            # while copying onto b3.
+            (b2 / rel1).parent.mkdir(parents=True, exist_ok=True)
+            (b2 / rel1).write_bytes(b"loser-v1")
+            b2_ino = os.lstat(b2 / rel1).st_ino
+
+            res_roots = replicate_conflict_archive(abs1, rel1, [b1, b2, b3])
+            self.assertEqual(res_roots, (str(b1), str(b2), str(b3)))
+            self.assertEqual(os.lstat(b2 / rel1).st_ino, b2_ino)
+            self.assertEqual((b3 / rel1).read_bytes(), b"loser-v1")
+
+            # Directory tree archival (including EXDEV fallback) + archive tree replication.
+            coll_dir = b1 / "CollDir"
+            (coll_dir / "nested").mkdir(parents=True)
+            (coll_dir / "nested" / "keep.tmp").write_bytes(b"tmp-inside-conflict")
+            os.symlink("nested/keep.tmp", coll_dir / "lnk")
+            orig_r2 = RealLinuxBackend.renameat2
+
+            def _exdev_on_coll(
+                self_b: RealLinuxBackend,
+                src_dfd: int | None,
+                src_p: str | bytes | Path,
+                dst_dfd: int | None,
+                dst_p: str | bytes | Path,
+                flags: int = 0,
+            ) -> None:
+                if Path(os.fsdecode(src_p) if isinstance(src_p, bytes) else src_p) == coll_dir:
+                    raise OSError(errno.EXDEV, "cross-device")
+                orig_r2(self_b, src_dfd, src_p, dst_dfd, dst_p, flags)
+
+            with mock.patch(
+                "pelago.sys_ops.RealLinuxBackend.renameat2",
+                autospec=True,
+                side_effect=_exdev_on_coll,
+            ):
+                abs_d, rel_d = archive_to_conflicts(
+                    coll_dir,
+                    b1,
+                    "CollDir",
+                    disk_label="disk01",
+                    timestamp_label="20261123-195501",
+                    token="d3e4",
+                )
+            self.assertFalse(coll_dir.exists())
+            self.assertEqual((abs_d / "nested" / "keep.tmp").read_bytes(), b"tmp-inside-conflict")
+            self.assertEqual(os.readlink(abs_d / "lnk"), "nested/keep.tmp")
+
+            dir_roots = replicate_conflict_archive(abs_d, rel_d, [b1, b2, b3])
+            self.assertEqual(dir_roots, (str(b1), str(b2), str(b3)))
+            self.assertEqual((b3 / rel_d / "nested" / "keep.tmp").read_bytes(), b"tmp-inside-conflict")
+            self.assertEqual(os.readlink(b3 / rel_d / "lnk"), "nested/keep.tmp")
+
+            # SimulateOverlayBackend support for file + dir conflict archival & replication.
+            sim = SimulateOverlayBackend(TestBackend())
+            sim_file = b1 / "SimOnly" / "pic.png"
+            sim_file.parent.mkdir(parents=True)
+            sim_file.write_bytes(b"SIMPIC")
+            sim_dir = b1 / "SimDir"
+            (sim_dir / "sub").mkdir(parents=True)
+            (sim_dir / "sub" / "doc.txt").write_bytes(b"SIMDOC")
+
+            s_abs, s_rel = archive_to_conflicts(
+                sim_file,
+                b1,
+                "SimOnly/pic.png",
+                disk_label="disk01",
+                timestamp_label="20261123-195502",
+                token="s1f1",
+                backend=sim,
+            )
+            self.assertFalse((b1 / s_rel).exists())
+            self.assertTrue(sim.is_file(s_abs))
+            sim_roots = replicate_conflict_archive(s_abs, s_rel, [b1, b2], backend=sim)
+            self.assertEqual(sim_roots, (str(b1), str(b2)))
+            self.assertFalse((b2 / s_rel).exists())
+            self.assertTrue(sim.is_file(b2 / s_rel))
+
+            sd_abs, sd_rel = archive_to_conflicts(
+                sim_dir,
+                b1,
+                "SimDir",
+                disk_label="disk01",
+                timestamp_label="20261123-195503",
+                token="s2d2",
+                backend=sim,
+            )
+            self.assertFalse((b1 / sd_rel).exists())
+            self.assertTrue(sim.is_dir(sd_abs))
+            sd_roots = replicate_conflict_archive(sd_abs, sd_rel, [b1, b2], backend=sim)
+            self.assertEqual(sd_roots, (str(b1), str(b2)))
+            self.assertFalse((b2 / sd_rel).exists())
+            self.assertTrue(sim.is_file(b2 / sd_rel / "sub" / "doc.txt"))
+
+    def test_sync_dir_incremental_skip_relpaths(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src"
+            dst = root / "dst"
+            (src / "sub").mkdir(parents=True)
+            (dst / "sub").mkdir(parents=True)
+            (dst / "skipdir").mkdir(parents=True)
+
+            (src / "keep.txt").write_bytes(b"src-keep")
+            (src / "sub" / "open.tmp").write_bytes(b"src-tmp-new")
+            (dst / "sub" / "open.tmp").write_bytes(b"dst-open-writer-untouched")
+            (dst / "dst_protected.tmp").write_bytes(b"dst-only-excluded")
+            (dst / "skipdir" / "inner.txt").write_bytes(b"protected-dir-file")
+            (dst / "stale.txt").write_bytes(b"should-prune")
+
+            res = sync_dir_incremental(
+                src,
+                dst,
+                mode=MirrorMode.MIRROR,
+                skip_relpaths=frozenset({"sub/open.tmp", "dst_protected.tmp", "skipdir"}),
+            )
+            self.assertTrue(res.success)
+            self.assertEqual((dst / "keep.txt").read_bytes(), b"src-keep")
+            self.assertEqual((dst / "sub" / "open.tmp").read_bytes(), b"dst-open-writer-untouched")
+            self.assertEqual((dst / "dst_protected.tmp").read_bytes(), b"dst-only-excluded")
+            self.assertEqual((dst / "skipdir" / "inner.txt").read_bytes(), b"protected-dir-file")
+            self.assertFalse((dst / "stale.txt").exists())
+
+            # SimulateOverlayBackend honors skip_relpaths too.
+            sim = SimulateOverlayBackend(TestBackend())
+            res_sim = sync_dir_incremental(
+                src,
+                dst,
+                mode=MirrorMode.MIRROR,
+                backend=sim,
+                skip_relpaths=frozenset({"sub/open.tmp", "dst_protected.tmp", "skipdir"}),
+            )
+            self.assertTrue(res_sim.success)
+            self.assertTrue(sim.path_exists(dst / "dst_protected.tmp"))
+            self.assertTrue(sim.path_exists(dst / "skipdir" / "inner.txt"))
+            self.assertFalse(sim.path_exists(dst / "stale.txt"))
 
 
 if __name__ == "__main__":
