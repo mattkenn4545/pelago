@@ -7,19 +7,20 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import stat
 import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Literal, Protocol
 
-from pelago import get_conf_dir, get_log_dir, get_share_dir
+from pelago import get_conf_dir, get_log_dir, get_share_dir, get_state_dir
 from pelago.conf import (
     ConfigError,
     atomic_write_text,
@@ -35,6 +36,7 @@ from pelago.copier import (
     CONFLICT_DIR_NAME,
     DEFAULT_SYNC_EXCLUDES,
     NON_POSIX_MTIME_TOLERANCE_NS,
+    SafeRemoveResult,
     TransferCancelledError,
     archive_to_conflicts,
     compute_file_blake2b,
@@ -50,6 +52,7 @@ from pelago.models import (
     ActiveTransfer,
     BalanceStrategy,
     BranchInfo,
+    ColocateConfig,
     DiskSpec,
     DiskState,
     FileInfo,
@@ -834,6 +837,28 @@ def _make_conflict_recorder(
     return _record
 
 
+def _resolve_job_disk_label(
+    branch_path: str,
+    disk_hint: str,
+    fallback_parent: Path,
+    branch_subdir: str,
+    *,
+    is_migrate_source: bool = False,
+) -> str:
+    """Resolve clean disk/source label for conflict archival and DB attribution."""
+    if branch_path:
+        clean_bp = branch_path.rstrip("/")
+        clean_sub = branch_subdir.strip("/")
+        if is_migrate_source and clean_sub and os.path.basename(clean_bp) != clean_sub:
+            return os.path.basename(clean_bp) or "migrate-src"
+        lbl = branch_disk_name(branch_path, branch_subdir)
+        if lbl:
+            return lbl
+    if disk_hint:
+        return os.path.basename(disk_hint.rstrip("/")) or disk_hint
+    return fallback_parent.name or "source"
+
+
 def _execute_never_clobber_file_job(
     job: TransferJob,
     *,
@@ -850,15 +875,15 @@ def _execute_never_clobber_file_job(
     rel_for_conflict = job.rel_path.strip("/") if job.rel_path else dst_path.name
     branch_root = Path(job.dst_branch) if job.dst_branch else dst_path.parent
     conflict_root = branch_root / CONFLICT_DIR_NAME
-    dst_disk_lbl = (
-        branch_disk_name(job.dst_branch, branch_subdir)
-        if job.dst_branch
-        else (os.path.basename(job.dst_disk.rstrip("/")) if job.dst_disk else branch_root.name)
+    dst_disk_lbl = _resolve_job_disk_label(
+        job.dst_branch, job.dst_disk, branch_root, branch_subdir
     )
-    src_disk_lbl = (
-        branch_disk_name(job.src_branch, branch_subdir)
-        if job.src_branch
-        else (os.path.basename(job.src_disk.rstrip("/")) if job.src_disk else src_path.parent.name)
+    src_disk_lbl = _resolve_job_disk_label(
+        job.src_branch,
+        job.src_disk,
+        src_path.parent,
+        branch_subdir,
+        is_migrate_source=(job.kind == TransferKind.MIGRATE),
     )
     unit_rel_c, file_rel_c = (
         (rel_for_conflict, ".")
@@ -877,6 +902,8 @@ def _execute_never_clobber_file_job(
         lose_sz: int,
         lose_mt: int,
         lose_b2: str,
+        winner_disk: str = src_disk_lbl,
+        loser_disk: str = dst_disk_lbl,
     ) -> None:
         if conflict_recorder is None:
             return
@@ -886,11 +913,11 @@ def _execute_never_clobber_file_job(
                 unit_rel=unit_rel_c,
                 file_rel=file_rel_c,
                 reason=reason,
-                winner_disk=src_disk_lbl,
+                winner_disk=winner_disk,
                 winner_size=win_sz,
                 winner_mtime_ns=win_mt,
                 winner_blake2b=win_b2,
-                loser_disk=dst_disk_lbl,
+                loser_disk=loser_disk,
                 loser_size=lose_sz,
                 loser_mtime_ns=lose_mt,
                 loser_blake2b=lose_b2,
@@ -992,6 +1019,49 @@ def _execute_never_clobber_file_job(
                 if (d_st.st_mtime_ns > src_mtime_ns and not (job.non_posix and same_mtime)) or (
                     same_mtime and d_st.st_size > src_size
                 ):
+                    if job.remove_source:
+                        _abs_arch, arch_rel = archive_to_conflicts(
+                            src_path,
+                            branch_root,
+                            rel_for_conflict,
+                            disk_label=src_disk_lbl,
+                            conflict_root=conflict_root,
+                            backend=backend,
+                            verify_checksum=job.verify_checksum,
+                            non_posix=job.non_posix,
+                        )
+                        win_b2 = (
+                            compute_file_blake2b(dst_path, cancel_event=cancel_event)
+                            if job.verify_checksum
+                            else ""
+                        )
+                        lose_b2 = (
+                            compute_file_blake2b(src_path, cancel_event=cancel_event)
+                            if (job.verify_checksum and src_on_disk)
+                            else ""
+                        )
+                        _emit_conflict(
+                            reason="content-conflict",
+                            arch_rel=arch_rel,
+                            win_sz=d_st.st_size,
+                            win_mt=d_st.st_mtime_ns,
+                            win_b2=win_b2,
+                            lose_sz=src_size,
+                            lose_mt=src_mtime_ns,
+                            lose_b2=lose_b2,
+                            winner_disk=dst_disk_lbl,
+                            loser_disk=src_disk_lbl,
+                        )
+                        if src_on_disk:
+                            safe_remove_copied_file(
+                                src_path,
+                                expected_size=src_size,
+                                expected_mtime_ns=src_mtime_ns,
+                                non_posix=job.non_posix,
+                                backend=backend,
+                            )
+                        else:
+                            sim_backend.simulate_delete(src_path, src_size)
                     return TransferResult(
                         job=job,
                         success=True,
@@ -1092,7 +1162,37 @@ def _execute_never_clobber_file_job(
         if (d_st.st_mtime_ns > s_st.st_mtime_ns and not (job.non_posix and same_mtime)) or (
             same_mtime and d_st.st_size > s_st.st_size
         ):
-            # Destination wins: keep dst and preserve differing source file.
+            # Destination wins: keep dst; if removing source, archive losing src to .pelago-conflicts/ first.
+            if job.remove_source:
+                _abs_arch, arch_rel = archive_to_conflicts(
+                    src_path,
+                    branch_root,
+                    rel_for_conflict,
+                    disk_label=src_disk_lbl,
+                    conflict_root=conflict_root,
+                    backend=backend,
+                    verify_checksum=job.verify_checksum,
+                    non_posix=job.non_posix,
+                )
+                _emit_conflict(
+                    reason="content-conflict",
+                    arch_rel=arch_rel,
+                    win_sz=d_st.st_size,
+                    win_mt=d_st.st_mtime_ns,
+                    win_b2=d_b2,
+                    lose_sz=s_st.st_size,
+                    lose_mt=s_st.st_mtime_ns,
+                    lose_b2=s_b2,
+                    winner_disk=dst_disk_lbl,
+                    loser_disk=src_disk_lbl,
+                )
+                safe_remove_copied_file(
+                    src_path,
+                    expected_size=s_st.st_size,
+                    expected_mtime_ns=s_st.st_mtime_ns,
+                    non_posix=job.non_posix,
+                    backend=backend,
+                )
             return TransferResult(
                 job=job,
                 success=True,
@@ -1138,17 +1238,25 @@ def _execute_never_clobber_job(
     t0 = time.monotonic()
     try:
         if job.unit_type == "dir":
-            dst_disk_lbl = (
-                branch_disk_name(job.dst_branch, branch_subdir)
-                if job.dst_branch
-                else (
-                    os.path.basename(job.dst_disk.rstrip("/"))
-                    if job.dst_disk
-                    else Path(job.dst_path).parent.name
-                )
+            src_path_obj = Path(job.src_path)
+            dst_path_obj = Path(job.dst_path)
+            dst_disk_lbl = _resolve_job_disk_label(
+                job.dst_branch, job.dst_disk, dst_path_obj.parent, branch_subdir
+            )
+            src_disk_lbl = _resolve_job_disk_label(
+                job.src_branch,
+                job.src_disk,
+                src_path_obj.parent,
+                branch_subdir,
+                is_migrate_source=(job.kind == TransferKind.MIGRATE),
             )
             conflict_arch_root = (
                 Path(job.dst_branch) / CONFLICT_DIR_NAME if job.dst_branch else None
+            )
+            src_pre_manifest = (
+                _collect_tree_fileinfo_manifest(src_path_obj, backend=backend)
+                if job.remove_source
+                else {}
             )
             tres = copy_tree_verified(
                 job.src_path,
@@ -1167,11 +1275,22 @@ def _execute_never_clobber_job(
                 conflict_unit_rel=job.rel_path,
             )
             if job.remove_source:
-                safe_remove_copied_tree(
-                    job.src_path,
-                    job.dst_path,
-                    non_posix=job.non_posix,
+                dst_branch_root = Path(job.dst_branch) if job.dst_branch else dst_path_obj.parent
+                dst_manifest = _collect_tree_fileinfo_manifest(dst_path_obj, backend=backend)
+                _reconcile_removed_source_tree(
+                    src_root=src_path_obj,
+                    dst_root=dst_path_obj,
+                    dst_branch_root=dst_branch_root,
+                    unit_rel=job.rel_path,
+                    src_disk_label=src_disk_lbl,
+                    dst_disk_label=dst_disk_lbl,
+                    src_pre_manifest=src_pre_manifest,
+                    dst_manifest=dst_manifest,
+                    conflict_arch_root=conflict_arch_root,
+                    conflict_recorder=conflict_recorder,
                     backend=backend,
+                    verify_checksum=job.verify_checksum,
+                    non_posix=job.non_posix,
                 )
             return TransferResult(
                 job=job,
@@ -1752,9 +1871,30 @@ def _atomic_swap_dirs(stage_dir: Path, dst_path: Path, backend: SystemBackend) -
         os.replace(stage_dir, dst_path)
 
 
-def _collect_tree_fileinfo_manifest(root_dir: Path) -> dict[str, FileInfo]:
+def _collect_tree_fileinfo_manifest(
+    root_dir: Path,
+    *,
+    backend: SystemBackend | None = None,
+) -> dict[str, FileInfo]:
     """Capture regular file and symlink metadata manifest under root_dir."""
     manifest: dict[str, FileInfo] = {}
+    sim_backend = _sim_overlay(backend) if backend is not None else None
+    if sim_backend is not None:
+        if not sim_backend.is_dir(root_dir):
+            return manifest
+        sim_entries = scan_unit_entries(root_dir, ColocateConfig(depth=1), backend=sim_backend)
+        for rel, ent in sim_entries.items():
+            if rel == "." or ent.entry_type == "dir":
+                continue
+            manifest[rel] = FileInfo(
+                rel_path=rel,
+                size_bytes=ent.size_bytes if ent.entry_type == "file" else 0,
+                mtime_ns=ent.mtime_ns,
+                is_symlink=(ent.entry_type == "symlink"),
+                symlink_target=ent.symlink_target,
+            )
+        return manifest
+
     if not os.path.isdir(root_dir) or os.path.islink(root_dir):
         return manifest
     stack: list[tuple[Path, str]] = [(root_dir, "")]
@@ -1766,7 +1906,11 @@ def _collect_tree_fileinfo_manifest(root_dir: Path) -> dict[str, FileInfo]:
         except OSError:
             continue
         for entry in entries:
-            if entry.name == ".pelago-meta" or entry.name.startswith(".rebalance."):
+            if (
+                entry.name == ".pelago-meta"
+                or entry.name == CONFLICT_DIR_NAME
+                or entry.name.startswith(".rebalance.")
+            ):
                 continue
             rel = f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
             try:
@@ -1801,6 +1945,185 @@ def _collect_tree_fileinfo_manifest(root_dir: Path) -> dict[str, FileInfo]:
                     is_symlink=False,
                 )
     return manifest
+
+
+def _reconcile_removed_source_tree(
+    *,
+    src_root: Path,
+    dst_root: Path,
+    dst_branch_root: Path,
+    unit_rel: str,
+    src_disk_label: str,
+    dst_disk_label: str,
+    src_pre_manifest: Mapping[str, FileInfo],
+    dst_manifest: Mapping[str, FileInfo],
+    conflict_arch_root: Path | None,
+    conflict_recorder: Callable[[ReplicaConflict], None] | None,
+    backend: SystemBackend,
+    verify_checksum: bool,
+    non_posix: bool,
+) -> SafeRemoveResult:
+    """Archive losing/type-colliding unchanged source entries before safe source removal."""
+    sim_backend = _sim_overlay(backend)
+    removal_manifest: dict[str, FileInfo] = dict(dst_manifest)
+    virtual_to_delete: list[tuple[Path, int]] = []
+
+    for rpath, pre_fi in src_pre_manifest.items():
+        d_fi = dst_manifest.get(rpath)
+        src_entry_p = src_root / rpath
+        dst_entry_p = dst_root / rpath
+        src_is_virtual = (
+            sim_backend is not None and sim_backend._norm(src_entry_p) in sim_backend.virtual_files
+        )
+        dst_is_virtual = (
+            sim_backend is not None and sim_backend._norm(dst_entry_p) in sim_backend.virtual_files
+        )
+        if (
+            sim_backend is not None
+            and dst_is_virtual
+            and d_fi is not None
+            and d_fi.is_symlink == pre_fi.is_symlink
+            and d_fi.size_bytes == pre_fi.size_bytes
+            and d_fi.symlink_target == pre_fi.symlink_target
+        ):
+            removal_manifest[rpath] = pre_fi
+            if src_is_virtual:
+                virtual_to_delete.append((src_entry_p, pre_fi.size_bytes))
+            continue
+
+        same_or_newer_mt = d_fi is not None and (
+            d_fi.mtime_ns >= pre_fi.mtime_ns
+            or (
+                non_posix
+                and abs(d_fi.mtime_ns - pre_fi.mtime_ns) <= NON_POSIX_MTIME_TOLERANCE_NS
+            )
+        )
+        if d_fi is not None and same_or_newer_mt and (
+            (
+                not pre_fi.is_symlink
+                and not d_fi.is_symlink
+                and pre_fi.size_bytes == d_fi.size_bytes
+                and (
+                    not verify_checksum
+                    or src_is_virtual
+                    or compute_file_blake2b(src_entry_p) == compute_file_blake2b(dst_entry_p)
+                )
+            )
+            or (
+                pre_fi.is_symlink
+                and d_fi.is_symlink
+                and pre_fi.symlink_target == d_fi.symlink_target
+            )
+        ):
+            removal_manifest[rpath] = pre_fi
+            if src_is_virtual:
+                virtual_to_delete.append((src_entry_p, pre_fi.size_bytes))
+            continue
+
+        # Never discard or archive concurrently modified source entries.
+        unchanged = False
+        if src_is_virtual and sim_backend is not None:
+            unchanged = sim_backend.virtual_files.get(sim_backend._norm(src_entry_p)) == pre_fi.size_bytes
+        else:
+            try:
+                cur_st = os.lstat(src_entry_p)
+            except OSError:
+                continue
+            if pre_fi.is_symlink and stat.S_ISLNK(cur_st.st_mode):
+                with suppress(OSError):
+                    unchanged = (
+                        cur_st.st_mtime_ns == pre_fi.mtime_ns
+                        and os.readlink(src_entry_p) == pre_fi.symlink_target
+                    )
+            elif not pre_fi.is_symlink and stat.S_ISREG(cur_st.st_mode):
+                unchanged = (
+                    cur_st.st_size == pre_fi.size_bytes
+                    and cur_st.st_mtime_ns == pre_fi.mtime_ns
+                )
+        if not unchanged:
+            continue
+
+        reason_c = (
+            "type-conflict"
+            if (d_fi is None or d_fi.is_symlink != pre_fi.is_symlink)
+            else "content-conflict"
+        )
+        full_rel_c = f"{unit_rel}/{rpath}" if unit_rel else rpath
+        loser_b2 = (
+            compute_file_blake2b(src_entry_p)
+            if (verify_checksum and not src_is_virtual and not pre_fi.is_symlink)
+            else ""
+        )
+        winner_b2 = (
+            compute_file_blake2b(dst_entry_p)
+            if (
+                verify_checksum
+                and not dst_is_virtual
+                and d_fi is not None
+                and not d_fi.is_symlink
+            )
+            else ""
+        )
+        rel_a = ""
+        if conflict_arch_root is not None:
+            _abs_a, rel_a = archive_to_conflicts(
+                src_entry_p,
+                dst_branch_root,
+                full_rel_c,
+                disk_label=src_disk_label,
+                conflict_root=conflict_arch_root,
+                backend=backend,
+                verify_checksum=verify_checksum,
+                non_posix=non_posix,
+            )
+        if conflict_recorder is not None:
+            conflict_recorder(
+                ReplicaConflict(
+                    conflict_id=f"conf-{uuid.uuid4().hex[:12]}",
+                    unit_rel=unit_rel,
+                    file_rel=rpath,
+                    reason=reason_c,
+                    winner_disk=dst_disk_label,
+                    winner_size=d_fi.size_bytes if d_fi is not None else 0,
+                    winner_mtime_ns=d_fi.mtime_ns if d_fi is not None else 0,
+                    winner_blake2b=winner_b2,
+                    loser_disk=src_disk_label,
+                    loser_size=pre_fi.size_bytes,
+                    loser_mtime_ns=pre_fi.mtime_ns,
+                    loser_blake2b=loser_b2,
+                    archive_rel=rel_a,
+                    archive_disks_csv=dst_disk_label if rel_a else "",
+                    detected_at=float(backend.now()),
+                    status="open",
+                )
+            )
+        removal_manifest[rpath] = pre_fi
+        if src_is_virtual:
+            virtual_to_delete.append((src_entry_p, pre_fi.size_bytes))
+
+    for vp, vsz in virtual_to_delete:
+        if sim_backend is not None:
+            sim_backend.simulate_delete(vp, vsz)
+
+    if os.path.isdir(src_root) and not os.path.islink(src_root):
+        return safe_remove_copied_tree(
+            src_root,
+            manifest=removal_manifest,
+            non_posix=non_posix,
+            backend=backend,
+        )
+
+    if sim_backend is not None and not src_pre_manifest or (
+        sim_backend is not None
+        and len(virtual_to_delete) == len(src_pre_manifest)
+        and sim_backend.is_dir(src_root)
+    ):
+        assert sim_backend is not None
+        sim_backend.simulate_delete(src_root, 0)
+    return SafeRemoveResult(
+        target_dir=os.fspath(src_root),
+        files_removed=len(virtual_to_delete),
+    )
 
 
 def _consolidate_split_units(
@@ -1973,7 +2296,9 @@ def _consolidate_split_units(
                 )
         try:
             frag_pre_manifests = {
-                f_br.path: _collect_tree_fileinfo_manifest(Path(f_br.path) / rel)
+                f_br.path: _collect_tree_fileinfo_manifest(
+                    Path(f_br.path) / rel, backend=backend
+                )
                 for f_br, _ in src_frags
             }
 
@@ -2020,119 +2345,24 @@ def _consolidate_split_units(
                         db.update_transfer_progress(transfer_id, copied_so_far)
 
             _atomic_swap_dirs(stage_dir, dst_unit_path, backend)
-            dst_manifest = _collect_tree_fileinfo_manifest(dst_unit_path)
+            dst_manifest = _collect_tree_fileinfo_manifest(dst_unit_path, backend=backend)
 
             for f_br, f_u in src_frags:
                 src_np = backend.is_non_posix(f_br.path)
-                frag_manifest = dict(dst_manifest)
-                frag_root = Path(f_br.path) / rel
-                for rpath, pre_fi in frag_pre_manifests.get(f_br.path, {}).items():
-                    d_fi = dst_manifest.get(rpath)
-                    same_or_newer_mt = (
-                        d_fi is not None
-                        and (
-                            d_fi.mtime_ns >= pre_fi.mtime_ns
-                            or (
-                                (src_np or dst_np)
-                                and abs(d_fi.mtime_ns - pre_fi.mtime_ns)
-                                <= NON_POSIX_MTIME_TOLERANCE_NS
-                            )
-                        )
-                    )
-                    if d_fi is not None and same_or_newer_mt and (
-                        (
-                            not pre_fi.is_symlink
-                            and not d_fi.is_symlink
-                            and pre_fi.size_bytes == d_fi.size_bytes
-                            and (
-                                not vault.rebalance.verify_checksum
-                                or compute_file_blake2b(frag_root / rpath)
-                                == compute_file_blake2b(dst_unit_path / rpath)
-                            )
-                        )
-                        or (
-                            pre_fi.is_symlink
-                            and d_fi.is_symlink
-                            and pre_fi.symlink_target == d_fi.symlink_target
-                        )
-                    ):
-                        frag_manifest[rpath] = pre_fi
-                        continue
-
-                    # Superseded differing file/symlink or type-collision: preserve in .pelago-conflicts/
-                    # ONLY if source entry still matches pre-copy metadata (never discard concurrent edits).
-                    src_entry_p = frag_root / rpath
-                    try:
-                        cur_st = os.lstat(src_entry_p)
-                    except OSError:
-                        continue
-                    unchanged = False
-                    if pre_fi.is_symlink and stat.S_ISLNK(cur_st.st_mode):
-                        with suppress(OSError):
-                            unchanged = (
-                                cur_st.st_mtime_ns == pre_fi.mtime_ns
-                                and os.readlink(src_entry_p) == pre_fi.symlink_target
-                            )
-                    elif not pre_fi.is_symlink and stat.S_ISREG(cur_st.st_mode):
-                        unchanged = (
-                            cur_st.st_size == pre_fi.size_bytes
-                            and cur_st.st_mtime_ns == pre_fi.mtime_ns
-                        )
-                    if not unchanged:
-                        continue
-
-                    if d_fi is None or (d_fi.is_symlink != pre_fi.is_symlink):
-                        reason_c = "type-conflict"
-                    else:
-                        reason_c = "content-conflict"
-                    full_rel_c = f"{rel}/{rpath}" if rel else rpath
-                    loser_b2 = (
-                        compute_file_blake2b(src_entry_p)
-                        if (not pre_fi.is_symlink and stat.S_ISREG(cur_st.st_mode))
-                        else ""
-                    )
-                    winner_b2 = (
-                        compute_file_blake2b(dst_unit_path / rpath)
-                        if (d_fi is not None and not d_fi.is_symlink)
-                        else ""
-                    )
-                    _abs_a, rel_a = archive_to_conflicts(
-                        src_entry_p,
-                        Path(best_dst.path),
-                        full_rel_c,
-                        disk_label=f_br.disk_name,
-                        conflict_root=conflict_arch_root,
-                        backend=backend,
-                        verify_checksum=vault.rebalance.verify_checksum,
-                        non_posix=src_np or dst_np,
-                    )
-                    conflict_recorder(
-                        ReplicaConflict(
-                            conflict_id=f"conf-{uuid.uuid4().hex[:12]}",
-                            unit_rel=rel,
-                            file_rel=rpath,
-                            reason=reason_c,
-                            winner_disk=best_dst.disk_name,
-                            winner_size=d_fi.size_bytes if d_fi is not None else 0,
-                            winner_mtime_ns=d_fi.mtime_ns if d_fi is not None else 0,
-                            winner_blake2b=winner_b2,
-                            loser_disk=f_br.disk_name,
-                            loser_size=pre_fi.size_bytes,
-                            loser_mtime_ns=pre_fi.mtime_ns,
-                            loser_blake2b=loser_b2,
-                            archive_rel=rel_a,
-                            archive_disks_csv=best_dst.disk_name,
-                            detected_at=float(backend.now()),
-                            status="open",
-                        )
-                    )
-                    frag_manifest[rpath] = pre_fi
-
-                rem_res = safe_remove_copied_tree(
-                    frag_root,
-                    manifest=frag_manifest,
-                    non_posix=src_np or dst_np,
+                rem_res = _reconcile_removed_source_tree(
+                    src_root=Path(f_br.path) / rel,
+                    dst_root=dst_unit_path,
+                    dst_branch_root=Path(best_dst.path),
+                    unit_rel=rel,
+                    src_disk_label=f_br.disk_name,
+                    dst_disk_label=best_dst.disk_name,
+                    src_pre_manifest=frag_pre_manifests.get(f_br.path, {}),
+                    dst_manifest=dst_manifest,
+                    conflict_arch_root=conflict_arch_root,
+                    conflict_recorder=conflict_recorder,
                     backend=backend,
+                    verify_checksum=vault.rebalance.verify_checksum,
+                    non_posix=src_np or dst_np,
                 )
                 if rem_res.files_preserved == 0:
                     snapshot.apply_delete(
@@ -7436,15 +7666,34 @@ def _sync_one_mirror_online(
 # ---------------------------------------------------------------------------
 
 
+def _vault_open_conflict_count(vault_name: str) -> int:
+    """Return count of unresolved replica conflicts for vault_name without creating DB files."""
+    db_path = get_state_dir() / "vaults" / f"{vault_name}.db"
+    if not db_path.is_file():
+        return 0
+    try:
+        with VaultStateDB(vault_name, readonly=True) as db:
+            return db.count_open_conflicts()
+    except (OSError, sqlite3.Error, ValueError):
+        return 0
+
+
 def _format_human_plan(
     vault: VaultConfig,
     pool_vaults: Sequence[VaultConfig],
     snapshot: PoolSnapshot,
     backend: SystemBackend,
 ) -> str:
+    open_conflicts = _vault_open_conflict_count(vault.name)
     rw = active_rw_branches(vault, snapshot)
     if len(rw) < 2:
-        return f"Fewer than 2 active RW branches in {vault.mount}; nothing to balance."
+        msg = f"Fewer than 2 active RW branches in {vault.mount}; nothing to balance."
+        if open_conflicts > 0:
+            msg += (
+                f"\n[CONFLICTS] {open_conflicts} open conflict(s) in .pelago-conflicts/ "
+                f"(run 'pelago conflicts list {vault.name}')"
+            )
+        return safe_display(msg)
 
     role = resolve_vault_role(vault, pool_vaults)
     plan = compute_balance_plan(vault, snapshot, role=role, pool_vaults=pool_vaults)
@@ -7520,6 +7769,11 @@ def _format_human_plan(
     if seed_missing:
         lines.append(
             "WARNING              : One or more configured SEED_PATHS paths are missing/unmounted!"
+        )
+    if open_conflicts > 0:
+        lines.append(
+            f"Conflicts            : [CONFLICTS] {open_conflicts} open conflict(s) in "
+            f".pelago-conflicts/ (run 'pelago conflicts list {vault.name}')"
         )
     for m in vault.resolved_mirrors:
         st = _verify_mirror_target(m, backend)
@@ -7934,7 +8188,10 @@ def reconcile_pool(
             payload = {
                 "pool": pool_cfg.name,
                 "vaults": [
-                    build_plan_dict(v, snapshot, pool_vaults=ordered_vaults)
+                    {
+                        **build_plan_dict(v, snapshot, pool_vaults=ordered_vaults),
+                        "open_conflicts": _vault_open_conflict_count(v.name),
+                    }
                     for v in ordered_vaults
                 ],
             }
@@ -8115,9 +8372,11 @@ def _print_vault_status(
     with VaultStateDB(vault.name, readonly=True) as db:
         transfers = db.get_active_transfers(include_stale=False)
         mirrors = db.get_mirror_states()
+        open_conflicts = db.count_open_conflicts()
     if json_output:
         payload = {
-            "plan": plan_dict,
+            "plan": {**plan_dict, "open_conflicts": open_conflicts},
+            "open_conflicts": open_conflicts,
             "active_transfers": [
                 {
                     "transfer_id": t.transfer_id,
@@ -8222,7 +8481,10 @@ def reconcile_vault(
                 vault, pool_vaults, snapshot, active_backend, json_output=json_output
             )
         if json_output:
-            plan_dict = build_plan_dict(vault, snapshot, pool_vaults=pool_vaults)
+            plan_dict = {
+                **build_plan_dict(vault, snapshot, pool_vaults=pool_vaults),
+                "open_conflicts": _vault_open_conflict_count(vault.name),
+            }
             print(json.dumps(_sanitize_json(plan_dict), indent=2))
         else:
             print(_format_human_plan(vault, pool_vaults, snapshot, active_backend))

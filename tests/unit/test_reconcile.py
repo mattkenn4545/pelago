@@ -2245,7 +2245,7 @@ class TestScrubAndNeverClobber(_ReconcileTestBase):
                 b"LOSE_C" * 40,
             )
 
-        # 2) Draining disk collision archival (disk03 draining evac.mkv newer -> disk02 older evac.mkv)
+        # 2) Draining disk collision archival: both src-wins and dst-wins (file & dir)
         pool_now = load_pool_config("main")
         pool_drain = replace(
             pool_now,
@@ -2263,6 +2263,33 @@ class TestScrubAndNeverClobber(_ReconcileTestBase):
         self._write_file(
             self.disks_base / "disk02" / "media" / "evac.mkv", b"OLD_EVAC", mtime_sec=t0 - 300
         )
+        # dst-wins single file on drain (disk02 newer vs disk03 older)
+        d3_dst_wins_f = self._write_file(
+            self.disks_base / "disk03" / "media" / "dst_wins_evac.mkv",
+            b"LOSE_SRC_F",
+            mtime_sec=t0 - 400,
+        )
+        self._write_file(
+            self.disks_base / "disk02" / "media" / "dst_wins_evac.mkv",
+            b"WIN_DST_F",
+            mtime_sec=t0 + 400,
+        )
+        # dst-wins dir on drain (disk02 newer item.bin vs disk03 older item.bin + new_from_src.bin)
+        d3_dir_lose = self._write_file(
+            self.disks_base / "disk03" / "media" / "DstWinsDir" / "item.bin",
+            b"LOSE_SRC_D",
+            mtime_sec=t0 - 400,
+        )
+        d3_dir_new = self._write_file(
+            self.disks_base / "disk03" / "media" / "DstWinsDir" / "new_from_src.bin",
+            b"NEW_D3",
+            mtime_sec=t0 + 100,
+        )
+        self._write_file(
+            self.disks_base / "disk02" / "media" / "DstWinsDir" / "item.bin",
+            b"WIN_DST_D",
+            mtime_sec=t0 + 400,
+        )
         # Drain must skip directory holding excluded *.tmp instead of risking tmp deletion
         d3_tmp = self._write_file(
             self.disks_base / "disk03" / "media" / "DrainTmp" / "lock.tmp", b"T", mtime_sec=t0
@@ -2271,7 +2298,22 @@ class TestScrubAndNeverClobber(_ReconcileTestBase):
         self.assertEqual(reconcile_vault("media"), 0)
 
         self.assertFalse(d3_evac.exists())
+        self.assertFalse(d3_dst_wins_f.exists())
+        self.assertFalse(d3_dir_lose.exists())
+        self.assertFalse(d3_dir_new.exists())
+        self.assertFalse((self.disks_base / "disk03" / "media" / "DstWinsDir").exists())
         self.assertEqual((self.disks_base / "disk02" / "media" / "evac.mkv").read_bytes(), b"NEW_EVAC")
+        self.assertEqual(
+            (self.disks_base / "disk02" / "media" / "dst_wins_evac.mkv").read_bytes(), b"WIN_DST_F"
+        )
+        self.assertEqual(
+            (self.disks_base / "disk02" / "media" / "DstWinsDir" / "item.bin").read_bytes(),
+            b"WIN_DST_D",
+        )
+        self.assertEqual(
+            (self.disks_base / "disk02" / "media" / "DstWinsDir" / "new_from_src.bin").read_bytes(),
+            b"NEW_D3",
+        )
         self.assertTrue(d3_tmp.is_file())
         with VaultStateDB("media", state_dir=get_state_dir(), readonly=True) as db:
             ev_confs = db.list_replica_conflicts(unit_rel="evac.mkv")
@@ -2280,12 +2322,31 @@ class TestScrubAndNeverClobber(_ReconcileTestBase):
                 (self.disks_base / "disk02" / "media" / ev_confs[0].archive_rel).read_bytes(),
                 b"OLD_EVAC",
             )
+            dw_f_confs = db.list_replica_conflicts(unit_rel="dst_wins_evac.mkv")
+            self.assertEqual(len(dw_f_confs), 1)
+            self.assertEqual(dw_f_confs[0].winner_disk, "disk02")
+            self.assertEqual(dw_f_confs[0].loser_disk, "disk03")
+            self.assertEqual(
+                (self.disks_base / "disk02" / "media" / dw_f_confs[0].archive_rel).read_bytes(),
+                b"LOSE_SRC_F",
+            )
+            dw_d_confs = db.list_replica_conflicts(unit_rel="DstWinsDir")
+            self.assertEqual(len(dw_d_confs), 1)
+            self.assertEqual(dw_d_confs[0].winner_disk, "disk02")
+            self.assertEqual(dw_d_confs[0].loser_disk, "disk03")
+            self.assertEqual(
+                (self.disks_base / "disk02" / "media" / dw_d_confs[0].archive_rel).read_bytes(),
+                b"LOSE_SRC_D",
+            )
 
-        # 3) Migrate collision fallback & clean disk steering
+        # 3) Migrate collision fallback: src-wins + dst-wins (file & dir), plus simulate non-mutation
         ext_src = self.root / "usb_src"
         self._write_file(ext_src / "dup.mkv", b"NEW_MIG", mtime_sec=t0 + 400)
         self._write_file(ext_src / "SubMig" / "part.mkv", b"NEW_SUB", mtime_sec=t0 + 400)
-        # Restore disk01 RW & remove disk03 from pool; put dup.mkv on disk01 & disk02 so fallback archives
+        self._write_file(ext_src / "dst_wins_mig.mkv", b"OLD_MIG_F", mtime_sec=t0 - 400)
+        self._write_file(ext_src / "MigDstWins" / "part.mkv", b"OLD_MIG_D", mtime_sec=t0 - 400)
+        self._write_file(ext_src / "MigDstWins" / "extra.mkv", b"MIG_EXTRA", mtime_sec=t0 + 100)
+        # Restore disk01 RW & remove disk03 from pool; put dup.mkv & dst_wins_mig.mkv on both disks
         pool_mig = replace(
             pool_now,
             disks=(
@@ -2297,9 +2358,20 @@ class TestScrubAndNeverClobber(_ReconcileTestBase):
         self._write_file(self.disks_base / "disk01" / "media" / "dup.mkv", b"OLD_D1", mtime_sec=t0 - 10)
         self._write_file(self.disks_base / "disk02" / "media" / "dup.mkv", b"OLD_D2", mtime_sec=t0 - 10)
         self._write_file(
+            self.disks_base / "disk01" / "media" / "dst_wins_mig.mkv", b"WIN_MIG_D1", mtime_sec=t0 + 500
+        )
+        self._write_file(
+            self.disks_base / "disk02" / "media" / "dst_wins_mig.mkv", b"WIN_MIG_D2", mtime_sec=t0 + 500
+        )
+        self._write_file(
             self.disks_base / "disk02" / "media" / "SubMig" / "part.mkv",
             b"OLD_SUB",
             mtime_sec=t0 - 10,
+        )
+        self._write_file(
+            self.disks_base / "disk02" / "media" / "MigDstWins" / "part.mkv",
+            b"WIN_MIG_SUB",
+            mtime_sec=t0 + 500,
         )
         v_mig = replace(
             load_vault_config("media"),
@@ -2307,20 +2379,74 @@ class TestScrubAndNeverClobber(_ReconcileTestBase):
         )
         save_vault_config(v_mig)
 
+        # Simulate migration leaves all external source files & DB count untouched
+        with VaultStateDB("media", state_dir=get_state_dir(), readonly=True) as db:
+            open_before = db.count_open_conflicts()
+        rc_mig_sim, _ = migrate_vault(v_mig, simulate=True, skip_hooks=True)
+        self.assertEqual(rc_mig_sim, 0)
+        self.assertTrue((ext_src / "dst_wins_mig.mkv").is_file())
+        self.assertTrue((ext_src / "MigDstWins" / "part.mkv").is_file())
+        with VaultStateDB("media", state_dir=get_state_dir(), readonly=True) as db:
+            self.assertEqual(db.count_open_conflicts(), open_before)
+
         rc_mig, _payload = migrate_vault(v_mig, skip_hooks=True)
         self.assertEqual(rc_mig, 0)
         self.assertFalse((ext_src / "dup.mkv").exists())
+        self.assertFalse((ext_src / "dst_wins_mig.mkv").exists())
         self.assertFalse((ext_src / "SubMig" / "part.mkv").exists())
+        self.assertFalse((ext_src / "MigDstWins" / "part.mkv").exists())
+        self.assertFalse((ext_src / "MigDstWins" / "extra.mkv").exists())
         self.assertEqual(
             (self.disks_base / "disk02" / "media" / "SubMig" / "part.mkv").read_bytes(), b"NEW_SUB"
+        )
+        self.assertEqual(
+            (self.disks_base / "disk02" / "media" / "MigDstWins" / "part.mkv").read_bytes(),
+            b"WIN_MIG_SUB",
+        )
+        self.assertEqual(
+            (self.disks_base / "disk02" / "media" / "MigDstWins" / "extra.mkv").read_bytes(),
+            b"MIG_EXTRA",
         )
         with VaultStateDB("media", state_dir=get_state_dir(), readonly=True) as db:
             mig_confs = [
                 c
                 for c in db.list_replica_conflicts()
-                if c.unit_rel in {"dup.mkv", "SubMig"}
+                if c.unit_rel in {"dup.mkv", "SubMig", "dst_wins_mig.mkv", "MigDstWins"}
             ]
-            self.assertEqual(len(mig_confs), 2)
+            self.assertEqual(len(mig_confs), 4)
+            by_unit = {c.unit_rel: c for c in mig_confs}
+            self.assertEqual(by_unit["dst_wins_mig.mkv"].loser_disk, "usb_src")
+            self.assertEqual(by_unit["MigDstWins"].loser_disk, "usb_src")
+            expected_open = db.count_open_conflicts()
+            self.assertGreaterEqual(expected_open, 8)
+
+        # 4) Plan / pool-plan / status (--plan, --plan --json, --status --json) surface open_conflicts
+        out_plan_txt = io.StringIO()
+        with contextlib.redirect_stdout(out_plan_txt):
+            self.assertEqual(run_rebalance_cli(["media", "--plan"]), 0)
+        self.assertIn(
+            f"[CONFLICTS] {expected_open} open conflict(s) in .pelago-conflicts/ "
+            "(run 'pelago conflicts list media')",
+            out_plan_txt.getvalue(),
+        )
+
+        out_plan_json = io.StringIO()
+        with contextlib.redirect_stdout(out_plan_json):
+            self.assertEqual(run_rebalance_cli(["media", "--plan", "--json"]), 0)
+        self.assertEqual(json.loads(out_plan_json.getvalue())["open_conflicts"], expected_open)
+
+        out_pool_json = io.StringIO()
+        with contextlib.redirect_stdout(out_pool_json):
+            self.assertEqual(run_rebalance_cli(["--pool", "main", "--plan", "--json"]), 0)
+        pool_vaults_json = json.loads(out_pool_json.getvalue())["vaults"]
+        self.assertEqual(pool_vaults_json[0]["open_conflicts"], expected_open)
+
+        out_status_json = io.StringIO()
+        with contextlib.redirect_stdout(out_status_json):
+            self.assertEqual(run_rebalance_cli(["media", "--status", "--json"]), 0)
+        st_payload = json.loads(out_status_json.getvalue())
+        self.assertEqual(st_payload["open_conflicts"], expected_open)
+        self.assertEqual(st_payload["plan"]["open_conflicts"], expected_open)
 
 
 if __name__ == "__main__":
