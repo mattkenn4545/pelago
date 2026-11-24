@@ -17,7 +17,8 @@ from pelago.models import (
     UnitInfo,
     VaultConfig,
 )
-from pelago.sys_ops import fs_key, is_non_posix_fs
+from pelago.scanner import branch_unit_exists, normalize_relpath
+from pelago.sys_ops import SystemBackend, fs_key, is_non_posix_fs
 
 EffectiveScope = Literal["pool", "vault", "yield", "pack", "disabled"]
 BranchAction = Literal["shed", "receive", "equilibrium", "pack"]
@@ -506,6 +507,7 @@ def plan_equalizer_moves(
     excluded_units: Iterable[tuple[str, str]] = (),
     busy_disks: Iterable[str] = (),
     non_posix_disks: Iterable[str] = (),
+    backend: SystemBackend | None = None,
 ) -> list[TransferJob]:
     """Plan a disjoint-spindle equalizer wave directly from PoolSnapshot (no FUSE probe)."""
     eff_role = role if role is not None else resolve_vault_role(vault, pool_vaults)
@@ -569,7 +571,9 @@ def plan_equalizer_moves(
                     continue
                 if (src_cand.branch_path, unit.rel_path) in skipped:
                     continue
-                if vault.storage.replication > 1 and unit.rel_path in dst_units:
+                if unit.rel_path in dst_units:
+                    continue
+                if branch_unit_exists(dst_cand.branch_path, unit.rel_path, backend=backend):
                     continue
                 if 2 * unit.size_bytes + plan.hysteresis_bytes >= 2 * pair_spread:
                     continue
@@ -626,10 +630,12 @@ def pick_destination_branch_for_size(
     snapshot: PoolSnapshot,
     size_bytes: int,
     *,
+    rel_path: str = "",
     excluded_branches: Iterable[str] = (),
     busy_disks: Iterable[str] = (),
     role: PoolRoleResolution | None = None,
     pool_vaults: Sequence[VaultConfig] = (),
+    backend: SystemBackend | None = None,
 ) -> BranchInfo | None:
     """Select the optimal RW branch for writing/syncing a file/unit of size_bytes."""
     eff_role = role if role is not None else resolve_vault_role(vault, pool_vaults)
@@ -637,6 +643,7 @@ def pick_destination_branch_for_size(
     target_by_path = {t.branch_path: t for t in plan.targets}
     excluded = set(excluded_branches)
     busy = set(busy_disks)
+    norm_rel = normalize_relpath(rel_path) if rel_path else ""
     min_free = vault.effective_min_free_bytes
     use_avail_score = (
         vault.storage.balance_strategy == BalanceStrategy.PACK
@@ -648,6 +655,12 @@ def pick_destination_branch_for_size(
     for br in active_rw_branches(vault, snapshot):
         if br.path in excluded or br.disk_root in busy:
             continue
+        if norm_rel:
+            dst_units = snapshot.branch_units.get((vault.name, br.path), {})
+            if norm_rel in dst_units:
+                continue
+            if branch_unit_exists(br.path, norm_rel, backend=backend):
+                continue
         avail, _ = _branch_disk_avail_and_total(br, snapshot)
         if avail < size_bytes + min_free:
             continue
@@ -696,7 +709,7 @@ def analyze_replicas(vault: VaultConfig, snapshot: PoolSnapshot) -> ReplicaPlanS
         units = snapshot.branch_units.get((vault.name, br.path), {})
         is_healthy = br.path in healthy_paths
         for rel, u in units.items():
-            if u.has_excluded:
+            if u.has_excluded and (vault.storage.replication <= 1 or u.unit_type == "file"):
                 continue
             if is_healthy:
                 unit_healthy_branches.setdefault(rel, []).append(br.path)

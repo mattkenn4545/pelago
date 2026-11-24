@@ -21,6 +21,7 @@ from pelago.models import (
     PoolConfig,
     PoolSnapshot,
     SplitClass,
+    UnitEntryInfo,
     UnitInfo,
     VaultConfig,
 )
@@ -30,6 +31,8 @@ from pelago.sys_ops import (
     SystemBackend,
     fs_key,
 )
+
+CONFLICT_DIR_NAME = ".pelago-conflicts"
 
 _IGNORED_PREFIXES: tuple[str, ...] = (
     ".rebalance.",
@@ -169,13 +172,14 @@ def _scan_dir_unit_stats(
     unit_abs: Path,
     unit_st: os.stat_result,
     colocate: ColocateConfig,
-) -> tuple[int, int, int, bool, bool]:
+) -> tuple[int, int, int, bool, bool, bool]:
     """Single-pass iterative os.scandir summary for a UNIT directory."""
     total_size = 0
     file_count = 0
     max_mtime_ns = 0
     has_excluded = False
     has_included = not colocate.include_glob or colocate.include_glob == ("*",)
+    is_non_empty = False
 
     stack: list[Path] = [unit_abs]
     while stack:
@@ -195,6 +199,7 @@ def _scan_dir_unit_stats(
                 st = entry.stat(follow_symlinks=False)
             except OSError:
                 continue
+            is_non_empty = True
             if stat.S_ISDIR(st.st_mode):
                 stack.append(Path(entry.path))
             elif stat.S_ISREG(st.st_mode):
@@ -207,7 +212,7 @@ def _scan_dir_unit_stats(
                 max_mtime_ns = max(max_mtime_ns, st.st_mtime_ns)
     if file_count == 0 or max_mtime_ns <= 0:
         max_mtime_ns = unit_st.st_mtime_ns
-    return total_size, file_count, max_mtime_ns, has_excluded, has_included
+    return total_size, file_count, max_mtime_ns, has_excluded, has_included, is_non_empty
 
 
 def _scan_file_level_subtree(
@@ -265,6 +270,7 @@ def scan_branch_units(
     *,
     disk_name: str = "",
     include_excluded: bool = False,
+    include_excluded_dir_units: bool = False,
     include_zero_size: bool = False,
 ) -> list[UnitInfo]:
     """Scan movable co-located units inside branch_path in a single os.scandir pass."""
@@ -341,15 +347,21 @@ def scan_branch_units(
                         )
                     )
                 else:
-                    total_size, file_count, max_mt, has_exc, has_inc = _scan_dir_unit_stats(
-                        child_abs, st, cfg
+                    total_size, file_count, max_mt, has_exc, has_inc, is_non_empty = (
+                        _scan_dir_unit_stats(child_abs, st, cfg)
                     )
-                    if file_count <= 0 or (total_size <= 0 and not include_zero_size):
-                        continue
-                    if not has_inc:
-                        continue
-                    if has_exc and not include_excluded:
-                        continue
+                    if include_excluded_dir_units:
+                        if not is_non_empty:
+                            continue
+                        if not has_inc and file_count > 0:
+                            has_exc = True
+                    else:
+                        if file_count <= 0 or (total_size <= 0 and not include_zero_size):
+                            continue
+                        if not has_inc:
+                            continue
+                        if has_exc and not include_excluded:
+                            continue
                     units.append(
                         UnitInfo(
                             unit_type="dir",
@@ -931,6 +943,432 @@ def resolve_vault_branch_specs(
     return specs
 
 
+def _resolve_entry_rel_path(
+    entry_key: str,
+    unit_abs_str: str,
+    branch_rel_prefix: str,
+    has_branch_path: bool,
+) -> str:
+    """Resolve UnitEntryInfo.rel_path relative to branch_path (if given) or unit_path."""
+    if has_branch_path:
+        if entry_key == ".":
+            return branch_rel_prefix or normalize_relpath(
+                os.path.basename(unit_abs_str.rstrip("/"))
+            )
+        return f"{branch_rel_prefix}/{entry_key}" if branch_rel_prefix else entry_key
+    if entry_key == ".":
+        return ""
+    return entry_key
+
+
+def _scan_unit_dir_disk(
+    unit_str: str,
+    colocate: ColocateConfig,
+    branch_rel_prefix: str,
+    has_branch_path: bool,
+    sim_backend: SimulateOverlayBackend | None,
+) -> dict[str, UnitEntryInfo]:
+    """Iteratively scan a directory unit on disk via os.scandir."""
+    raw_entries: dict[str, UnitEntryInfo] = {}
+    stack: list[tuple[Path, str]] = [(Path(unit_str), "")]
+    while stack:
+        cur_abs, cur_rel = stack.pop()
+        try:
+            with os.scandir(cur_abs) as it:
+                dir_entries = list(it)
+        except OSError:
+            continue
+        for entry in dir_entries:
+            name = entry.name
+            if is_ignored_entry_name(name):
+                continue
+            sub_rel = f"{cur_rel}/{name}" if cur_rel else name
+            if sim_backend is not None:
+                norm_ep = sim_backend._norm(entry.path)
+                if (
+                    sim_backend._is_under_deleted(norm_ep)
+                    and norm_ep not in sim_backend.virtual_files
+                    and norm_ep not in sim_backend.created_dirs
+                ):
+                    continue
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            entry_rel = _resolve_entry_rel_path(
+                sub_rel, unit_str, branch_rel_prefix, has_branch_path
+            )
+            if stat.S_ISDIR(st.st_mode):
+                dir_exc = bool(
+                    colocate.exclude_glob and name_matches_globs(name, colocate.exclude_glob)
+                )
+                raw_entries[sub_rel] = UnitEntryInfo(
+                    rel_path=entry_rel,
+                    entry_type="dir",
+                    size_bytes=0,
+                    mtime_ns=st.st_mtime_ns,
+                    ctime_ns=st.st_ctime_ns,
+                    ino=st.st_ino,
+                    dev=st.st_dev,
+                    is_excluded=dir_exc,
+                )
+                stack.append((Path(entry.path), sub_rel))
+            elif stat.S_ISLNK(st.st_mode):
+                try:
+                    target = os.readlink(entry.path)
+                except OSError:
+                    continue
+                raw_entries[sub_rel] = UnitEntryInfo(
+                    rel_path=entry_rel,
+                    entry_type="symlink",
+                    size_bytes=st.st_size,
+                    mtime_ns=st.st_mtime_ns,
+                    ctime_ns=st.st_ctime_ns,
+                    ino=st.st_ino,
+                    dev=st.st_dev,
+                    symlink_target=target,
+                    is_excluded=not file_matches_filters(name, colocate),
+                )
+            elif stat.S_ISREG(st.st_mode):
+                raw_entries[sub_rel] = UnitEntryInfo(
+                    rel_path=entry_rel,
+                    entry_type="file",
+                    size_bytes=st.st_size,
+                    mtime_ns=st.st_mtime_ns,
+                    ctime_ns=st.st_ctime_ns,
+                    ino=st.st_ino,
+                    dev=st.st_dev,
+                    is_excluded=not file_matches_filters(name, colocate),
+                )
+    return raw_entries
+
+
+def _overlay_unit_entries_simulate(
+    raw_entries: dict[str, UnitEntryInfo],
+    unit_str: str,
+    norm_unit: str,
+    now_ns: int,
+    colocate: ColocateConfig,
+    branch_rel_prefix: str,
+    has_branch_path: bool,
+    sim_backend: SimulateOverlayBackend,
+) -> None:
+    """Apply SimulateOverlayBackend created_dirs and virtual_files onto raw_entries."""
+    unit_prefix = norm_unit.rstrip("/") + "/"
+
+    def _ensure_parent_dirs(sub_path: str) -> None:
+        parts = sub_path.split("/")
+        cur = ""
+        for seg in parts[:-1]:
+            cur = f"{cur}/{seg}" if cur else seg
+            if cur not in raw_entries:
+                dir_exc = bool(
+                    colocate.exclude_glob and name_matches_globs(seg, colocate.exclude_glob)
+                )
+                raw_entries[cur] = UnitEntryInfo(
+                    rel_path=_resolve_entry_rel_path(
+                        cur, unit_str, branch_rel_prefix, has_branch_path
+                    ),
+                    entry_type="dir",
+                    mtime_ns=now_ns,
+                    ctime_ns=now_ns,
+                    is_excluded=dir_exc,
+                )
+
+    for cdir in sim_backend.created_dirs:
+        if not cdir.startswith(unit_prefix):
+            continue
+        sub_rel = normalize_relpath(cdir[len(unit_prefix) :])
+        if not sub_rel:
+            continue
+        segs = sub_rel.split("/")
+        if any(is_ignored_entry_name(s) for s in segs):
+            continue
+        _ensure_parent_dirs(sub_rel)
+        if sub_rel not in raw_entries:
+            bn = segs[-1]
+            dir_exc = bool(
+                colocate.exclude_glob and name_matches_globs(bn, colocate.exclude_glob)
+            )
+            raw_entries[sub_rel] = UnitEntryInfo(
+                rel_path=_resolve_entry_rel_path(
+                    sub_rel, unit_str, branch_rel_prefix, has_branch_path
+                ),
+                entry_type="dir",
+                mtime_ns=now_ns,
+                ctime_ns=now_ns,
+                is_excluded=dir_exc,
+            )
+
+    for v_path, v_sz in sim_backend.virtual_files.items():
+        if not v_path.startswith(unit_prefix):
+            continue
+        sub_rel = normalize_relpath(v_path[len(unit_prefix) :])
+        if not sub_rel:
+            continue
+        segs = sub_rel.split("/")
+        if any(is_ignored_entry_name(s) for s in segs):
+            continue
+        _ensure_parent_dirs(sub_rel)
+        bn = segs[-1]
+        raw_entries[sub_rel] = UnitEntryInfo(
+            rel_path=_resolve_entry_rel_path(
+                sub_rel, unit_str, branch_rel_prefix, has_branch_path
+            ),
+            entry_type="file",
+            size_bytes=v_sz,
+            mtime_ns=now_ns,
+            ctime_ns=now_ns,
+            is_excluded=not file_matches_filters(bn, colocate),
+        )
+
+
+def scan_unit_entries(
+    unit_path: str | Path,
+    colocate: ColocateConfig,
+    *,
+    unit_rel: str = "",
+    branch_path: str = "",
+    backend: SystemBackend | None = None,
+) -> dict[str, UnitEntryInfo]:
+    """Scan every file, symlink, and subdir under unit_path in a single os.scandir pass.
+
+    Dict keys are always normalized paths relative to ``unit_path`` (using ``"."``
+    when ``unit_path`` itself is a single regular file or symlink, and normalized
+    file/subdir relative paths inside directory units).
+
+    ``UnitEntryInfo.rel_path`` is normalized relative to ``branch_path`` when
+    ``branch_path`` is non-empty (using ``unit_rel`` if provided, otherwise
+    computed relative to ``branch_path``), or relative to ``unit_path`` when
+    ``branch_path`` is omitted (using ``""`` for a single-file/symlink unit root).
+    Entries failing ``file_matches_filters(name, colocate)`` are included with
+    ``is_excluded=True`` rather than omitted, while internal Pelago/mergerfs
+    metadata entries (``is_ignored_entry_name``) are always ignored.
+    """
+    unit_str = os.fspath(unit_path)
+    unit_name = os.path.basename(unit_str.rstrip("/"))
+    if is_ignored_entry_name(unit_name):
+        return {}
+
+    has_branch_path = bool(branch_path)
+    branch_rel_prefix = ""
+    if has_branch_path:
+        if unit_rel:
+            branch_rel_prefix = normalize_relpath(unit_rel)
+        else:
+            try:
+                cand = os.path.relpath(os.path.abspath(unit_str), os.path.abspath(branch_path))
+            except ValueError:
+                cand = ""
+            if cand and cand != "." and cand != ".." and not cand.startswith(".." + os.sep):
+                branch_rel_prefix = normalize_relpath(cand)
+
+    sim_backend = (
+        backend
+        if backend is not None
+        and backend.is_simulate
+        and isinstance(backend, SimulateOverlayBackend)
+        else None
+    )
+
+    if sim_backend is not None:
+        norm_unit = sim_backend._norm(unit_str)
+        now_ns = int(sim_backend.now() * 1_000_000_000)
+        if norm_unit in sim_backend.virtual_files:
+            v_sz = sim_backend.virtual_files[norm_unit]
+            rel_p = _resolve_entry_rel_path(".", unit_str, branch_rel_prefix, has_branch_path)
+            return {
+                ".": UnitEntryInfo(
+                    rel_path=rel_p,
+                    entry_type="file",
+                    size_bytes=v_sz,
+                    mtime_ns=now_ns,
+                    ctime_ns=now_ns,
+                    is_excluded=not file_matches_filters(unit_name, colocate),
+                )
+            }
+        unit_deleted = sim_backend._is_under_deleted(norm_unit)
+    else:
+        norm_unit = ""
+        now_ns = 0
+        unit_deleted = False
+
+    root_st: os.stat_result | None = None
+    if not unit_deleted:
+        try:
+            root_st = os.lstat(unit_str)
+        except OSError:
+            root_st = None
+
+    raw_entries: dict[str, UnitEntryInfo] = {}
+    if root_st is not None:
+        if stat.S_ISREG(root_st.st_mode):
+            rel_p = _resolve_entry_rel_path(".", unit_str, branch_rel_prefix, has_branch_path)
+            return {
+                ".": UnitEntryInfo(
+                    rel_path=rel_p,
+                    entry_type="file",
+                    size_bytes=root_st.st_size,
+                    mtime_ns=root_st.st_mtime_ns,
+                    ctime_ns=root_st.st_ctime_ns,
+                    ino=root_st.st_ino,
+                    dev=root_st.st_dev,
+                    is_excluded=not file_matches_filters(unit_name, colocate),
+                )
+            }
+        if stat.S_ISLNK(root_st.st_mode):
+            try:
+                target = os.readlink(unit_str)
+            except OSError:
+                target = ""
+            rel_p = _resolve_entry_rel_path(".", unit_str, branch_rel_prefix, has_branch_path)
+            return {
+                ".": UnitEntryInfo(
+                    rel_path=rel_p,
+                    entry_type="symlink",
+                    size_bytes=root_st.st_size,
+                    mtime_ns=root_st.st_mtime_ns,
+                    ctime_ns=root_st.st_ctime_ns,
+                    ino=root_st.st_ino,
+                    dev=root_st.st_dev,
+                    symlink_target=target,
+                    is_excluded=not file_matches_filters(unit_name, colocate),
+                )
+            }
+        if stat.S_ISDIR(root_st.st_mode):
+            raw_entries = _scan_unit_dir_disk(
+                unit_str, colocate, branch_rel_prefix, has_branch_path, sim_backend
+            )
+
+    if sim_backend is not None:
+        _overlay_unit_entries_simulate(
+            raw_entries,
+            unit_str,
+            norm_unit,
+            now_ns,
+            colocate,
+            branch_rel_prefix,
+            has_branch_path,
+            sim_backend,
+        )
+
+    return {k: raw_entries[k] for k in sorted(raw_entries, key=fs_key)}
+
+
+def branch_unit_exists(
+    branch_path: str | Path,
+    unit_rel: str,
+    *,
+    backend: SystemBackend | None = None,
+) -> bool:
+    """Return True if unit_rel physically (or virtually in SimulateOverlayBackend) exists on branch_path."""
+    norm_rel = normalize_relpath(unit_rel)
+    if not norm_rel:
+        return False
+    target = os.path.join(os.fspath(branch_path), norm_rel)
+    if backend is None:
+        return os.path.lexists(target)
+    if backend.path_exists(target):
+        return True
+    if backend.is_simulate and isinstance(backend, SimulateOverlayBackend):
+        norm_target = backend._norm(target)
+        prefix = norm_target.rstrip("/") + "/"
+        if any(vp.startswith(prefix) for vp in backend.virtual_files) or any(
+            cd.startswith(prefix) for cd in backend.created_dirs
+        ):
+            return True
+    return False
+
+
+def unit_has_excluded_on_any_branch(
+    branch_paths: Sequence[str | Path],
+    unit_rel: str,
+    colocate: ColocateConfig,
+    *,
+    backend: SystemBackend | None = None,
+) -> bool:
+    """Return True if any branch holds exclude_glob-matching entries inside unit_rel."""
+    norm_rel = normalize_relpath(unit_rel)
+    if not norm_rel or not colocate.exclude_glob:
+        return False
+
+    sim_backend = (
+        backend
+        if backend is not None
+        and backend.is_simulate
+        and isinstance(backend, SimulateOverlayBackend)
+        else None
+    )
+
+    for raw_bp in branch_paths:
+        bp_str = os.fspath(raw_bp)
+        unit_abs = os.path.join(bp_str, norm_rel)
+        if sim_backend is not None:
+            norm_unit = sim_backend._norm(unit_abs)
+            unit_prefix = norm_unit.rstrip("/") + "/"
+            for v_path in sim_backend.virtual_files:
+                if v_path == norm_unit:
+                    bn = os.path.basename(norm_rel)
+                    if not is_ignored_entry_name(bn) and name_matches_globs(
+                        bn, colocate.exclude_glob
+                    ):
+                        return True
+                elif v_path.startswith(unit_prefix):
+                    sub = normalize_relpath(v_path[len(unit_prefix) :])
+                    parts = sub.split("/") if sub else []
+                    if (
+                        parts
+                        and not any(is_ignored_entry_name(p) for p in parts)
+                        and any(name_matches_globs(p, colocate.exclude_glob) for p in parts)
+                    ):
+                        return True
+            if sim_backend._is_under_deleted(norm_unit):
+                continue
+
+        try:
+            root_st = os.lstat(unit_abs)
+        except OSError:
+            continue
+
+        if stat.S_ISREG(root_st.st_mode) or stat.S_ISLNK(root_st.st_mode):
+            bn = os.path.basename(norm_rel)
+            if not is_ignored_entry_name(bn) and name_matches_globs(bn, colocate.exclude_glob):
+                return True
+            continue
+
+        if not stat.S_ISDIR(root_st.st_mode):
+            continue
+
+        stack: list[Path] = [Path(unit_abs)]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    entries = list(it)
+            except OSError:
+                continue
+            for entry in entries:
+                name = entry.name
+                if is_ignored_entry_name(name):
+                    continue
+                if sim_backend is not None:
+                    norm_ep = sim_backend._norm(entry.path)
+                    if (
+                        sim_backend._is_under_deleted(norm_ep)
+                        and norm_ep not in sim_backend.virtual_files
+                    ):
+                        continue
+                if name_matches_globs(name, colocate.exclude_glob):
+                    return True
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    stack.append(Path(entry.path))
+    return False
+
+
 def _filter_units_for_simulate(
     units: list[UnitInfo],
     branch_path: str,
@@ -939,6 +1377,8 @@ def _filter_units_for_simulate(
     *,
     disk_name: str,
     is_staging: bool = False,
+    include_excluded: bool = False,
+    include_excluded_dir_units: bool = False,
 ) -> list[UnitInfo]:
     norm_br = sim_backend._norm(branch_path)
     unit_map: dict[str, UnitInfo] = {}
@@ -956,16 +1396,39 @@ def _filter_units_for_simulate(
         rel = normalize_relpath(v_path[len(prefix) :])
         if not rel:
             continue
-        bn = os.path.basename(rel)
-        if not file_matches_filters(bn, colocate):
+        parts = rel.split("/")
+        if any(is_ignored_entry_name(part) for part in parts):
             continue
+        bn = parts[-1]
         if is_staging:
+            if not file_matches_filters(bn, colocate):
+                continue
             utype: Literal["file", "dir"] = "file"
             unit_rel = rel
+            matches_exc = False
         else:
             utype, unit_rel = classify_unit_for_relpath(rel, colocate)
-
+            if utype == "file":
+                if not file_matches_filters(bn, colocate):
+                    continue
+                matches_exc = False
+            else:
+                matches_exc = bool(
+                    colocate.exclude_glob
+                    and any(name_matches_globs(seg, colocate.exclude_glob) for seg in parts)
+                )
         existing = unit_map.get(unit_rel)
+        if utype == "dir" and not matches_exc:
+            inc = colocate.include_glob
+            matches_inc = not inc or inc == ("*",) or name_matches_globs(bn, inc)
+            if not include_excluded_dir_units and not file_matches_filters(bn, colocate):
+                continue
+            if include_excluded_dir_units and not matches_inc and existing is None:
+                matches_exc = True
+        if utype == "dir" and matches_exc and not include_excluded and not include_excluded_dir_units:
+            unit_map.pop(unit_rel, None)
+            continue
+
         if existing is not None and utype == "dir":
             disk_file = os.path.join(branch_path, rel)
             old_sz = 0
@@ -984,7 +1447,7 @@ def _filter_units_for_simulate(
                 size_bytes=max(0, existing.size_bytes - old_sz + v_sz),
                 file_count=existing.file_count if was_on_disk else existing.file_count + 1,
                 max_mtime_ns=max(existing.max_mtime_ns, now_ns),
-                has_excluded=existing.has_excluded,
+                has_excluded=existing.has_excluded or matches_exc,
                 branch_path=branch_path,
                 disk_name=disk_name,
             )
@@ -995,7 +1458,7 @@ def _filter_units_for_simulate(
                 size_bytes=v_sz,
                 file_count=1,
                 max_mtime_ns=now_ns,
-                has_excluded=False,
+                has_excluded=matches_exc,
                 branch_path=branch_path,
                 disk_name=disk_name,
             )
@@ -1012,6 +1475,7 @@ def scan_pool_snapshot(
     vaults: Sequence[VaultConfig] = (),
     pool_name: str = "",
     scan_units: bool = True,
+    include_excluded_dir_units: bool | None = None,
 ) -> PoolSnapshot:
     """Build a shared in-memory PoolSnapshot for one or more vaults in a single pass."""
     active_backend = backend if backend is not None else RealLinuxBackend()
@@ -1051,6 +1515,11 @@ def scan_pool_snapshot(
     )
 
     for vault in vault_list:
+        eff_include_exc_dirs = (
+            vault.storage.replication > 1
+            if include_excluded_dir_units is None
+            else include_excluded_dir_units
+        )
         staging_set = {s.path.rstrip("/") for s in vault.resolved_staging}
         seed_set = {s.path.rstrip("/") for s in vault.mirrors.seeds}
         disks = (
@@ -1148,7 +1617,12 @@ def scan_pool_snapshot(
                 v_file_bytes = sum(u.size_bytes for u in stage_units)
                 v_file_count = sum(u.file_count for u in stage_units)
             elif scan_units and not is_staging and active_backend.is_dir(bpath):
-                units = scan_branch_units(bpath, vault.colocate, disk_name=d_name)
+                units = scan_branch_units(
+                    bpath,
+                    vault.colocate,
+                    disk_name=d_name,
+                    include_excluded_dir_units=eff_include_exc_dirs,
+                )
                 if sim_backend is not None:
                     units = _filter_units_for_simulate(
                         units,
@@ -1157,6 +1631,7 @@ def scan_pool_snapshot(
                         sim_backend,
                         disk_name=d_name,
                         is_staging=False,
+                        include_excluded_dir_units=eff_include_exc_dirs,
                     )
                 branch_units[(vault.name, bpath)] = {u.rel_path: u for u in units}
                 v_file_bytes = sum(u.size_bytes for u in units)
@@ -1215,9 +1690,11 @@ def scan_pool_snapshot(
 
 
 __all__ = [
+    "CONFLICT_DIR_NAME",
     "branch_disk_name",
     "branch_disk_root",
     "branch_file_stats",
+    "branch_unit_exists",
     "classify_path",
     "classify_path_detail",
     "classify_unit_for_relpath",
@@ -1234,5 +1711,7 @@ __all__ = [
     "scan_branch_units",
     "scan_files_in_root",
     "scan_pool_snapshot",
+    "scan_unit_entries",
+    "unit_has_excluded_on_any_branch",
     "unit_root_for_relpath",
 ]

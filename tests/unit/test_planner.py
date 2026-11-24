@@ -41,7 +41,7 @@ from pelago.planner import (
     resolve_vault_role,
 )
 from pelago.scheduler import SpindleScheduler
-from pelago.sys_ops import PrivilegeManager
+from pelago.sys_ops import PrivilegeManager, SimulateOverlayBackend, TestBackend
 
 
 def _make_vault(
@@ -686,6 +686,155 @@ class TestSpindleScheduler(unittest.TestCase):
         self.assertTrue(dec_unbacked.preempt)
         self.assertEqual(dec_unbacked.target_vault, "wq_va")
         self.assertEqual(dec_unbacked.reason, "stage-flush")
+
+
+class TestReplicaAndNeverClobberPlanner(unittest.TestCase):
+    """Test 1.1.0 replica visibility for excluded dirs and never-overwrite destination checks."""
+
+    def test_analyze_replicas_includes_excluded_dir_units_for_replication_gt_1(self) -> None:
+        v_rep2 = _make_vault("images", replication=2, min_free_bytes=100, threshold_bytes=50)
+        snap = PoolSnapshot(
+            pool_name="main",
+            disk_stats={
+                "/d1": FsStats(10_000, 5_000, 5_000, "ext4"),
+                "/d2": FsStats(10_000, 5_000, 5_000, "ext4"),
+            },
+            vault_branches={
+                "images": [
+                    BranchInfo("/d1/images", "/d1", "disk01", "RW", "01", 10_000, 5_000, 5_000, 500, 5),
+                    BranchInfo("/d2/images", "/d2", "disk02", "RW", "02", 10_000, 5_000, 5_000, 5_000, 50),
+                ]
+            },
+            branch_units={
+                ("images", "/d1/images"): {
+                    "Important": UnitInfo("dir", "Important", 500, 5, 100, False, "/d1/images", "disk01"),
+                    "OnlyOnD1": UnitInfo("dir", "OnlyOnD1", 300, 2, 100, True, "/d1/images", "disk01"),
+                    "scratch.tmp": UnitInfo("file", "scratch.tmp", 50, 1, 100, True, "/d1/images", "disk01"),
+                },
+                ("images", "/d2/images"): {
+                    # dir has has_excluded=True (e.g. contains ~WRL1471.tmp) and larger divergent payload
+                    "Important": UnitInfo("dir", "Important", 5_000, 50, 200, True, "/d2/images", "disk02"),
+                },
+            },
+        )
+        summary = analyze_replicas(v_rep2, snap)
+        self.assertEqual(summary.target_replicas, 2)
+        # Important exists on both branches -> NOT under-replicated, flagged stale for merge/sync
+        self.assertEqual(summary.under_replicated, ("OnlyOnD1",))
+        self.assertEqual(summary.over_replicated, ())
+        self.assertEqual(summary.stale_units, ("Important",))
+        self.assertTrue(summary.needs_sync)
+
+        # If Important on both branches matches identically (even with has_excluded=True), no sync needed
+        snap_synced = snap.clone()
+        snap_synced.branch_units[("images", "/d1/images")].pop("OnlyOnD1")
+        snap_synced.branch_units[("images", "/d1/images")]["Important"] = UnitInfo(
+            "dir", "Important", 5_000, 50, 200, True, "/d1/images", "disk01"
+        )
+        summary_synced = analyze_replicas(v_rep2, snap_synced)
+        self.assertFalse(summary_synced.needs_sync)
+
+    def test_plan_equalizer_moves_and_pick_destination_never_clobber_on_disk(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            d1_root = root / "d1"
+            d2_root = root / "d2"
+            d3_root = root / "d3"
+            b1 = d1_root / "images"
+            b2 = d2_root / "images"
+            b3 = d3_root / "images"
+            for b in (b1, b2, b3):
+                b.mkdir(parents=True)
+
+            # Real on-disk collision on d2 (Important containing ~WRL1471.tmp, absent from branch_units!)
+            (b1 / "Important").mkdir()
+            (b1 / "Important" / "doc.docx").write_bytes(b"a" * 300)
+            (b1 / "Clean").mkdir()
+            (b1 / "Clean" / "pic.jpg").write_bytes(b"b" * 200)
+            (b2 / "Important").mkdir()
+            (b2 / "Important" / "~WRL1471.tmp").write_bytes(b"tmp")
+
+            snap = PoolSnapshot(
+                pool_name="main",
+                disk_stats={
+                    str(d1_root): FsStats(10_000, 1_000, 1_000, "ext4"),
+                    str(d2_root): FsStats(10_000, 9_000, 9_000, "ext4"),
+                    str(d3_root): FsStats(10_000, 8_000, 8_000, "ext4"),
+                },
+                vault_branches={
+                    "images": [
+                        BranchInfo(str(b1), str(d1_root), "disk01", "RW", "01", 10_000, 1_000, 1_000, 500, 2),
+                        BranchInfo(str(b2), str(d2_root), "disk02", "RW", "02", 10_000, 9_000, 9_000, 0, 0),
+                        BranchInfo(str(b3), str(d3_root), "disk03", "RW", "03", 10_000, 8_000, 8_000, 0, 0),
+                    ]
+                },
+                branch_units={
+                    ("images", str(b1)): {
+                        "Important": UnitInfo("dir", "Important", 300, 1, 100, False, str(b1), "disk01"),
+                        "Clean": UnitInfo("dir", "Clean", 200, 1, 100, False, str(b1), "disk01"),
+                    },
+                    ("images", str(b2)): {},
+                    ("images", str(b3)): {},
+                },
+            )
+
+            v_rep2 = _make_vault("images", replication=2, min_free_bytes=100, threshold_bytes=50, hysteresis_bytes=20)
+            v_rep1 = _make_vault("images", replication=1, min_free_bytes=100, threshold_bytes=50, hysteresis_bytes=20)
+
+            # 1. pick_destination_branch_for_size(..., rel_path="Important") skips b2 (on-disk Important/~WRL1471.tmp) and picks b3!
+            picked = pick_destination_branch_for_size(v_rep2, snap, 300, rel_path="Important")
+            self.assertIsNotNone(picked)
+            assert picked is not None
+            self.assertEqual(picked.path, str(b3))
+
+            # File-level rel_path inside Important (Important/doc.docx) does NOT collide on b2 -> b2 allowed!
+            picked_file = pick_destination_branch_for_size(v_rep2, snap, 300, rel_path="Important/doc.docx")
+            self.assertIsNotNone(picked_file)
+            assert picked_file is not None
+            self.assertEqual(picked_file.path, str(b2))
+
+            # SimulateOverlayBackend also blocks virtually-present paths on b3 -> returns None
+            sim = SimulateOverlayBackend(TestBackend())
+            sim.simulate_copy(b1 / "Important" / "doc.docx", b3 / "Important" / "doc.docx", 300)
+            self.assertIsNone(
+                pick_destination_branch_for_size(
+                    v_rep2, snap, 300, rel_path="Important", backend=sim
+                )
+            )
+            # And virtual file Important/doc.docx on b2 blocks file-level pick on b2 -> picks b3
+            sim2 = SimulateOverlayBackend(TestBackend())
+            sim2.simulate_copy(b1 / "Important" / "doc.docx", b2 / "Important" / "doc.docx", 300)
+            picked_f_sim = pick_destination_branch_for_size(
+                v_rep2, snap, 300, rel_path="Important/doc.docx", backend=sim2
+            )
+            self.assertIsNotNone(picked_f_sim)
+            assert picked_f_sim is not None
+            self.assertEqual(picked_f_sim.path, str(b3))
+
+            # 2. plan_equalizer_moves skips Important on b2 (even when absent from branch_units!) for both replication=1 and replication=2
+            for v_cfg in (v_rep1, v_rep2):
+                moves = plan_equalizer_moves(v_cfg, snap, max_moves=1)
+                self.assertEqual(len(moves), 1)
+                self.assertEqual(moves[0].dst_branch, str(b2))
+                self.assertEqual(moves[0].rel_path, "Clean")
+
+            # If Important is the ONLY unit on b1, plan_equalizer_moves returns [] rather than overwriting b2/Important!
+            snap_only_imp = snap.clone()
+            snap_only_imp.branch_units[("images", str(b1))].pop("Clean")
+            self.assertEqual(plan_equalizer_moves(v_rep1, snap_only_imp, max_moves=1), [])
+            self.assertEqual(plan_equalizer_moves(v_rep2, snap_only_imp, max_moves=1), [])
+
+            # SimulateOverlayBackend virtual path collision on Clean also prevents moving Clean onto b2
+            sim_eq = SimulateOverlayBackend(TestBackend())
+            sim_eq.simulate_copy(b1 / "Clean" / "pic.jpg", b2 / "Clean" / "pic.jpg", 200)
+            self.assertEqual(plan_equalizer_moves(v_rep1, snap, max_moves=1, backend=sim_eq), [])
+
+            # In-snapshot dst_units collision on REPLICATION=1 also prevents equalizer move overwrite
+            snap_in_mem = snap.clone()
+            snap_in_mem.branch_units[("images", str(b2))]["Clean"] = UnitInfo(
+                "dir", "Clean", 200, 1, 100, False, str(b2), "disk02"
+            )
+            self.assertEqual(plan_equalizer_moves(v_rep1, snap_in_mem, max_moves=1), [])
 
 
 if __name__ == "__main__":

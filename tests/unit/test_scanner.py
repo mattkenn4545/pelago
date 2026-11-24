@@ -19,15 +19,21 @@ from pelago.models import (
     VaultConfig,
 )
 from pelago.scanner import (
+    CONFLICT_DIR_NAME,
+    branch_file_stats,
+    branch_unit_exists,
     classify_path,
     classify_unit_for_relpath,
     compute_source_state_digest,
     compute_tree_digest,
     find_open_writers,
     has_open_writer,
+    is_ignored_entry_name,
     scan_branch_units,
     scan_files_in_root,
     scan_pool_snapshot,
+    scan_unit_entries,
+    unit_has_excluded_on_any_branch,
     unit_root_for_relpath,
 )
 from pelago.sys_ops import SimulateOverlayBackend, TestBackend
@@ -369,6 +375,268 @@ class TestPoolSnapshotScanner(unittest.TestCase):
                 snap_ovr = scan_pool_snapshot(pool_cfg, TestBackend(), vaults=[v_media])
                 self.assertEqual(len(snap_ovr.vault_branches["media"]), 1)
                 self.assertEqual(snap_ovr.vault_branches["media"][0].mode, "RO")
+
+
+class TestReplicaVisibilityAndUnitEntries(unittest.TestCase):
+    """Test 1.1.0 conflict ignore, include_excluded_dir_units, scan_unit_entries, and branch checks."""
+
+    def test_conflict_dir_ignored_and_include_excluded_dir_units_repro(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base = root / "disks"
+            d1 = base / "disk01" / "images"
+            d2 = base / "disk02" / "images"
+            (d1 / "Important").mkdir(parents=True)
+            (d2 / "Important" / "2024").mkdir(parents=True)
+            (d2 / "TmpOnly").mkdir(parents=True)
+            (d2 / "FilterTmpOnly").mkdir(parents=True)
+            for slot in ("01", "02"):
+                (base / f"disk{slot}" / ".pelago-test-df").write_text(
+                    "1000000 10000\n", encoding="utf-8"
+                )
+
+            # Reproduce 17:17:45 incident: disk01 has small clean Important; disk02 has larger Important + ~WRL1471.tmp
+            (d1 / "Important" / "doc.docx").write_bytes(b"a" * 600)
+            (d2 / "Important" / "big.jpg").write_bytes(b"b" * 1000)
+            (d2 / "Important" / "2024" / "~WRL1471.tmp").write_bytes(b"t" * 128)
+            # Zero-byte .tmp-only dir and include_glob-filtered .tmp-only dir
+            (d2 / "TmpOnly" / "only.tmp").write_bytes(b"")
+            (d2 / "FilterTmpOnly" / "only.tmp").write_bytes(b"t" * 64)
+
+            # Conflict archive inside .pelago-conflicts must NEVER be scanned as vault payload
+            self.assertEqual(CONFLICT_DIR_NAME, ".pelago-conflicts")
+            self.assertTrue(is_ignored_entry_name(CONFLICT_DIR_NAME))
+            conflict_file = d2 / CONFLICT_DIR_NAME / "20261124-120000" / "disk01" / "Important" / "old.docx"
+            conflict_file.parent.mkdir(parents=True)
+            conflict_file.write_bytes(b"conflict-payload")
+
+            cfg = ColocateConfig(depth=1, exclude_glob=("*.tmp",))
+            cfg_strict = ColocateConfig(depth=1, include_glob=("*.docx", "*.jpg"), exclude_glob=("*.tmp",))
+
+            # Default scan_branch_units keeps REPLICATION<=1 exclusion behavior
+            default_d2 = scan_branch_units(d2, cfg, disk_name="disk02")
+            self.assertEqual(default_d2, [])
+
+            # include_excluded_dir_units=True exposes Important, TmpOnly (0B .tmp), and FilterTmpOnly
+            vis_d2 = {u.rel_path: u for u in scan_branch_units(d2, cfg, disk_name="disk02", include_excluded_dir_units=True)}
+            self.assertEqual(set(vis_d2.keys()), {"Important", "TmpOnly", "FilterTmpOnly"})
+            self.assertTrue(vis_d2["Important"].has_excluded)
+            self.assertTrue(vis_d2["TmpOnly"].has_excluded)
+            self.assertTrue(vis_d2["FilterTmpOnly"].has_excluded)
+            self.assertNotIn(CONFLICT_DIR_NAME, vis_d2)
+
+            vis_strict = {u.rel_path: u for u in scan_branch_units(d2, cfg_strict, disk_name="disk02", include_excluded_dir_units=True)}
+            self.assertIn("Important", vis_strict)
+            self.assertIn("FilterTmpOnly", vis_strict)
+            self.assertTrue(vis_strict["FilterTmpOnly"].has_excluded)
+
+            # scan_files_in_root and branch_file_stats must also ignore .pelago-conflicts
+            scanned_files = scan_files_in_root(d2)
+            self.assertFalse(any(CONFLICT_DIR_NAME in f.rel_path for f in scanned_files))
+            f_cnt, _f_bytes = branch_file_stats(d2)
+            self.assertEqual(f_cnt, 4)
+
+            pool_cfg = PoolConfig(
+                name="main",
+                disk_mount_base=str(base),
+                disk_label_prefix="p-",
+                disks=(
+                    DiskSpec(slot="01", device="/dev/fake1", state=DiskState.NORMAL),
+                    DiskSpec(slot="02", device="/dev/fake2", state=DiskState.NORMAL),
+                ),
+            )
+            v_rep1 = VaultConfig(
+                name="images_r1",
+                pool="main",
+                mount=str(root / "mnt" / "r1"),
+                branch_subdir="images",
+                storage=StorageConfig(replication=1),
+                colocate=cfg,
+                pool_config=pool_cfg,
+            )
+            v_rep2 = VaultConfig(
+                name="images_r2",
+                pool="main",
+                mount=str(root / "mnt" / "r2"),
+                branch_subdir="images",
+                storage=StorageConfig(replication=2),
+                colocate=cfg,
+                pool_config=pool_cfg,
+            )
+
+            with mock.patch.dict(os.environ, {"PELAGO_TEST_MODE": "1"}):
+                backend = TestBackend()
+                snap_r1 = scan_pool_snapshot(pool_cfg, backend, vaults=[v_rep1])
+                self.assertEqual(snap_r1.branch_units[("images_r1", str(d2))], {})
+
+                snap_r2 = scan_pool_snapshot(pool_cfg, backend, vaults=[v_rep2])
+                d2_r2_units = snap_r2.branch_units[("images_r2", str(d2))]
+                self.assertIn("Important", d2_r2_units)
+                self.assertTrue(d2_r2_units["Important"].has_excluded)
+                self.assertIn("TmpOnly", d2_r2_units)
+                self.assertNotIn(CONFLICT_DIR_NAME, d2_r2_units)
+
+                # Explicit override include_excluded_dir_units=False/True works symmetrically
+                snap_r2_off = scan_pool_snapshot(
+                    pool_cfg, backend, vaults=[v_rep2], include_excluded_dir_units=False
+                )
+                self.assertEqual(snap_r2_off.branch_units[("images_r2", str(d2))], {})
+                snap_r1_on = scan_pool_snapshot(
+                    pool_cfg, backend, vaults=[v_rep1], include_excluded_dir_units=True
+                )
+                self.assertIn("Important", snap_r1_on.branch_units[("images_r1", str(d2))])
+
+                # SimulateOverlayBackend honors include_excluded_dir_units & ignores .pelago-conflicts
+                sim = SimulateOverlayBackend(backend)
+                sim.simulate_copy(
+                    d2 / "Important" / "2024" / "~WRL1471.tmp",
+                    d1 / "Important" / "~WRL99.tmp",
+                    64,
+                )
+                sim.simulate_copy(
+                    d2 / "Important" / "2024" / "~WRL1471.tmp",
+                    d1 / "NewExcDir" / "part.tmp",
+                    32,
+                )
+                sim.simulate_copy(
+                    d1 / "Important" / "doc.docx",
+                    d1 / CONFLICT_DIR_NAME / "20261124" / "disk02" / "leak.docx",
+                    100,
+                )
+                sim_r1 = scan_pool_snapshot(pool_cfg, sim, vaults=[v_rep1])
+                self.assertNotIn("Important", sim_r1.branch_units[("images_r1", str(d1))])
+                self.assertNotIn("NewExcDir", sim_r1.branch_units[("images_r1", str(d1))])
+
+                sim_r2 = scan_pool_snapshot(pool_cfg, sim, vaults=[v_rep2])
+                d1_sim_units = sim_r2.branch_units[("images_r2", str(d1))]
+                self.assertIn("Important", d1_sim_units)
+                self.assertTrue(d1_sim_units["Important"].has_excluded)
+                self.assertIn("NewExcDir", d1_sim_units)
+                self.assertTrue(d1_sim_units["NewExcDir"].has_excluded)
+                self.assertNotIn(CONFLICT_DIR_NAME, d1_sim_units)
+
+    def test_scan_unit_entries_and_simulate_overlay(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            br = root / "disk01" / "images"
+            unit = br / "Important"
+            (unit / "sub").mkdir(parents=True)
+            (unit / CONFLICT_DIR_NAME).mkdir()
+            (unit / CONFLICT_DIR_NAME / "ignored.docx").write_bytes(b"ign")
+            (unit / ".rebalance.tmp").write_bytes(b"ign")
+            (unit / ".pelago-meta").write_text("meta", encoding="utf-8")
+            (unit / "doc.docx").write_bytes(b"doc")
+            (unit / "zero.txt").write_bytes(b"")
+            (unit / ".DS_Store").write_bytes(b"dot")
+            (unit / "sub" / "photo.jpg").write_bytes(b"jpg")
+            (unit / "sub" / "~WRL1471.tmp").write_bytes(b"tmp")
+            os.symlink("doc.docx", unit / "alias.lnk")
+            os.symlink("missing", unit / "bad.tmp")
+
+            cfg = ColocateConfig(depth=1, exclude_glob=("*.tmp",))
+
+            # Keys relative to unit_path; rel_path relative to unit_path when branch_path omitted
+            entries_unit = scan_unit_entries(unit, cfg)
+            self.assertEqual(
+                set(entries_unit.keys()),
+                {"doc.docx", "zero.txt", ".DS_Store", "sub", "sub/photo.jpg", "sub/~WRL1471.tmp", "alias.lnk", "bad.tmp"},
+            )
+            self.assertEqual(entries_unit["sub/photo.jpg"].rel_path, "sub/photo.jpg")
+            self.assertEqual(entries_unit["sub"].entry_type, "dir")
+            self.assertFalse(entries_unit["doc.docx"].is_excluded)
+            self.assertFalse(entries_unit["zero.txt"].is_excluded)
+            self.assertFalse(entries_unit["alias.lnk"].is_excluded)
+            self.assertEqual(entries_unit["alias.lnk"].symlink_target, "doc.docx")
+            self.assertTrue(entries_unit["sub/~WRL1471.tmp"].is_excluded)
+            self.assertTrue(entries_unit["bad.tmp"].is_excluded)
+            self.assertTrue(entries_unit[".DS_Store"].is_excluded)
+
+            # With branch_path provided, UnitEntryInfo.rel_path is relative to branch_path
+            entries_br = scan_unit_entries(unit, cfg, unit_rel="Important", branch_path=str(br))
+            self.assertEqual(entries_br["sub/~WRL1471.tmp"].rel_path, "Important/sub/~WRL1471.tmp")
+            self.assertEqual(entries_br["doc.docx"].rel_path, "Important/doc.docx")
+
+            # Single-file and single-symlink units use "." as dict key
+            solo = br / "solo.jpg"
+            solo.write_bytes(b"solo")
+            solo_tmp = br / "solo.tmp"
+            os.symlink("solo.jpg", solo_tmp)
+            e_solo = scan_unit_entries(solo, cfg)
+            self.assertEqual(list(e_solo.keys()), ["."])
+            self.assertEqual(e_solo["."].rel_path, "")
+            self.assertFalse(e_solo["."].is_excluded)
+
+            e_solo_br = scan_unit_entries(solo_tmp, cfg, branch_path=str(br))
+            self.assertEqual(list(e_solo_br.keys()), ["."])
+            self.assertEqual(e_solo_br["."].entry_type, "symlink")
+            self.assertEqual(e_solo_br["."].rel_path, "solo.tmp")
+            self.assertTrue(e_solo_br["."].is_excluded)
+
+            # SimulateOverlayBackend deletes real entry & adds virtual entries (incl. excluded)
+            sim = SimulateOverlayBackend(TestBackend())
+            sim.simulate_delete(unit / "doc.docx", 3)
+            sim.simulate_copy(solo, unit / "vdir" / "added.jpg", 120)
+            sim.simulate_copy(solo, unit / "vdir" / "wip.tmp", 16)
+            sim.simulate_copy(solo, unit / CONFLICT_DIR_NAME / "leak.jpg", 99)
+
+            e_sim = scan_unit_entries(unit, cfg, branch_path=str(br), backend=sim)
+            self.assertNotIn("doc.docx", e_sim)
+            self.assertIn("vdir", e_sim)
+            self.assertEqual(e_sim["vdir"].entry_type, "dir")
+            self.assertEqual(e_sim["vdir"].rel_path, "Important/vdir")
+            self.assertFalse(e_sim["vdir/added.jpg"].is_excluded)
+            self.assertEqual(e_sim["vdir/added.jpg"].size_bytes, 120)
+            self.assertTrue(e_sim["vdir/wip.tmp"].is_excluded)
+            self.assertFalse(any(CONFLICT_DIR_NAME in k for k in e_sim))
+
+    def test_unit_has_excluded_on_any_branch_and_branch_unit_exists(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            b1 = root / "disk01" / "media"
+            b2 = root / "disk02" / "media"
+            b3 = root / "disk03" / "media"
+            (b1 / "series" / "ShowA").mkdir(parents=True)
+            (b2 / "series" / "ShowA").mkdir(parents=True)
+            (b3 / "series" / "ShowA").mkdir(parents=True)
+            (b1 / "series" / "Clean").mkdir(parents=True)
+            (b2 / "series" / "Clean").mkdir(parents=True)
+
+            (b1 / "series" / "ShowA" / "ep1.mkv").write_bytes(b"111")
+            (b2 / "series" / "ShowA" / "ep2.mkv").write_bytes(b"222")
+            (b3 / "series" / "ShowA" / "downloading.tmp").write_bytes(b"tmp")
+            (b1 / "series" / "Clean" / "ep1.mkv").write_bytes(b"ok")
+            (b2 / "series" / "Clean" / ".pelago-meta").write_text("m", encoding="utf-8")
+
+            os.symlink("/nonexistent/target", b2 / "broken.lnk")
+            cfg = ColocateConfig(depth=2, exclude_glob=("*.tmp",))
+
+            self.assertTrue(branch_unit_exists(b3, "series/ShowA"))
+            self.assertTrue(branch_unit_exists(b2, "broken.lnk"))
+            self.assertFalse(branch_unit_exists(b1, "series/Missing"))
+
+            self.assertTrue(
+                unit_has_excluded_on_any_branch([str(b1), str(b2), str(b3)], "series/ShowA", cfg)
+            )
+            self.assertFalse(
+                unit_has_excluded_on_any_branch([str(b1), str(b2), str(b3)], "series/Clean", cfg)
+            )
+
+            sim = SimulateOverlayBackend(TestBackend())
+            self.assertTrue(branch_unit_exists(b3, "series/ShowA", backend=sim))
+            sim.simulate_delete(b3 / "series" / "ShowA" / "downloading.tmp", 3)
+            self.assertFalse(
+                unit_has_excluded_on_any_branch(
+                    [str(b1), str(b2), str(b3)], "series/ShowA", cfg, backend=sim
+                )
+            )
+            sim.simulate_copy(b1 / "series" / "Clean" / "ep1.mkv", b2 / "series" / "Clean" / "part.tmp", 5)
+            self.assertTrue(
+                unit_has_excluded_on_any_branch(
+                    [str(b1), str(b2)], "series/Clean", cfg, backend=sim
+                )
+            )
+            sim.simulate_copy(b1 / "series" / "Clean" / "ep1.mkv", b2 / "VirtualUnit" / "f.mkv", 10)
+            self.assertTrue(branch_unit_exists(b2, "VirtualUnit", backend=sim))
 
 
 if __name__ == "__main__":
