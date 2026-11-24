@@ -852,3 +852,19 @@ class SetupCommandsTests(unittest.TestCase):
                 plots_st = collect_vault_status("pr_plots")
                 self.assertEqual(plots_st["reapable"]["total_bytes"], 80)
                 self.assertEqual(plots_st["reapable"]["total_files"], 1)
+
+                # Reapable headroom scans should only scan REPLICATION < 0 vaults
+                from pelago.scanner import scan_pool_snapshot as real_scan
+
+                seen_vault_sets: list[list[str]] = []
+
+                def _spy_scan(*args: object, **kwargs: object) -> object:
+                    v_arg = kwargs.get("vaults")
+                    if isinstance(v_arg, list | tuple):
+                        seen_vault_sets.append([v.name for v in v_arg])
+                    return real_scan(*args, **kwargs)  # type: ignore[arg-type]
+
+                with mock.patch("pelago.ctl.scan_pool_snapshot", side_effect=_spy_scan):
+                    collect_pool_status("prpool")
+                    collect_vault_status("pr_media")
+                self.assertEqual(seen_vault_sets, [["pr_plots"], ["pr_plots"]])

@@ -500,6 +500,26 @@ class TestPoolStateAndLegacyImporter(unittest.TestCase):
                 self.assertIsNone(db.get_catalog_entry("/mnt/nvme/auditv", "dup.bin"))
                 self.assertIsNotNone(db.get_catalog_entry("/mnt/nvme/auditv", "fresh.bin"))
 
+    def test_empty_target_log_is_populated_by_legacy_import(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            state_dir = tmp / "state"
+            log_dir = state_dir / "log"
+            log_dir.mkdir(parents=True)
+            empty_log = log_dir / "logv.log"
+            empty_log.write_text("", encoding="utf-8")
+
+            legacy_root = tmp / "legacy" / "logv"
+            legacy_root.mkdir(parents=True)
+            (legacy_root / "rebalance.log").write_text("legacy line 1\nlegacy line 2\n", encoding="utf-8")
+
+            with (
+                patch.dict(os.environ, {"PELAGO_TEST_MODE": "1"}),
+                VaultStateDB("logv", state_dir=state_dir, legacy_dir=legacy_root) as db,
+            ):
+                self.assertTrue(db.is_legacy_imported())
+                self.assertEqual(empty_log.read_text(encoding="utf-8"), "legacy line 1\nlegacy line 2\n")
+
 
 if __name__ == "__main__":
     unittest.main()

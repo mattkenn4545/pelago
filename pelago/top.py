@@ -568,7 +568,8 @@ def _get_pool_reapable_cached(
     if cached is not None and (now_ts - cached.captured_at) < cache_ttl:
         return cached
 
-    if not any(v.storage.replication < 0 for v in pool_vaults):
+    reap_vaults = [v for v in pool_vaults if v.storage.replication < 0]
+    if not reap_vaults:
         entry = ReapableCacheEntry(
             captured_at=now_ts,
             total_bytes=0,
@@ -580,13 +581,11 @@ def _get_pool_reapable_cached(
         return entry
 
     snap = scan_pool_snapshot(
-        pcfg, backend, vaults=pool_vaults, pool_name=pcfg.name, scan_units=True
+        pcfg, backend, vaults=reap_vaults, pool_name=pcfg.name, scan_units=True
     )
-    summary = compute_reapable_headroom(pool_vaults, snap)
+    summary = compute_reapable_headroom(reap_vaults, snap)
     total_files = 0
-    for v in pool_vaults:
-        if v.storage.replication >= 0:
-            continue
+    for v in reap_vaults:
         for br in snap.vault_branches.get(v.name, ()):
             if br.mode == "RW" and not br.is_staging and not br.is_seed:
                 total_files += br.vault_file_count

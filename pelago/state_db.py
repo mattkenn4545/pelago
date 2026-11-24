@@ -779,7 +779,7 @@ class VaultStateDB(_SQLiteBase):
             target_log_dir = Path(log_dir) if log_dir is not None else self._effective_log_dir()
             target_log = target_log_dir / f"{self._vault_name}.log"
             raw_text = legacy_log.read_text(encoding="utf-8", errors="replace")
-            if not target_log.exists():
+            if not target_log.exists() or (raw_text and target_log.stat().st_size == 0):
                 atomic_write_text(target_log, raw_text, mode=0o644)
                 log_migrated = True
             elif force and raw_text:

@@ -554,14 +554,8 @@ def _prepare_user_paths(vault: VaultConfig, backend: SystemBackend) -> None:
 
     log_dir = get_log_dir()
     log_file = log_dir / f"{vault.name}.log"
-    try:
+    with suppress(OSError):
         log_dir.mkdir(parents=True, exist_ok=True)
-        if not log_file.exists():
-            fd = os.open(log_file, os.O_CREAT | os.O_WRONLY | os.O_CLOEXEC, 0o644)
-            os.close(fd)
-        os.chown(log_file, uid, gid)
-    except OSError:
-        pass
 
     _precreate_user_lock(vault_lock_path(vault.name), uid, gid)
     _precreate_user_lock(mirror_lock_path(f"vault:{vault.name}"), uid, gid)
@@ -569,11 +563,23 @@ def _prepare_user_paths(vault: VaultConfig, backend: SystemBackend) -> None:
         _precreate_user_lock(mirror_lock_path(ms.path), uid, gid)
 
     with VaultStateDB(vault.name, vault_user=vault.user) as db:
-        for suffix in ("", "-journal"):
-            p = Path(f"{db.db_path}{suffix}")
-            if p.exists():
-                with suppress(OSError):
+        for p in (db.db_path, Path(f"{db.db_path}-journal")):
+            with suppress(OSError):
+                if p.name.endswith("-journal") and not p.exists():
+                    fd = os.open(p, os.O_CREAT | os.O_WRONLY | os.O_CLOEXEC, 0o644)
+                    os.close(fd)
+                if p.exists():
+                    os.chmod(p, 0o644)
                     os.chown(p, uid, gid)
+
+    try:
+        if not log_file.exists():
+            fd = os.open(log_file, os.O_CREAT | os.O_WRONLY | os.O_CLOEXEC, 0o644)
+            os.close(fd)
+        os.chmod(log_file, 0o644)
+        os.chown(log_file, uid, gid)
+    except OSError:
+        pass
 
 
 def _run_scheduled_jobs(

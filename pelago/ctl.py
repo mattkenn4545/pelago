@@ -578,15 +578,16 @@ def collect_vault_status(
             "primary_strategy": role.primary_strategy.value,
             "conflict_reason": role.conflict_reason,
         }
-        if any(v.storage.replication < 0 for v in pool_vaults):
+        reap_vaults = [v for v in pool_vaults if v.storage.replication < 0]
+        if reap_vaults:
             reap_snap = _scan_pool_snapshot_isolated(
-                vcfg.pool_config if vcfg.pool_config is not None else pool_vaults,
-                pool_vaults,
+                vcfg.pool_config if vcfg.pool_config is not None else reap_vaults,
+                reap_vaults,
                 active_backend,
                 pool_name=vcfg.pool,
-                primary_vault=vcfg,
+                primary_vault=vcfg if vcfg.storage.replication < 0 else None,
             )
-            reap_info, _ = _pool_reap_stats_summary(vcfg.pool, pool_vaults, reap_snap)
+            reap_info, _ = _pool_reap_stats_summary(vcfg.pool, reap_vaults, reap_snap)
         with PoolStateDB(vcfg.pool, state_dir=sdir, readonly=True) as pdb:
             cnt = pdb.count_reap_events()
             if cnt > 0:
@@ -1851,11 +1852,12 @@ def collect_pool_status(
         "reapable_vaults": [],
         "total_files": 0,
     }
-    if any(v.storage.replication < 0 for v in pool_vaults):
+    reap_vaults = [v for v in pool_vaults if v.storage.replication < 0]
+    if reap_vaults:
         snap = _scan_pool_snapshot_isolated(
-            pcfg, pool_vaults, active_backend, pool_name=pcfg.name, primary_vault=None
+            pcfg, reap_vaults, active_backend, pool_name=pcfg.name, primary_vault=None
         )
-        reap_info, _ = _pool_reap_stats_summary(pcfg.name, pool_vaults, snap)
+        reap_info, _ = _pool_reap_stats_summary(pcfg.name, reap_vaults, snap)
 
     reap_warning = ""
     with PoolStateDB(pcfg.name, state_dir=sdir, readonly=True) as pdb:
