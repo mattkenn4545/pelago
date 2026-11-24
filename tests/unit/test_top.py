@@ -16,13 +16,16 @@ from pelago.models import (
     ActiveTransfer,
     DiskSpec,
     DiskState,
+    IntegrityConfig,
     PoolConfig,
     RebalanceConfig,
     ReplicaConflict,
+    ReplicaManifestEntry,
     StageSpec,
     StagingConfig,
     StorageConfig,
     TransferKind,
+    TriState,
     VaultConfig,
 )
 from pelago.state_db import CatalogEntry, VaultStateDB
@@ -443,3 +446,139 @@ class TopSnapshotAndRenderTests(unittest.TestCase):
                 all_out = "".join(written)
                 self.assertTrue(all_out.endswith("\033[?7h\033[?25h\033[?1049l"))
                 self.assertIn("ERROR: vault missing", err.getvalue())
+
+    def test_integrity_and_db_error_alerts_and_corrupt_db_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = _setup_test_env(tmp)
+            env["PELAGO_TEST_NOW"] = "1100"
+            root = Path(tmp)
+            disk_base = root / "mnt" / "disks"
+            for sub in ("media", "archive"):
+                (disk_base / "disk01" / sub).mkdir(parents=True, exist_ok=True)
+                (disk_base / "disk02" / sub).mkdir(parents=True, exist_ok=True)
+                (root / "mnt" / sub).mkdir(parents=True, exist_ok=True)
+
+            with mock.patch.dict(os.environ, env, clear=False):
+                pcfg = PoolConfig(
+                    name="mainpool",
+                    disk_mount_base=str(disk_base),
+                    disk_label_prefix="PELAGO",
+                    disks=(
+                        DiskSpec(slot="01", device="d1", state=DiskState.NORMAL),
+                        DiskSpec(slot="02", device="d2", state=DiskState.NORMAL),
+                    ),
+                    conf_path=str(root / "etc" / "pelago" / "pools" / "mainpool.toml"),
+                )
+                save_pool_config(pcfg)
+
+                media_cfg = VaultConfig(
+                    name="media",
+                    mount=str(root / "mnt" / "media"),
+                    pool="mainpool",
+                    branch_subdir="media",
+                    storage=StorageConfig(replication=2),
+                    integrity=IntegrityConfig(
+                        enabled=TriState.AUTO,
+                        verify_deadline_seconds=600,
+                        verify_deadline_raw="10m",
+                    ),
+                    conf_path=str(root / "etc" / "pelago" / "media.toml"),
+                )
+                save_vault_config(media_cfg)
+
+                archive_cfg = VaultConfig(
+                    name="archive",
+                    mount=str(root / "mnt" / "archive"),
+                    pool="mainpool",
+                    branch_subdir="archive",
+                    storage=StorageConfig(replication=2),
+                    integrity=IntegrityConfig(
+                        enabled=TriState.TRUE,
+                        verify_deadline_seconds=600,
+                        verify_deadline_raw="10m",
+                    ),
+                    conf_path=str(root / "etc" / "pelago" / "archive.toml"),
+                )
+                save_vault_config(archive_cfg)
+
+                with VaultStateDB("media") as mdb:
+                    mdb.upsert_replica_manifest_batch(
+                        [
+                            ReplicaManifestEntry(
+                                unit_rel="Shows",
+                                file_rel="ok.mkv",
+                                size_bytes=2048,
+                                blake2b="11" * 32,
+                                disks_csv="disk01,disk02",
+                                synced_at=1000.0,
+                                verified_at=1000.0,
+                            ),
+                            ReplicaManifestEntry(
+                                unit_rel="Shows",
+                                file_rel="late.mkv",
+                                size_bytes=4096,
+                                blake2b="22" * 32,
+                                disks_csv="disk01,disk02",
+                                synced_at=100.0,
+                                verified_at=100.0,
+                            ),
+                        ]
+                    )
+                    mdb.set_integrity_pacing_state(
+                        {
+                            "budget_deficit": "1",
+                            "budget_deficit_streak": "3",
+                            "required_bytes_per_pass": "8192",
+                            "achieved_bytes_per_pass": "1024",
+                            "last_pass_at": "1090.0",
+                        }
+                    )
+
+                with VaultStateDB("archive"):
+                    pass
+                archive_db_path = Path(env["PELAGO_STATE_DIR"]) / "vaults" / "archive.db"
+                archive_db_path.write_bytes(b"corrupt-db-payload" * 100)
+
+                backend = TestBackend()
+                snap = collect_top_snapshot(backend=backend, state=TopTrackerState())
+
+                self.assertEqual(snap["db_errors"], ["archive"])
+                self.assertEqual(snap["integrity_overdue_files"], 1)
+                self.assertTrue(snap["integrity_budget_deficit"])
+                self.assertEqual(snap["pools"][0]["db_errors"], ["archive"])
+                self.assertEqual(snap["pools"][0]["integrity_overdue_files"], 1)
+                self.assertTrue(snap["pools"][0]["integrity_budget_deficit"])
+
+                media_row = next(v for v in snap["vaults"] if v["vault"] == "media")
+                archive_row = next(v for v in snap["vaults"] if v["vault"] == "archive")
+                self.assertEqual(media_row["db_health"]["status"], "ok")
+                self.assertEqual(media_row["integrity_summary"]["overdue_files"], 1)
+                self.assertTrue(media_row["integrity_summary"]["budget_deficit"])
+                self.assertEqual(archive_row["db_health"]["status"], "corrupt")
+                self.assertIsNone(archive_row["integrity_summary"])
+
+                lines = render_top_lines(
+                    snap, rows=40, cols=160, once=True, use_color=False, use_ascii=True
+                )
+                joined = "\n".join(lines)
+                self.assertIn("[DB-ERROR]", joined)
+                self.assertIn("[INTEGRITY-OVERDUE]", joined)
+                self.assertIn("[INTEGRITY-BUDGET]", joined)
+                self.assertIn("Integrity: 2/2 (1 ok)", joined)
+
+                from pelago.top import run_top_cli
+
+                buf_json = io.StringIO()
+                with contextlib.redirect_stdout(buf_json):
+                    self.assertEqual(run_top_cli(["--once", "--json"], backend=backend), 0)
+                parsed = json.loads(buf_json.getvalue())
+                self.assertEqual(parsed["db_errors"], ["archive"])
+                self.assertEqual(parsed["integrity_overdue_files"], 1)
+                self.assertTrue(parsed["integrity_budget_deficit"])
+
+                buf_txt = io.StringIO()
+                with contextlib.redirect_stdout(buf_txt):
+                    self.assertEqual(run_top_cli(["--once"], backend=backend), 0)
+                self.assertIn("[DB-ERROR]", buf_txt.getvalue())
+                self.assertIn("[INTEGRITY-OVERDUE]", buf_txt.getvalue())
+                self.assertIn("[INTEGRITY-BUDGET]", buf_txt.getvalue())

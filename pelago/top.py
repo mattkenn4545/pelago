@@ -8,6 +8,7 @@ import re
 import select
 import signal
 import socket
+import sqlite3
 import sys
 import termios
 import time
@@ -28,8 +29,13 @@ from pelago.conf import (
     load_pool_config,
     load_vault_config,
 )
-from pelago.ctl import verify_mirror_target
+from pelago.ctl import (
+    _aggregate_pool_integrity,
+    _collect_vault_db_and_integrity,
+    verify_mirror_target,
+)
 from pelago.models import (
+    ActiveTransfer,
     DiskState,
     MountEntry,
     PoolConfig,
@@ -43,7 +49,7 @@ from pelago.scanner import (
     scan_files_in_root,
     scan_pool_snapshot,
 )
-from pelago.state_db import VaultStateDB
+from pelago.state_db import CatalogEntry, MirrorStateRecord, VaultStateDB
 from pelago.sys_ops import (
     FileLock,
     SystemBackend,
@@ -691,6 +697,8 @@ def collect_top_snapshot(
     pool_stage_rec_w: dict[str, int] = {}
     vault_active_cnt: dict[str, int] = {}
     vault_open_conflicts: dict[str, int] = {}
+    vault_db_health: dict[str, dict[str, Any]] = {}
+    vault_integrity: dict[str, dict[str, Any] | None] = {}
     log_candidates: list[Path] = []
     vault_rows: list[dict[str, Any]] = []
 
@@ -790,11 +798,33 @@ def collect_top_snapshot(
             if legacy_vlog.is_file():
                 log_candidates.append(legacy_vlog)
 
-        with VaultStateDB(vc.name, state_dir=sdir, readonly=True, log_dir=ldir) as vdb:
-            db_xfers = vdb.get_active_transfers(include_stale=False)
-            cat_entries = vdb.list_catalog_entries()
-            mir_states = {m.dest_path: m for m in vdb.get_mirror_states()}
-            open_conflicts = vdb.count_open_conflicts()
+        db_health, integrity_summary = _collect_vault_db_and_integrity(
+            vc,
+            backend=active_backend,
+            state_dir=state_dir,
+            log_dir=log_dir,
+        )
+        db_xfers: list[ActiveTransfer] = []
+        cat_entries: list[CatalogEntry] = []
+        mir_states: dict[str, MirrorStateRecord] = {}
+        open_conflicts = 0
+        if db_health["status"] == "ok":
+            try:
+                with VaultStateDB(vc.name, state_dir=sdir, readonly=True, log_dir=ldir) as vdb:
+                    db_xfers = vdb.get_active_transfers(include_stale=False)
+                    cat_entries = vdb.list_catalog_entries()
+                    mir_states = {m.dest_path: m for m in vdb.get_mirror_states()}
+                    open_conflicts = vdb.count_open_conflicts()
+            except sqlite3.DatabaseError as exc:
+                db_health["status"] = "corrupt"
+                db_health["detail"] = str(exc)
+                integrity_summary = None
+                db_xfers = []
+                cat_entries = []
+                mir_states = {}
+                open_conflicts = 0
+        vault_db_health[vc.name] = db_health
+        vault_integrity[vc.name] = integrity_summary
         vault_open_conflicts[vc.name] = open_conflicts
 
         for x in db_xfers:
@@ -987,6 +1017,9 @@ def collect_top_snapshot(
                 "writing_tmp_files": tmp_cnt,
                 "writing_tmp_bytes": tmp_bytes,
                 "open_conflicts": open_conflicts,
+                "db_health": db_health,
+                "integrity_active": vc.integrity_active,
+                "integrity_summary": integrity_summary,
             }
         )
 
@@ -1115,12 +1148,43 @@ def collect_top_snapshot(
             )
 
         pool_open_conflicts = 0
+        pool_db_health: dict[str, dict[str, Any]] = {}
+        pool_db_errors: list[str] = []
+        pool_ig_by_v: dict[str, dict[str, Any]] = {}
+        pool_ig_active: list[str] = []
         for pv in p_vaults:
-            if pv.name not in vault_open_conflicts:
-                with VaultStateDB(pv.name, state_dir=sdir, readonly=True, log_dir=ldir) as vdb:
-                    vault_open_conflicts[pv.name] = vdb.count_open_conflicts()
+            if pv.integrity_active:
+                pool_ig_active.append(pv.name)
+            if pv.name not in vault_db_health:
+                pv_health, pv_ig = _collect_vault_db_and_integrity(
+                    pv,
+                    backend=active_backend,
+                    state_dir=state_dir,
+                    log_dir=log_dir,
+                )
+                pv_conf = 0
+                if pv_health["status"] == "ok":
+                    try:
+                        with VaultStateDB(pv.name, state_dir=sdir, readonly=True, log_dir=ldir) as vdb:
+                            pv_conf = vdb.count_open_conflicts()
+                    except sqlite3.DatabaseError as exc:
+                        pv_health["status"] = "corrupt"
+                        pv_health["detail"] = str(exc)
+                        pv_ig = None
+                        pv_conf = 0
+                vault_db_health[pv.name] = pv_health
+                vault_integrity[pv.name] = pv_ig
+                vault_open_conflicts[pv.name] = pv_conf
+            pv_health = vault_db_health[pv.name]
+            pv_ig = vault_integrity.get(pv.name)
+            pool_db_health[pv.name] = pv_health
+            if pv_health["status"] == "corrupt":
+                pool_db_errors.append(pv.name)
+            if pv_ig is not None:
+                pool_ig_by_v[pv.name] = pv_ig
             pool_open_conflicts += vault_open_conflicts[pv.name]
 
+        pool_ig_summary = _aggregate_pool_integrity(pool_ig_by_v, pool_ig_active)
         pools_out.append(
             {
                 "pool": pcfg.name,
@@ -1132,6 +1196,16 @@ def collect_top_snapshot(
                 "reapable_vaults": list(reap_entry.reapable_vaults),
                 "effective_free_bytes": pool_raw_free + reap_entry.total_bytes,
                 "open_conflicts": pool_open_conflicts,
+                "db_health": pool_db_health,
+                "db_errors": pool_db_errors,
+                "integrity_by_vault": pool_ig_by_v,
+                "integrity_summary": pool_ig_summary,
+                "integrity_overdue_files": (
+                    int(pool_ig_summary["overdue_files"]) if pool_ig_summary is not None else 0
+                ),
+                "integrity_budget_deficit": (
+                    bool(pool_ig_summary["budget_deficit"]) if pool_ig_summary is not None else False
+                ),
                 "staging": stage_rows,
                 "mirrors": mirror_rows,
                 "disks": disks_out,
@@ -1155,12 +1229,37 @@ def collect_top_snapshot(
     all_log_lines.sort()
     recent_logs = all_log_lines[-32:]
 
+    top_ig_by_v = {
+        str(v["vault"]): v["integrity_summary"]
+        for v in vault_rows
+        if isinstance(v.get("integrity_summary"), dict)
+    }
+    top_ig_active = [str(v["vault"]) for v in vault_rows if v.get("integrity_active")]
+    top_ig_summary = _aggregate_pool_integrity(top_ig_by_v, top_ig_active)
+    top_db_errors = [
+        str(v["vault"])
+        for v in vault_rows
+        if isinstance(v.get("db_health"), dict) and v["db_health"].get("status") == "corrupt"
+    ]
+    for p_row in pools_out:
+        for vn in p_row.get("db_errors", ()):
+            if vn not in top_db_errors:
+                top_db_errors.append(vn)
+
     return {
         "version": __version__,
         "hostname": socket.gethostname(),
         "timestamp": now_ts,
         "timestamp_human": datetime.fromtimestamp(now_ts).strftime("%Y-%m-%d %H:%M:%S"),
         "open_conflicts": sum(int(v["open_conflicts"]) for v in vault_rows),
+        "db_errors": top_db_errors,
+        "integrity_summary": top_ig_summary,
+        "integrity_overdue_files": (
+            int(top_ig_summary["overdue_files"]) if top_ig_summary is not None else 0
+        ),
+        "integrity_budget_deficit": (
+            bool(top_ig_summary["budget_deficit"]) if top_ig_summary is not None else False
+        ),
         "pools": pools_out,
         "vaults": vault_rows,
         "active_transfers": active_rows,
@@ -1242,6 +1341,44 @@ def render_top_lines(
             f"{pal.yellow}{total_conflicts} open conflict(s) ({', '.join(conflict_vaults)}) "
             f"— run 'pelago conflicts list'{pal.rst}"
         )
+    db_err_vaults: list[str] = []
+    for v in snapshot["vaults"]:
+        dh = v.get("db_health")
+        if isinstance(dh, dict) and dh.get("status") == "corrupt":
+            db_err_vaults.append(str(v["vault"]))
+    for vn in snapshot.get("db_errors") or ():
+        if str(vn) not in db_err_vaults:
+            db_err_vaults.append(str(vn))
+    if db_err_vaults:
+        hdr_lines.append(
+            f"{pal.red}{pal.bold}[DB-ERROR]{pal.rst} "
+            f"{pal.yellow}{len(db_err_vaults)} corrupt state DB(s) ({', '.join(db_err_vaults)}) "
+            f"— run 'pelago db repair <vault>'{pal.rst}"
+        )
+    overdue_items: list[str] = []
+    total_overdue = 0
+    deficit_vaults: list[str] = []
+    for v in snapshot["vaults"]:
+        ig = v.get("integrity_summary")
+        if not isinstance(ig, dict):
+            continue
+        ov = int(ig.get("overdue_files", 0))
+        if ov > 0:
+            total_overdue += ov
+            overdue_items.append(f"{v['vault']}:{ov}")
+        if ig.get("budget_deficit"):
+            deficit_vaults.append(str(v["vault"]))
+    if total_overdue > 0:
+        hdr_lines.append(
+            f"{pal.red}{pal.bold}[INTEGRITY-OVERDUE]{pal.rst} "
+            f"{pal.yellow}{total_overdue} overdue file(s) ({', '.join(overdue_items)}) "
+            f"— run 'pelago db status'{pal.rst}"
+        )
+    if deficit_vaults:
+        hdr_lines.append(
+            f"{pal.yellow}{pal.bold}[INTEGRITY-BUDGET]{pal.rst} "
+            f"{pal.yellow}verification behind deadline budget ({', '.join(deficit_vaults)}){pal.rst}"
+        )
     body_lines: list[str] = []
 
     for p in snapshot["pools"]:
@@ -1261,6 +1398,21 @@ def render_top_lines(
         if p_conflicts > 0:
             c_word = "conflict" if p_conflicts == 1 else "conflicts"
             pool_hdr += f"  |  {pal.red}[{p_conflicts} {c_word}]{pal.rst}"
+        p_db_errs = p.get("db_errors") or []
+        if p_db_errs:
+            pool_hdr += f"  |  {pal.red}[DB-ERROR: {', '.join(str(x) for x in p_db_errs)}]{pal.rst}"
+        p_ov = int(p.get("integrity_overdue_files", 0))
+        if p_ov > 0:
+            pool_hdr += f"  |  {pal.red}[INTEGRITY-OVERDUE: {p_ov}]{pal.rst}"
+        if p.get("integrity_budget_deficit"):
+            pool_hdr += f"  |  {pal.yellow}[INTEGRITY-BUDGET]{pal.rst}"
+        p_ig = p.get("integrity_summary")
+        if isinstance(p_ig, dict) and int(p_ig.get("tracked_files", 0)) > 0:
+            pool_hdr += (
+                f"  |  Integrity: {int(p_ig.get('baselined_files', 0))}/"
+                f"{int(p_ig.get('tracked_files', 0))} "
+                f"({int(p_ig.get('verified_within_deadline', 0))} ok)"
+            )
         body_lines.append("")
         body_lines.append(pool_hdr)
 
@@ -1367,10 +1519,29 @@ def render_top_lines(
                 rec_col = pal.green
             v_conflicts = int(v.get("open_conflicts", 0))
             st_summary = str(v["staging_summary"])
+            v_badges: list[str] = []
+            v_dh = v.get("db_health")
+            if isinstance(v_dh, dict) and v_dh.get("status") == "corrupt":
+                v_badges.append(f"{pal.red}[DB-ERROR]{pal.rst}")
             if v_conflicts > 0:
                 c_word = "conflict" if v_conflicts == 1 else "conflicts"
-                badge = f"{pal.red}[{v_conflicts} {c_word}]{pal.rst}"
-                st_summary = badge if st_summary == "none" else f"{badge} | {st_summary}"
+                v_badges.append(f"{pal.red}[{v_conflicts} {c_word}]{pal.rst}")
+            v_ig = v.get("integrity_summary")
+            if isinstance(v_ig, dict):
+                v_ov = int(v_ig.get("overdue_files", 0))
+                if v_ov > 0:
+                    v_badges.append(f"{pal.red}[INTEGRITY-OVERDUE:{v_ov}]{pal.rst}")
+                if v_ig.get("budget_deficit"):
+                    v_badges.append(f"{pal.yellow}[INTEGRITY-BUDGET]{pal.rst}")
+                v_tracked = int(v_ig.get("tracked_files", 0))
+                if v_tracked > 0:
+                    v_badges.append(
+                        f"Integrity: {int(v_ig.get('baselined_files', 0))}/{v_tracked} "
+                        f"({int(v_ig.get('verified_within_deadline', 0))} ok)"
+                    )
+            if v_badges:
+                badge_str = " | ".join(v_badges)
+                st_summary = badge_str if st_summary == "none" else f"{badge_str} | {st_summary}"
             body_lines.append(
                 f"  {v['vault']:<10}  {v['pool']:<8}  {v['replication']:>4}  "
                 f"{v['priority']:>4}  {v['strategy']:<14}  "

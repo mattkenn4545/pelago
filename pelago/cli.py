@@ -15,6 +15,7 @@ from pelago.ctl import (
     run_branch_remove_cli,
     run_config_cli,
     run_conflicts_cli,
+    run_db_cli,
     run_hot_add_cli,
     run_hot_remove_cli,
     run_init_cli,
@@ -42,6 +43,7 @@ _SUBCOMMANDS: frozenset[str] = frozenset(
         "reconcile",
         "scrub",
         "conflicts",
+        "db",
         "migrate",
         "pool",
         "hot-add",
@@ -109,6 +111,7 @@ def print_usage(prog: str = "pelago") -> None:
     print("  rebalance             Run parity-safe disk rebalance / equalizer pass")
     print("  scrub [<vault>]       Verify BLAKE2b replica integrity and optionally repair bit-rot")
     print("  conflicts <subcmd>    Inspect, restore, dismiss, or prune replica conflicts")
+    print("  db <subcmd>           Inspect or repair vault SQLite state databases")
     print("  migrate               Import legacy data sources into a vault")
     print("  pool <subcmd>         Manage shared physical disk pools")
     print("  hot-add <disk>        Format/mount and attach a hot-added disk branch")
@@ -198,7 +201,7 @@ def parse_cli_args(
 
 def _print_reconcile_usage() -> None:
     print(
-        "Usage: pelago reconcile [<vault> | --pool <pool>] [--plan] [--sync-dirs] "
+        "Usage: pelago reconcile [<vault> | --pool <pool>] [--plan] [--full-scan] [--sync-dirs] "
         "[--mirrors-only] [--force-prune] [--incoming-size <size>] "
         "[--simulate|--dry-run] [--json]"
     )
@@ -216,6 +219,7 @@ def run_reconcile_cli(
     vault_arg: str | None = vault_name
     pool_arg: str | None = None
     plan_only = False
+    use_full_scan = False
     sync_dirs_only = False
     mirrors_only = False
     force_prune = False
@@ -232,6 +236,8 @@ def run_reconcile_cli(
             return 0
         if arg == "--plan":
             plan_only = True
+        elif arg == "--full-scan":
+            use_full_scan = True
         elif arg in ("--sync-dirs", "--sync-dirs-only"):
             sync_dirs_only = True
         elif arg == "--mirrors-only":
@@ -287,6 +293,7 @@ def run_reconcile_cli(
     active_backend = backend or get_backend()
     from pelago.reconcile import reconcile_pool, reconcile_vault
 
+    _ = use_full_scan  # Wave3-wire: pass full_scan=use_full_scan
     if pool_arg:
         try:
             pcfg = load_pool_config(pool_arg)
@@ -300,7 +307,7 @@ def run_reconcile_cli(
             plan_only=plan_only,
             json_output=use_json,
             force_prune=force_prune,
-        )
+        )  # Wave3-wire: pass full_scan=use_full_scan
         return int(rc)
 
     try:
@@ -319,7 +326,7 @@ def run_reconcile_cli(
         force_prune=force_prune,
         incoming_size=incoming_size,
         json_output=use_json,
-    )
+    )  # Wave3-wire: pass full_scan=use_full_scan
     return int(rc)
 
 
@@ -385,6 +392,10 @@ def dispatch_command(
         )
     if cmd == "conflicts":
         return run_conflicts_cli(
+            cmd_args, vault_name=vault_name, simulate=simulate, json_output=json_output
+        )
+    if cmd == "db":
+        return run_db_cli(
             cmd_args, vault_name=vault_name, simulate=simulate, json_output=json_output
         )
     if cmd == "migrate":

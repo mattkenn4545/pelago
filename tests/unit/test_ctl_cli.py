@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -32,6 +33,7 @@ from pelago.ctl import (
     collect_vault_status,
     run_config_cli,
     run_conflicts_cli,
+    run_db_cli,
     run_init_cli,
     run_pool_cli,
     run_stage_add_cli,
@@ -43,6 +45,7 @@ from pelago.models import (
     BalanceStrategy,
     DiskSpec,
     DiskState,
+    IntegrityConfig,
     MirrorMode,
     MirrorsConfig,
     MirrorSpec,
@@ -53,8 +56,10 @@ from pelago.models import (
     StageSpec,
     StagingConfig,
     StorageConfig,
+    TriState,
     VaultConfig,
 )
+from pelago.scanner import scan_branch_units_cached
 from pelago.setup import (
     ensure_timer_enabled,
     render_disk_mount_unit,
@@ -62,8 +67,8 @@ from pelago.setup import (
     run_setup_cli,
     sync_vault_live_options,
 )
-from pelago.state_db import CatalogEntry, LogSilenceState, VaultStateDB
-from pelago.sys_ops import TestBackend
+from pelago.state_db import CatalogEntry, DirCacheEntry, LogSilenceState, VaultStateDB
+from pelago.sys_ops import FileLock, TestBackend, vault_lock_path
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -302,6 +307,107 @@ class CliRoutingTests(unittest.TestCase):
         self.assertEqual(calls[3], ("conflicts", (["--help"], None, False, False)))
         self.assertIn("conflicts", usage_buf.getvalue())
         self.assertIn("scrub", usage_buf.getvalue())
+
+    def test_cli_routing_for_db_and_full_scan(self) -> None:
+        calls: list[tuple[str, object]] = []
+
+        def _fake_db(
+            argv: list[str],
+            *,
+            vault_name: str | None = None,
+            simulate: bool = False,
+            json_output: bool = False,
+        ) -> int:
+            calls.append(("db", (argv, vault_name, simulate, json_output)))
+            return 0
+
+        def _rec_vault(
+            vault_name: str,
+            *,
+            backend: object = None,
+            simulate: bool = False,
+            plan_only: bool = False,
+            sync_dirs_only: bool = False,
+            mirrors_only: bool = False,
+            force_prune: bool = False,
+            incoming_size: int = 0,
+            json_output: bool = False,
+        ) -> int:
+            calls.append(("reconcile_vault", (vault_name, simulate, plan_only, json_output)))
+            return 0
+
+        def _rec_pool(
+            pool_name: str,
+            *,
+            backend: object = None,
+            simulate: bool = False,
+            plan_only: bool = False,
+            json_output: bool = False,
+            force_prune: bool = False,
+        ) -> int:
+            calls.append(("reconcile_pool", (pool_name, simulate, plan_only, json_output)))
+            return 0
+
+        fake_rec = types.SimpleNamespace(reconcile_vault=_rec_vault, reconcile_pool=_rec_pool)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = _setup_env(tmp)
+            with mock.patch.dict(os.environ, env, clear=False):
+                save_pool_config(
+                    PoolConfig(
+                        name="main",
+                        disk_mount_base=str(Path(tmp) / "mnt" / "disks"),
+                        disk_label_prefix="PELAGO",
+                        disks=(DiskSpec(slot="01", device="d1"),),
+                        conf_path=str(Path(env["PELAGO_POOL_DIR"]) / "main.toml"),
+                    )
+                )
+                save_vault_config(
+                    VaultConfig(
+                        name="media",
+                        mount=str(Path(tmp) / "mnt" / "media"),
+                        pool="main",
+                        conf_path=str(Path(env["PELAGO_CONF_DIR"]) / "media.toml"),
+                    )
+                )
+
+                help_buf = io.StringIO()
+                with contextlib.redirect_stdout(help_buf):
+                    self.assertEqual(cli_main(["--help"]), 0)
+                    self.assertEqual(cli_main(["help", "db"]), 0)
+                    self.assertEqual(cli_main(["reconcile", "--help"]), 0)
+                    self.assertEqual(run_pool_cli(["reconcile", "--help"]), 0)
+                help_text = help_buf.getvalue()
+                self.assertIn("db <subcmd>", help_text)
+                self.assertIn("pelago db status", help_text)
+                self.assertIn("pelago db repair", help_text)
+                self.assertIn("--full-scan", help_text)
+
+                with (
+                    mock.patch("pelago.cli.run_db_cli", side_effect=_fake_db),
+                    mock.patch.dict(sys.modules, {"pelago.reconcile": fake_rec}),
+                ):
+                    self.assertEqual(
+                        cli_main(["-v", "media", "--simulate", "db", "repair", "--force", "--json"]),
+                        0,
+                    )
+                    self.assertEqual(
+                        cli_main(["reconcile", "-v", "media", "--full-scan", "--plan"]),
+                        0,
+                    )
+                    self.assertEqual(
+                        cli_main(["reconcile", "--pool", "main", "--full-scan", "--json"]),
+                        0,
+                    )
+                    self.assertEqual(
+                        run_pool_cli(["reconcile", "main", "--full-scan", "--simulate"]),
+                        0,
+                    )
+
+        self.assertEqual(calls[0], ("db", (["repair", "--force"], "media", True, True)))
+        self.assertEqual(calls[1], ("reconcile_vault", ("media", False, True, False)))
+        self.assertEqual(calls[2], ("reconcile_pool", ("main", False, False, True)))
+        self.assertEqual(calls[3], ("reconcile_pool", ("main", True, False, False)))
 
 
 class CtlCommandsTests(unittest.TestCase):
@@ -1432,3 +1538,556 @@ class ConflictsCliTests(unittest.TestCase):
                     with contextlib.redirect_stderr(err):
                         rc_bad = run_conflicts_cli(bad_args, backend=backend)
                     self.assertEqual(rc_bad, 1, f"expected rc=1 for {bad_args}")
+
+    def test_conflicts_alert_without_archive_rel_and_canonical_restore_verified_at(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = _setup_env(tmp)
+            root = Path(tmp)
+            with mock.patch.dict(os.environ, env, clear=False):
+                _vcfg, br1, br2, _arch, cid = self._build_replicated_vault_with_conflict(root, env)
+                backend = TestBackend()
+
+                # Seed scrub-corrupt / auto-healed alert with archive_rel == ""
+                alert_id = "conf-scrub-noarc"
+                with VaultStateDB("images") as vdb:
+                    vdb.record_replica_conflict(
+                        ReplicaConflict(
+                            conflict_id=alert_id,
+                            unit_rel="Album",
+                            file_rel="pic.jpg",
+                            reason="scrub-corrupt",
+                            winner_disk="disk01",
+                            winner_size=15,
+                            loser_disk="",
+                            archive_rel="",
+                            archive_disks_csv="",
+                            detected_at=900.0,
+                            status="open",
+                            note="auto-healed from disk01; corrupt copy discarded",
+                        )
+                    )
+
+                out_list = io.StringIO()
+                with contextlib.redirect_stdout(out_list):
+                    self.assertEqual(run_conflicts_cli(["list", "images", "--json"], backend=backend), 0)
+                rows = json.loads(out_list.getvalue())["conflicts"]
+                alert_row = next(r for r in rows if r["conflict_id"] == alert_id)
+                self.assertEqual(alert_row["archive_rel"], "")
+                self.assertEqual(alert_row["archive_disks"], [])
+
+                out_show = io.StringIO()
+                with contextlib.redirect_stdout(out_show):
+                    self.assertEqual(run_conflicts_cli(["show", alert_id], backend=backend), 0)
+                self.assertIn("Archive On Disk  : (none)", out_show.getvalue())
+                self.assertIn("scrub-corrupt", out_show.getvalue())
+
+                # Restore must fail cleanly when archive_rel == ""
+                err_res = io.StringIO()
+                with contextlib.redirect_stderr(err_res):
+                    rc_res = run_conflicts_cli(["restore", alert_id], backend=backend)
+                self.assertEqual(rc_res, 1)
+                self.assertIn(f"no archived payload exists for {alert_id}", err_res.getvalue())
+
+                # Dismiss & prune must succeed without touching missing archive paths
+                out_dis = io.StringIO()
+                with contextlib.redirect_stdout(out_dis):
+                    self.assertEqual(
+                        run_conflicts_cli(
+                            ["dismiss", alert_id, "--delete-archive", "--json"], backend=backend
+                        ),
+                        0,
+                    )
+                dis_payload = json.loads(out_dis.getvalue())
+                self.assertEqual(dis_payload["dismissed_count"], 1)
+                self.assertEqual(dis_payload["deleted_archive_files"], 0)
+
+                with mock.patch.dict(os.environ, {"PELAGO_TEST_NOW": "54321"}, clear=False):
+                    out_prn = io.StringIO()
+                    with contextlib.redirect_stdout(out_prn):
+                        self.assertEqual(
+                            run_conflicts_cli(["prune", "--resolved-only", "--json"], backend=backend),
+                            0,
+                        )
+                    prn_payload = json.loads(out_prn.getvalue())
+                    self.assertEqual(prn_payload["pruned_count"], 1)
+                    self.assertEqual(prn_payload["deleted_archive_files"], 0)
+
+                    # Canonical file restore sets verified_at = float(backend.now())
+                    out_canon = io.StringIO()
+                    with contextlib.redirect_stdout(out_canon):
+                        self.assertEqual(
+                            run_conflicts_cli(["restore", cid, "--to-canonical", "--json"], backend=backend),
+                            0,
+                        )
+                    with VaultStateDB("images", readonly=True) as vdb:
+                        mf = vdb.get_replica_manifest("Album", "pic.jpg")
+                        assert mf is not None
+                        self.assertEqual(mf.verified_at, 54321.0)
+
+                    # Canonical dir restore also sets verified_at = float(backend.now())
+                    loser_dir = root / "tmp_dir_ver" / "sub"
+                    loser_dir.mkdir(parents=True, exist_ok=True)
+                    (loser_dir / "item.bin").write_bytes(b"DIR-RESTORE-VERIFIED")
+                    abs_darch, rel_darch = archive_to_conflicts(
+                        loser_dir,
+                        br2,
+                        "Docs/sub",
+                        disk_label="disk02",
+                        timestamp_label="20261124-010000",
+                        token="dver",
+                    )
+                    replicate_conflict_archive(abs_darch, rel_darch, [br1, br2])
+                    with VaultStateDB("images") as vdb:
+                        vdb.record_replica_conflict(
+                            ReplicaConflict(
+                                conflict_id="conf-dir-ver",
+                                unit_rel="Docs",
+                                file_rel="sub",
+                                reason="content-conflict",
+                                winner_disk="disk01",
+                                loser_disk="disk02",
+                                archive_rel=rel_darch,
+                                archive_disks_csv="disk01,disk02",
+                                detected_at=1000.0,
+                                status="open",
+                            )
+                        )
+                    out_dres = io.StringIO()
+                    with contextlib.redirect_stdout(out_dres):
+                        self.assertEqual(
+                            run_conflicts_cli(["restore", "conf-dir-ver", "--json"], backend=backend),
+                            0,
+                        )
+                    with VaultStateDB("images", readonly=True) as vdb:
+                        nested = vdb.get_replica_manifest("Docs", "sub/item.bin")
+                        assert nested is not None
+                        self.assertEqual(nested.verified_at, 54321.0)
+
+                    # Canonical symlink restore also sets verified_at = float(backend.now())
+                    link_src_dir = root / "tmp_link_src"
+                    link_src_dir.mkdir(parents=True, exist_ok=True)
+                    link_tmp = link_src_dir / "link.sym"
+                    os.symlink("target.bin", link_tmp)
+                    abs_larch, rel_larch = archive_to_conflicts(
+                        link_tmp,
+                        br2,
+                        "Links/link.sym",
+                        disk_label="disk02",
+                        timestamp_label="20261124-020000",
+                        token="lver",
+                    )
+                    replicate_conflict_archive(abs_larch, rel_larch, [br1, br2])
+                    with VaultStateDB("images") as vdb:
+                        vdb.record_replica_conflict(
+                            ReplicaConflict(
+                                conflict_id="conf-link-ver",
+                                unit_rel="Links",
+                                file_rel="link.sym",
+                                reason="type-collision",
+                                winner_disk="disk01",
+                                loser_disk="disk02",
+                                archive_rel=rel_larch,
+                                archive_disks_csv="disk01,disk02",
+                                detected_at=1000.0,
+                                status="open",
+                            )
+                        )
+                    out_lres = io.StringIO()
+                    with contextlib.redirect_stdout(out_lres):
+                        self.assertEqual(
+                            run_conflicts_cli(["restore", "conf-link-ver", "--json"], backend=backend),
+                            0,
+                        )
+                    with VaultStateDB("images", readonly=True) as vdb:
+                        lmf = vdb.get_replica_manifest("Links", "link.sym")
+                        assert lmf is not None
+                        self.assertEqual(lmf.verified_at, 54321.0)
+
+
+class DbCliAndIntegrityStatusTests(unittest.TestCase):
+    def _build_pool_and_vaults(
+        self, root: Path, env: dict[str, str]
+    ) -> tuple[PoolConfig, VaultConfig, VaultConfig, VaultConfig, Path, Path]:
+        dbase = root / "mnt" / "disks"
+        br1 = dbase / "disk01" / "media"
+        br2 = dbase / "disk02" / "media"
+        br1_bak = dbase / "disk01" / "backup"
+        br1_scr = dbase / "disk01" / "scratch"
+        for p in (br1, br2, br1_bak, br1_scr):
+            p.mkdir(parents=True, exist_ok=True)
+
+        pcfg = PoolConfig(
+            name="mainpool",
+            disk_mount_base=str(dbase),
+            disk_label_prefix="PELAGO",
+            disks=(
+                DiskSpec(slot="01", device="d1"),
+                DiskSpec(slot="02", device="d2"),
+            ),
+            conf_path=str(Path(env["PELAGO_POOL_DIR"]) / "mainpool.toml"),
+        )
+        save_pool_config(pcfg)
+
+        media = VaultConfig(
+            name="media",
+            mount=str(root / "mnt" / "media"),
+            pool="mainpool",
+            pool_config=pcfg,
+            branch_subdir="media",
+            user="nonexistent_pelago_test_user",
+            group="nonexistent_pelago_test_group",
+            storage=StorageConfig(replication=2),
+            integrity=IntegrityConfig(
+                enabled=TriState.AUTO,
+                verify_deadline_seconds=600,
+                verify_deadline_raw="10m",
+            ),
+            conf_path=str(Path(env["PELAGO_CONF_DIR"]) / "media.toml"),
+        )
+        save_vault_config(media)
+
+        backup = VaultConfig(
+            name="backup",
+            mount=str(root / "mnt" / "backup"),
+            pool="mainpool",
+            pool_config=pcfg,
+            branch_subdir="backup",
+            storage=StorageConfig(replication=1),
+            integrity=IntegrityConfig(
+                enabled=TriState.TRUE,
+                verify_deadline_seconds=600,
+                verify_deadline_raw="10m",
+            ),
+            conf_path=str(Path(env["PELAGO_CONF_DIR"]) / "backup.toml"),
+        )
+        save_vault_config(backup)
+
+        scratch = VaultConfig(
+            name="scratch",
+            mount=str(root / "mnt" / "scratch"),
+            pool="mainpool",
+            pool_config=pcfg,
+            branch_subdir="scratch",
+            storage=StorageConfig(replication=-1),
+            conf_path=str(Path(env["PELAGO_CONF_DIR"]) / "scratch.toml"),
+        )
+        save_vault_config(scratch)
+
+        return pcfg, media, backup, scratch, br1, br2
+
+    def test_db_status_healthy_missing_corrupt_and_repair(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = _setup_env(tmp)
+            env["PELAGO_TEST_NOW"] = "1100"
+            root = Path(tmp)
+            with mock.patch.dict(os.environ, env, clear=False):
+                _pcfg, _media, _backup, _scratch, br1, _br2 = self._build_pool_and_vaults(root, env)
+                backend = TestBackend()
+
+                # Populate media DB with schema v3 manifest, dir_cache, conflict, and pacing alerts
+                with VaultStateDB("media") as vdb:
+                    vdb.upsert_replica_manifest_batch(
+                        [
+                            ReplicaManifestEntry(
+                                unit_rel="Album",
+                                file_rel="fresh.jpg",
+                                size_bytes=1000,
+                                blake2b="11" * 32,
+                                disks_csv="disk01,disk02",
+                                synced_at=1000.0,
+                                verified_at=1000.0,
+                            ),
+                            ReplicaManifestEntry(
+                                unit_rel="Album",
+                                file_rel="overdue.jpg",
+                                size_bytes=2000,
+                                blake2b="22" * 32,
+                                disks_csv="disk01,disk02",
+                                synced_at=100.0,
+                                verified_at=100.0,
+                            ),
+                            ReplicaManifestEntry(
+                                unit_rel="Album",
+                                file_rel="unbaselined.jpg",
+                                size_bytes=500,
+                                blake2b="",
+                                disks_csv="disk01,disk02",
+                                synced_at=1050.0,
+                                verified_at=0.0,
+                            ),
+                        ]
+                    )
+                    vdb.upsert_dir_cache_batch(
+                        [DirCacheEntry(branch_path=str(br1), unit_rel="Album", dir_rel="")]
+                    )
+                    vdb.record_replica_conflict(
+                        ReplicaConflict(
+                            conflict_id="conf-db-1",
+                            unit_rel="Album",
+                            file_rel="fresh.jpg",
+                            reason="scrub-corrupt",
+                            winner_disk="disk01",
+                            detected_at=1050.0,
+                        )
+                    )
+                    vdb.set_integrity_pacing_state(
+                        {
+                            "budget_deficit": "1",
+                            "budget_deficit_streak": "4",
+                            "required_bytes_per_pass": "4096",
+                            "achieved_bytes_per_pass": "1024",
+                            "last_pass_at": "1090.0",
+                        }
+                    )
+
+                # Healthy media status (JSON + table)
+                out_json = io.StringIO()
+                with contextlib.redirect_stdout(out_json):
+                    self.assertEqual(run_db_cli(["status", "media", "--json"], backend=backend), 0)
+                st_m = json.loads(out_json.getvalue())
+                self.assertEqual(st_m["status"], "ok")
+                self.assertEqual(st_m["schema_version"], "3")
+                self.assertIn(st_m["journal_mode"], ("DELETE", "TRUNCATE"))
+                self.assertEqual(st_m["sync_mode"], "FULL")
+                self.assertGreater(st_m["size_bytes"], 0)
+                self.assertEqual(st_m["manifest_rows"], 3)
+                self.assertEqual(st_m["dir_cache_rows"], 1)
+                self.assertEqual(st_m["conflict_rows"], 1)
+                self.assertTrue(st_m["integrity_active"])
+                self.assertEqual(st_m["integrity"]["baselined_files"], 2)
+                self.assertEqual(st_m["integrity"]["unbaselined_files"], 1)
+                self.assertEqual(st_m["integrity"]["overdue_files"], 1)
+                self.assertTrue(st_m["integrity"]["budget_deficit"])
+                self.assertEqual(set(st_m["alerts"]), {"INTEGRITY-OVERDUE", "INTEGRITY-BUDGET"})
+
+                out_tbl = io.StringIO()
+                with contextlib.redirect_stdout(out_tbl):
+                    self.assertEqual(run_db_cli(["status", "media"], backend=backend), 0)
+                tbl_txt = out_tbl.getvalue()
+                self.assertIn("/FULL", tbl_txt)
+                self.assertIn("[INTEGRITY-OVERDUE]", tbl_txt)
+                self.assertIn("[INTEGRITY-BUDGET]", tbl_txt)
+                self.assertIn("media.db", tbl_txt)
+
+                # Missing DB status exits 0 cleanly; repair without --force skips cleanly
+                out_miss = io.StringIO()
+                with contextlib.redirect_stdout(out_miss):
+                    self.assertEqual(run_db_cli(["status", "backup", "--json"], backend=backend), 0)
+                self.assertEqual(json.loads(out_miss.getvalue())["status"], "missing")
+
+                # Integrity-inactive vault (replication=-1)
+                with VaultStateDB("scratch"):
+                    pass
+                out_scr = io.StringIO()
+                with contextlib.redirect_stdout(out_scr):
+                    self.assertEqual(run_db_cli(["status", "scratch", "--json"], backend=backend), 0)
+                scr_json = json.loads(out_scr.getvalue())
+                self.assertFalse(scr_json["integrity_active"])
+                self.assertIsNone(scr_json["integrity"])
+
+                # Healthy repair without --force exits 0 and leaves DB intact
+                out_healthy_rep = io.StringIO()
+                with contextlib.redirect_stdout(out_healthy_rep):
+                    self.assertEqual(run_db_cli(["repair", "media", "--json"], backend=backend), 0)
+                rep_skip = json.loads(out_healthy_rep.getvalue())
+                self.assertEqual(rep_skip["action"], "skipped_healthy")
+                self.assertFalse(rep_skip["repaired"])
+
+                # Corrupt media.db page 2 -> db status returns 1 and reports [DB-ERROR]
+                media_db_path = Path(env["PELAGO_STATE_DIR"]) / "vaults" / "media.db"
+                raw = bytearray(media_db_path.read_bytes())
+                for off in range(4096, min(len(raw), 4160)):
+                    raw[off] ^= 0xFF
+                media_db_path.write_bytes(bytes(raw))
+
+                out_cor = io.StringIO()
+                with contextlib.redirect_stdout(out_cor):
+                    rc_cor = run_db_cli(["status", "media"], backend=backend)
+                self.assertEqual(rc_cor, 1)
+                self.assertIn("[DB-ERROR]", out_cor.getvalue())
+                self.assertIn("pelago db repair media", out_cor.getvalue())
+
+                out_all = io.StringIO()
+                with contextlib.redirect_stdout(out_all):
+                    rc_all = run_db_cli(["status", "--all", "--json"], backend=backend)
+                self.assertEqual(rc_all, 1)
+                all_json = json.loads(out_all.getvalue())
+                self.assertEqual(all_json["corrupt_vaults"], ["media"])
+                self.assertEqual(len(all_json["vaults"]), 3)
+
+                # Simulate repair does not touch corrupt DB
+                out_sim = io.StringIO()
+                with contextlib.redirect_stdout(out_sim):
+                    self.assertEqual(
+                        run_db_cli(["repair", "media", "--simulate", "--json"], backend=backend), 0
+                    )
+                self.assertEqual(json.loads(out_sim.getvalue())["action"], "would_quarantine")
+                self.assertEqual(VaultStateDB.inspect_db_health("media").status, "corrupt")
+
+                # Active FileLock contention prevents repair cleanly
+                held_lock = FileLock(vault_lock_path("media"), exclusive=True, blocking=False)
+                held_lock.acquire()
+                try:
+                    err_lock = io.StringIO()
+                    with contextlib.redirect_stderr(err_lock):
+                        rc_locked = run_db_cli(["repair", "media"], backend=backend)
+                    self.assertEqual(rc_locked, 1)
+                    self.assertIn("lock", err_lock.getvalue().lower())
+                finally:
+                    held_lock.release()
+
+                # Real repair quarantines corrupt DB and recreates schema v3 DB
+                out_rep = io.StringIO()
+                with contextlib.redirect_stdout(out_rep):
+                    self.assertEqual(run_db_cli(["repair", "media"], backend=backend), 0)
+                rep_txt = out_rep.getvalue()
+                self.assertIn("[DB-REPAIR]", rep_txt)
+                self.assertIn("pelago scrub media --seed-missing", rep_txt)
+                self.assertIn("pelago reconcile media", rep_txt)
+                self.assertEqual(VaultStateDB.inspect_db_health("media").status, "ok")
+                quarantined_files = [
+                    p
+                    for p in (Path(env["PELAGO_STATE_DIR"]) / "vaults").glob("media.db.corrupt.*")
+                    if not p.name.endswith("-journal")
+                ]
+                self.assertEqual(len(quarantined_files), 1)
+
+                # --force quarantines even a healthy DB
+                out_force = io.StringIO()
+                with contextlib.redirect_stdout(out_force):
+                    self.assertEqual(
+                        run_db_cli(["repair", "media", "--force", "--json"], backend=backend), 0
+                    )
+                force_payload = json.loads(out_force.getvalue())
+                self.assertTrue(force_payload["repaired"])
+                self.assertTrue(Path(force_payload["quarantine_path"]).is_file())
+                self.assertEqual(VaultStateDB.inspect_db_health("media").status, "ok")
+
+                # Invalid invocations fail cleanly
+                for bad in (["bogus"], ["status", "--all", "media"], ["repair"]):
+                    err_b = io.StringIO()
+                    with contextlib.redirect_stderr(err_b):
+                        self.assertEqual(run_db_cli(bad, backend=backend), 1)
+
+    def test_status_uses_dir_cache_and_isolates_corrupt_db(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = _setup_env(tmp)
+            env["PELAGO_TEST_NOW"] = "1100"
+            root = Path(tmp)
+            with mock.patch.dict(os.environ, env, clear=False):
+                _pcfg, media, _backup, _scratch, br1, br2 = self._build_pool_and_vaults(root, env)
+                backend = TestBackend()
+
+                # Create real files on media disk01 & disk02 and populate dir_cache + integrity metrics
+                for br in (br1, br2):
+                    f = br / "Show" / "ep01.mkv"
+                    f.parent.mkdir(parents=True, exist_ok=True)
+                    f.write_bytes(b"M" * 4096)
+
+                with VaultStateDB("media") as vdb:
+                    scan_branch_units_cached(br1, media.colocate, db=vdb, disk_name="disk01", now_ts=1000.0)
+                    scan_branch_units_cached(br2, media.colocate, db=vdb, disk_name="disk02", now_ts=1000.0)
+                    vdb.upsert_replica_manifest(
+                        ReplicaManifestEntry(
+                            unit_rel="Show",
+                            file_rel="ep01.mkv",
+                            size_bytes=4096,
+                            blake2b="aa" * 32,
+                            disks_csv="disk01,disk02",
+                            synced_at=100.0,
+                            verified_at=100.0,
+                        )
+                    )
+                    vdb.set_integrity_pacing_state(
+                        {
+                            "budget_deficit": "1",
+                            "budget_deficit_streak": "3",
+                            "required_bytes_per_pass": "8192",
+                            "achieved_bytes_per_pass": "2048",
+                            "last_pass_at": "1050.0",
+                        }
+                    )
+
+                with VaultStateDB("backup") as bdb:
+                    bdb.upsert_replica_manifest(
+                        ReplicaManifestEntry(
+                            unit_rel="Docs",
+                            file_rel="late.txt",
+                            size_bytes=512,
+                            blake2b="bb" * 32,
+                            disks_csv="disk01",
+                            synced_at=100.0,
+                            verified_at=100.0,
+                        )
+                    )
+
+                from pelago.scanner import scan_pool_snapshot as real_scan
+
+                seen_dir_cache_args: list[tuple[list[str], bool]] = []
+
+                def _spy_scan(*args: object, **kwargs: object) -> object:
+                    dc_arg = kwargs.get("dir_cache_dbs")
+                    if isinstance(dc_arg, dict):
+                        seen_dir_cache_args.append(
+                            (sorted(dc_arg.keys()), all(db.readonly for db in dc_arg.values()))
+                        )
+                    else:
+                        seen_dir_cache_args.append(([], True))
+                    return real_scan(*args, **kwargs)  # type: ignore[arg-type]
+
+                with mock.patch("pelago.ctl.scan_pool_snapshot", side_effect=_spy_scan):
+                    st_media = collect_vault_status("media", backend=backend)
+
+                self.assertIn((["media"], True), seen_dir_cache_args)
+                d1_entry = next(d for d in st_media["drives"] if d["name"] == "disk01")
+                self.assertEqual(d1_entry["file_count"], 1)
+                self.assertEqual(d1_entry["file_bytes"], 4096)
+                self.assertEqual(st_media["db_health"]["status"], "ok")
+                self.assertEqual(st_media["integrity_summary"]["overdue_files"], 1)
+                self.assertTrue(st_media["integrity_summary"]["budget_deficit"])
+
+                out_st = io.StringIO()
+                with contextlib.redirect_stdout(out_st):
+                    self.assertEqual(run_status_cli(["media"], backend=backend), 0)
+                st_txt = out_st.getvalue()
+                self.assertIn("Integrity  :", st_txt)
+                self.assertIn("[INTEGRITY-OVERDUE]", st_txt)
+                self.assertIn("[INTEGRITY-BUDGET]", st_txt)
+
+                # If scan_pool_snapshot raises sqlite3.DatabaseError on dir_cache_dbs, status degrades safely
+                def _fail_dir_cache(*args: object, **kwargs: object) -> object:
+                    if kwargs.get("dir_cache_dbs"):
+                        raise sqlite3.DatabaseError("simulated page fault")
+                    return real_scan(*args, **kwargs)  # type: ignore[arg-type]
+
+                with mock.patch("pelago.ctl.scan_pool_snapshot", side_effect=_fail_dir_cache):
+                    st_fallback = collect_vault_status("media", backend=backend)
+                self.assertEqual(st_fallback["db_health"]["status"], "corrupt")
+                d1_fb = next(d for d in st_fallback["drives"] if d["name"] == "disk01")
+                self.assertEqual(d1_fb["file_count"], 1)
+                self.assertEqual(d1_fb["file_bytes"], 4096)
+
+                # Corrupt media.db on disk: pelago status & pool status must NOT crash and isolate sibling backup!
+                media_db_path = Path(env["PELAGO_STATE_DIR"]) / "vaults" / "media.db"
+                media_db_path.write_bytes(b"corrupt-header" * 100)
+
+                out_cor_st = io.StringIO()
+                with contextlib.redirect_stdout(out_cor_st):
+                    self.assertEqual(run_status_cli(["media"], backend=backend), 0)
+                self.assertIn("[DB-ERROR]", out_cor_st.getvalue())
+                self.assertIn("pelago db repair media", out_cor_st.getvalue())
+
+                st_pool = collect_pool_status("mainpool", backend=backend)
+                self.assertEqual(st_pool["db_errors"], ["media"])
+                self.assertEqual(st_pool["db_health"]["media"]["status"], "corrupt")
+                self.assertEqual(st_pool["db_health"]["backup"]["status"], "ok")
+                self.assertEqual(st_pool["integrity_by_vault"]["backup"]["overdue_files"], 1)
+                self.assertEqual(st_pool["integrity_summary"]["overdue_files"], 1)
+
+                out_pool_st = io.StringIO()
+                with contextlib.redirect_stdout(out_pool_st):
+                    self.assertEqual(run_pool_cli(["status", "mainpool"], backend=backend), 0)
+                pool_txt = out_pool_st.getvalue()
+                self.assertIn("[DB-ERROR] media:", pool_txt)
+                self.assertIn("Integrity  :", pool_txt)
+                self.assertIn("[INTEGRITY-OVERDUE]", pool_txt)

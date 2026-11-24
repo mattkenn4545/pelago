@@ -15,7 +15,7 @@ import sys
 import time
 import tomllib
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -52,9 +52,12 @@ from pelago.copier import (
     safe_remove_copied_tree,
 )
 from pelago.models import (
+    ActiveTransfer,
     BalanceStrategy,
+    DbHealthStatus,
     DiskSpec,
     DiskState,
+    IntegrityHealthSummary,
     MirrorMode,
     MirrorSpec,
     PoolConfig,
@@ -91,7 +94,13 @@ from pelago.setup import (
     sync_spanning_dirs,
     systemd_unit_dir,
 )
-from pelago.state_db import PoolStateDB, VaultStateDB
+from pelago.state_db import (
+    CatalogEntry,
+    LogSilenceState,
+    MirrorStateRecord,
+    PoolStateDB,
+    VaultStateDB,
+)
 from pelago.sys_ops import (
     RENAME_NOREPLACE,
     FileLock,
@@ -116,6 +125,7 @@ __all__ = [
     "run_branch_remove_cli",
     "run_config_cli",
     "run_conflicts_cli",
+    "run_db_cli",
     "run_hot_add_cli",
     "run_hot_remove_cli",
     "run_init_cli",
@@ -429,6 +439,7 @@ def _scan_pool_snapshot_isolated(
     *,
     pool_name: str,
     primary_vault: VaultConfig | None = None,
+    dir_cache_dbs: Mapping[str, VaultStateDB] | None = None,
 ) -> PoolSnapshot:
     """Scan pool snapshot while isolating PELAGO_TEST_BRANCHES per matching vault."""
     raw_tb = os.environ.get("PELAGO_TEST_BRANCHES", "")
@@ -439,6 +450,7 @@ def _scan_pool_snapshot_isolated(
             vaults=pool_vaults,
             pool_name=pool_name,
             scan_units=True,
+            dir_cache_dbs=dir_cache_dbs,
         )
 
     matched_vault = (
@@ -455,6 +467,7 @@ def _scan_pool_snapshot_isolated(
             vaults=other_vaults,
             pool_name=pool_name,
             scan_units=True,
+            dir_cache_dbs=dir_cache_dbs,
         )
     finally:
         if saved is not None:
@@ -464,7 +477,11 @@ def _scan_pool_snapshot_isolated(
         return other_snap
 
     prim_snap = scan_pool_snapshot(
-        [matched_vault], backend, pool_name=pool_name, scan_units=True
+        [matched_vault],
+        backend,
+        pool_name=pool_name,
+        scan_units=True,
+        dir_cache_dbs=dir_cache_dbs,
     )
     disk_stats = dict(other_snap.disk_stats)
     disk_stats.update(prim_snap.disk_stats)
@@ -478,6 +495,9 @@ def _scan_pool_snapshot_isolated(
     reapable_units = {k: list(v) for k, v in other_snap.reapable_units_by_disk.items()}
     for k, units in prim_snap.reapable_units_by_disk.items():
         reapable_units.setdefault(k, []).extend(units)
+    dirty_unit_rels = {k: set(v) for k, v in other_snap.dirty_unit_rels.items()}
+    for k, u_set in prim_snap.dirty_unit_rels.items():
+        dirty_unit_rels.setdefault(k, set()).update(u_set)
     return PoolSnapshot(
         pool_name=other_snap.pool_name,
         captured_at=other_snap.captured_at,
@@ -486,7 +506,109 @@ def _scan_pool_snapshot_isolated(
         branch_units=branch_units,
         reapable_by_disk=reapable_by_disk,
         reapable_units_by_disk=reapable_units,
+        dirty_unit_rels=dirty_unit_rels,
+        dir_cache_used=other_snap.dir_cache_used | prim_snap.dir_cache_used,
     )
+
+
+def _scan_vault_snapshot_with_dir_cache(
+    vcfg: VaultConfig,
+    backend: SystemBackend,
+    *,
+    dir_cache_dbs: Mapping[str, VaultStateDB] | None = None,
+) -> PoolSnapshot:
+    """Scan a single vault snapshot with optional read-only dir_cache DBs."""
+    raw_tb = os.environ.get("PELAGO_TEST_BRANCHES", "")
+    if backend.is_test_mode and raw_tb and not _test_branches_apply_to_vault(vcfg, raw_tb):
+        saved = os.environ.pop("PELAGO_TEST_BRANCHES", None)
+        try:
+            return scan_pool_snapshot(
+                [vcfg],
+                backend,
+                pool_name=vcfg.pool or vcfg.name,
+                scan_units=True,
+                dir_cache_dbs=dir_cache_dbs,
+            )
+        finally:
+            if saved is not None:
+                os.environ["PELAGO_TEST_BRANCHES"] = saved
+    return scan_pool_snapshot(
+        [vcfg],
+        backend,
+        pool_name=vcfg.pool or vcfg.name,
+        scan_units=True,
+        dir_cache_dbs=dir_cache_dbs,
+    )
+
+
+def _db_health_to_dict(health: DbHealthStatus) -> dict[str, Any]:
+    return {
+        "vault": health.vault,
+        "db_path": safe_display(health.db_path),
+        "status": health.status,
+        "size_bytes": health.size_bytes,
+        "schema_version": health.schema_version,
+        "journal_mode": health.journal_mode,
+        "sync_mode": health.sync_mode,
+        "manifest_rows": health.manifest_rows,
+        "dir_cache_rows": health.dir_cache_rows,
+        "conflict_rows": health.conflict_rows,
+        "detail": health.detail,
+    }
+
+
+def _integrity_summary_to_dict(summary: IntegrityHealthSummary) -> dict[str, Any]:
+    return {
+        "tracked_files": summary.tracked_files,
+        "baselined_files": summary.baselined_files,
+        "unbaselined_files": summary.unbaselined_files,
+        "total_bytes": summary.total_bytes,
+        "baselined_bytes": summary.baselined_bytes,
+        "verified_within_deadline": summary.verified_within_deadline,
+        "overdue_files": summary.overdue_files,
+        "oldest_verified_at": summary.oldest_verified_at,
+        "oldest_unverified_age_seconds": summary.oldest_unverified_age_seconds,
+        "budget_deficit": summary.budget_deficit,
+        "budget_deficit_streak": summary.budget_deficit_streak,
+        "required_bytes_per_pass": summary.required_bytes_per_pass,
+        "achieved_bytes_per_pass": summary.achieved_bytes_per_pass,
+        "last_pass_at": summary.last_pass_at,
+    }
+
+
+def _collect_vault_db_and_integrity(
+    vcfg: VaultConfig,
+    *,
+    backend: SystemBackend,
+    state_dir: Path | None = None,
+    log_dir: Path | None = None,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Inspect vault DB health and integrity metrics read-only, isolating SQLite errors."""
+    health = (
+        VaultStateDB.inspect_db_health(vcfg.name, state_dir=state_dir)
+        if state_dir is not None
+        else VaultStateDB.inspect_db_health(vcfg.name)
+    )
+    db_health = _db_health_to_dict(health)
+    integrity_summary: dict[str, Any] | None = None
+    if health.status == "ok" and vcfg.integrity_active:
+        try:
+            with VaultStateDB(
+                vcfg.name,
+                state_dir=state_dir,
+                readonly=True,
+                log_dir=log_dir,
+            ) as vdb:
+                summary = vdb.get_integrity_metrics(
+                    now_ts=backend.now(),
+                    verify_deadline_seconds=vcfg.integrity.verify_deadline_seconds,
+                )
+            integrity_summary = _integrity_summary_to_dict(summary)
+        except (sqlite3.DatabaseError, OSError) as exc:
+            db_health["status"] = "corrupt"
+            db_health["detail"] = str(exc)
+            integrity_summary = None
+    return db_health, integrity_summary
 
 
 def _pool_reap_stats_summary(
@@ -610,20 +732,23 @@ def collect_vault_status(
                 primary_vault=vcfg if vcfg.storage.replication < 0 else None,
             )
             reap_info, _ = _pool_reap_stats_summary(vcfg.pool, reap_vaults, reap_snap)
-        with PoolStateDB(vcfg.pool, state_dir=sdir, readonly=True) as pdb:
-            cnt = pdb.count_reap_events()
-            if cnt > 0:
-                tot_b = pdb.total_reaped_bytes()
-                last_ev = pdb.last_reap_event()
-                last_ts = (
-                    datetime.fromtimestamp(last_ev.timestamp).strftime("%Y-%m-%d %H:%M:%S")
-                    if last_ev is not None
-                    else ""
-                )
-                reap_warning = (
-                    f"Autonomous reap has reclaimed {cnt} unit(s) ({format_bytes(tot_b)}) "
-                    f"in pool '{vcfg.pool}' (last: {last_ts}; db: {pdb.db_path})"
-                )
+        try:
+            with PoolStateDB(vcfg.pool, state_dir=sdir, readonly=True) as pdb:
+                cnt = pdb.count_reap_events()
+                if cnt > 0:
+                    tot_b = pdb.total_reaped_bytes()
+                    last_ev = pdb.last_reap_event()
+                    last_ts = (
+                        datetime.fromtimestamp(last_ev.timestamp).strftime("%Y-%m-%d %H:%M:%S")
+                        if last_ev is not None
+                        else ""
+                    )
+                    reap_warning = (
+                        f"Autonomous reap has reclaimed {cnt} unit(s) ({format_bytes(tot_b)}) "
+                        f"in pool '{vcfg.pool}' (last: {last_ts}; db: {pdb.db_path})"
+                    )
+        except sqlite3.DatabaseError as exc:
+            reap_warning = f"[DB-ERROR] Pool state DB '{vcfg.pool}' error: {exc}"
 
     raw_vault_free_bytes = 0
     vault_mounted = _is_vault_mounted(vcfg.mount, active_backend)
@@ -663,12 +788,43 @@ def collect_vault_status(
         else raw_vault_free_bytes
     )
 
-    with VaultStateDB(vcfg.name, state_dir=sdir, readonly=True, log_dir=ldir) as vdb:
-        mir_states = {m.dest_path: m for m in vdb.get_mirror_states()}
-        cat_entries = vdb.list_catalog_entries()
-        log_sil = vdb.get_log_silence("reconcile")
-        xfers = vdb.get_active_transfers(include_stale=False)
-        open_conflicts = vdb.count_open_conflicts()
+    db_health, integrity_summary = _collect_vault_db_and_integrity(
+        vcfg,
+        backend=active_backend,
+        state_dir=state_dir,
+        log_dir=log_dir,
+    )
+    mir_states: dict[str, MirrorStateRecord] = {}
+    cat_entries: list[CatalogEntry] = []
+    log_sil: LogSilenceState | None = None
+    xfers: list[ActiveTransfer] = []
+    open_conflicts = 0
+    dir_cache_snap: PoolSnapshot | None = None
+
+    if db_health["status"] != "corrupt":
+        try:
+            with VaultStateDB(vcfg.name, state_dir=sdir, readonly=True, log_dir=ldir) as vdb:
+                mir_states = {m.dest_path: m for m in vdb.get_mirror_states()}
+                cat_entries = vdb.list_catalog_entries()
+                log_sil = vdb.get_log_silence("reconcile")
+                xfers = vdb.get_active_transfers(include_stale=False)
+                open_conflicts = vdb.count_open_conflicts()
+                if vcfg.dir_cache_active:
+                    dir_cache_snap = _scan_vault_snapshot_with_dir_cache(
+                        vcfg,
+                        active_backend,
+                        dir_cache_dbs={vcfg.name: vdb},
+                    )
+        except sqlite3.DatabaseError as exc:
+            db_health["status"] = "corrupt"
+            db_health["detail"] = str(exc)
+            integrity_summary = None
+            mir_states = {}
+            cat_entries = []
+            log_sil = None
+            xfers = []
+            open_conflicts = 0
+            dir_cache_snap = None
 
     mirrors_out: list[dict[str, Any]] = []
     for ms in vcfg.resolved_mirrors:
@@ -802,6 +958,14 @@ def collect_vault_status(
         and not vcfg.resolved_staging
     )
 
+    snap_branch_stats: dict[str, tuple[int, int]] = {}
+    if dir_cache_snap is not None:
+        for br in dir_cache_snap.vault_branches.get(vcfg.name, ()):
+            if not br.is_staging and not br.is_seed:
+                stats_pair = (br.vault_file_count, br.vault_file_bytes)
+                snap_branch_stats[br.path.rstrip("/") or "/"] = stats_pair
+                snap_branch_stats[br.disk_root.rstrip("/") or "/"] = stats_pair
+
     disks_cfg = vcfg.pool_config.disks if vcfg.pool_config is not None else vcfg.disks
     reap_by_disk: dict[str, int] = reap_info["by_disk"]
     drives_out: list[dict[str, Any]] = []
@@ -811,7 +975,14 @@ def collect_vault_status(
         online = active_backend.is_mounted(dpath)
         br_path = os.path.join(dpath, vcfg.branch_subdir)
         if online:
-            fcnt, fbytes = branch_file_stats(br_path) if os.path.isdir(br_path) else (0, 0)
+            norm_br = br_path.rstrip("/") or "/"
+            norm_dp = dpath.rstrip("/") or "/"
+            if norm_br in snap_branch_stats:
+                fcnt, fbytes = snap_branch_stats[norm_br]
+            elif norm_dp in snap_branch_stats:
+                fcnt, fbytes = snap_branch_stats[norm_dp]
+            else:
+                fcnt, fbytes = branch_file_stats(br_path) if os.path.isdir(br_path) else (0, 0)
             try:
                 dfs = active_backend.statvfs_info(dpath, fallback_root=br_path)
                 tot_b, av_b = dfs.total_bytes, dfs.avail_bytes
@@ -906,6 +1077,9 @@ def collect_vault_status(
         "reapable": reap_info,
         "reap_warning": reap_warning,
         "open_conflicts": open_conflicts,
+        "db_health": db_health,
+        "integrity_active": vcfg.integrity_active,
+        "integrity_summary": integrity_summary,
         "seeds": [safe_display(s.path) for s in vcfg.mirrors.seeds],
         "mirrors": mirrors_out,
         "pool_mirrors_skipped": pool_mirrors_skipped,
@@ -958,6 +1132,25 @@ def collect_vault_status(
     }
 
 
+def _format_integrity_summary_str(ig: Mapping[str, Any]) -> str:
+    tracked = int(ig.get("tracked_files", 0))
+    baselined = int(ig.get("baselined_files", 0))
+    unbaselined = int(ig.get("unbaselined_files", 0))
+    total_b = int(ig.get("total_bytes", 0))
+    baselined_b = int(ig.get("baselined_bytes", 0))
+    verified = int(ig.get("verified_within_deadline", 0))
+    ig_parts = [
+        (
+            f"baselined {baselined}/{tracked} "
+            f"({format_human_bytes(baselined_b)}/{format_human_bytes(total_b)})"
+        ),
+        f"verified {verified}/{baselined}",
+    ]
+    if unbaselined > 0:
+        ig_parts.append(f"unbaselined {unbaselined}")
+    return ", ".join(ig_parts)
+
+
 def _format_vault_status_text(st: dict[str, Any]) -> str:
     lines: list[str] = []
     lines.append(f"=== Pelago Vault: {st['vault']} ({st['mount']}) ===")
@@ -1003,6 +1196,36 @@ def _format_vault_status_text(st: dict[str, Any]) -> str:
             f"Conflicts  : [CONFLICTS] {open_conflicts} open conflict(s) in {CONFLICT_DIR_NAME}/ "
             f"(run 'pelago conflicts list {st['vault']}')"
         )
+    db_health = st.get("db_health")
+    if isinstance(db_health, dict) and db_health.get("status") == "corrupt":
+        detail = db_health.get("detail") or "state database corruption detected"
+        lines.append(
+            f"DB Health  : [DB-ERROR] corrupt ({detail}) — run 'pelago db repair {st['vault']}'"
+        )
+    ig = st.get("integrity_summary")
+    if isinstance(ig, dict):
+        tracked = int(ig.get("tracked_files", 0))
+        overdue = int(ig.get("overdue_files", 0))
+        if tracked == 0:
+            lines.append("Integrity  : enabled (0 tracked files)")
+        else:
+            lines.append(f"Integrity  : {_format_integrity_summary_str(ig)}")
+        if overdue > 0:
+            age_s = format_duration(int(ig.get("oldest_unverified_age_seconds", 0)))
+            lines.append(
+                f"             [INTEGRITY-OVERDUE] {overdue} file(s) overdue "
+                f"(oldest: {age_s})"
+            )
+        if ig.get("budget_deficit"):
+            streak = int(ig.get("budget_deficit_streak", 0))
+            req_b = format_human_bytes(int(ig.get("required_bytes_per_pass", 0)))
+            got_b = format_human_bytes(int(ig.get("achieved_bytes_per_pass", 0)))
+            lines.append(
+                f"             [INTEGRITY-BUDGET] verification budget deficit "
+                f"(streak={streak}, req={req_b}/pass, got={got_b}/pass)"
+            )
+    elif st.get("integrity_active") and isinstance(db_health, dict) and db_health.get("status") == "missing":
+        lines.append("Integrity  : enabled (state db not yet initialized)")
 
     if st["seeds"]:
         lines.append(f"Seed Paths : {' '.join(st['seeds'])}")
@@ -1890,20 +2113,23 @@ def collect_pool_status(
         reap_info, _ = _pool_reap_stats_summary(pcfg.name, reap_vaults, snap)
 
     reap_warning = ""
-    with PoolStateDB(pcfg.name, state_dir=sdir, readonly=True) as pdb:
-        cnt = pdb.count_reap_events()
-        if cnt > 0:
-            tot_b = pdb.total_reaped_bytes()
-            last_ev = pdb.last_reap_event()
-            last_ts = (
-                datetime.fromtimestamp(last_ev.timestamp).strftime("%Y-%m-%d %H:%M:%S")
-                if last_ev is not None
-                else ""
-            )
-            reap_warning = (
-                f"Autonomous reap has reclaimed {cnt} unit(s) ({format_bytes(tot_b)}) "
-                f"in pool '{pcfg.name}' (last: {last_ts}; db: {pdb.db_path})"
-            )
+    try:
+        with PoolStateDB(pcfg.name, state_dir=sdir, readonly=True) as pdb:
+            cnt = pdb.count_reap_events()
+            if cnt > 0:
+                tot_b = pdb.total_reaped_bytes()
+                last_ev = pdb.last_reap_event()
+                last_ts = (
+                    datetime.fromtimestamp(last_ev.timestamp).strftime("%Y-%m-%d %H:%M:%S")
+                    if last_ev is not None
+                    else ""
+                )
+                reap_warning = (
+                    f"Autonomous reap has reclaimed {cnt} unit(s) ({format_bytes(tot_b)}) "
+                    f"in pool '{pcfg.name}' (last: {last_ts}; db: {pdb.db_path})"
+                )
+    except sqlite3.DatabaseError as exc:
+        reap_warning = f"[DB-ERROR] Pool state DB '{pcfg.name}' error: {exc}"
 
     raw_free_total = 0
     disks_out: list[dict[str, Any]] = []
@@ -1994,12 +2220,38 @@ def collect_pool_status(
 
     open_conflicts_total = 0
     open_conflicts_by_vault: dict[str, int] = {}
+    db_health_by_vault: dict[str, dict[str, Any]] = {}
+    db_errors: list[str] = []
+    integrity_by_vault: dict[str, dict[str, Any]] = {}
+    integrity_active_vaults: list[str] = []
     for pv in pool_vaults:
-        with VaultStateDB(pv.name, state_dir=sdir, readonly=True) as vdb:
-            vcnt = vdb.count_open_conflicts()
+        if pv.integrity_active:
+            integrity_active_vaults.append(pv.name)
+        pv_health, pv_integrity = _collect_vault_db_and_integrity(
+            pv,
+            backend=active_backend,
+            state_dir=state_dir,
+        )
+        vcnt = 0
+        if pv_health["status"] == "ok":
+            try:
+                with VaultStateDB(pv.name, state_dir=sdir, readonly=True) as vdb:
+                    vcnt = vdb.count_open_conflicts()
+            except sqlite3.DatabaseError as exc:
+                pv_health["status"] = "corrupt"
+                pv_health["detail"] = str(exc)
+                pv_integrity = None
+                vcnt = 0
+        db_health_by_vault[pv.name] = pv_health
+        if pv_health["status"] == "corrupt":
+            db_errors.append(pv.name)
+        if pv_integrity is not None:
+            integrity_by_vault[pv.name] = pv_integrity
         if vcnt > 0:
             open_conflicts_by_vault[pv.name] = vcnt
             open_conflicts_total += vcnt
+
+    pool_integrity_summary = _aggregate_pool_integrity(integrity_by_vault, integrity_active_vaults)
 
     return {
         "pool": pcfg.name,
@@ -2013,10 +2265,58 @@ def collect_pool_status(
         "reap_warning": reap_warning,
         "open_conflicts": open_conflicts_total,
         "open_conflicts_by_vault": open_conflicts_by_vault,
+        "db_health": db_health_by_vault,
+        "db_errors": db_errors,
+        "integrity_by_vault": integrity_by_vault,
+        "integrity_summary": pool_integrity_summary,
         "staging": staging_out,
         "zfs_tips": zfs_tips,
         "mirrors": mirrors_out,
         "disks": disks_out,
+    }
+
+
+def _aggregate_pool_integrity(
+    integrity_by_vault: Mapping[str, Mapping[str, Any]],
+    active_vaults: Sequence[str],
+) -> dict[str, Any] | None:
+    if not active_vaults and not integrity_by_vault:
+        return None
+    tracked = 0
+    baselined = 0
+    unbaselined = 0
+    total_b = 0
+    baselined_b = 0
+    verified = 0
+    overdue = 0
+    overdue_vaults: list[str] = []
+    deficit_vaults: list[str] = []
+    for vn in sorted(integrity_by_vault):
+        ig = integrity_by_vault[vn]
+        tracked += int(ig.get("tracked_files", 0))
+        baselined += int(ig.get("baselined_files", 0))
+        unbaselined += int(ig.get("unbaselined_files", 0))
+        total_b += int(ig.get("total_bytes", 0))
+        baselined_b += int(ig.get("baselined_bytes", 0))
+        verified += int(ig.get("verified_within_deadline", 0))
+        ov = int(ig.get("overdue_files", 0))
+        overdue += ov
+        if ov > 0:
+            overdue_vaults.append(vn)
+        if ig.get("budget_deficit"):
+            deficit_vaults.append(vn)
+    return {
+        "active_vaults": list(active_vaults),
+        "tracked_files": tracked,
+        "baselined_files": baselined,
+        "unbaselined_files": unbaselined,
+        "total_bytes": total_b,
+        "baselined_bytes": baselined_b,
+        "verified_within_deadline": verified,
+        "overdue_files": overdue,
+        "overdue_vaults": overdue_vaults,
+        "budget_deficit": bool(deficit_vaults),
+        "budget_deficit_vaults": deficit_vaults,
     }
 
 
@@ -2082,6 +2382,43 @@ def _format_pool_status_text(st: dict[str, Any]) -> str:
             f"Conflicts  : [CONFLICTS] {open_conflicts} open conflict(s) "
             f"({detail_str}run '{hint}')"
         )
+    db_errors = st.get("db_errors")
+    if isinstance(db_errors, list):
+        db_health_map = st.get("db_health") or {}
+        for vn in db_errors:
+            dh = db_health_map.get(vn, {})
+            detail = dh.get("detail") or "state database corruption detected"
+            lines.append(
+                f"DB Health  : [DB-ERROR] {vn}: {detail} (run 'pelago db repair {vn}')"
+            )
+    ig = st.get("integrity_summary")
+    if isinstance(ig, dict):
+        tracked = int(ig.get("tracked_files", 0))
+        overdue = int(ig.get("overdue_files", 0))
+        ig_by_v = st.get("integrity_by_vault") or {}
+        if tracked > 0:
+            lines.append(f"Integrity  : {_format_integrity_summary_str(ig)}")
+        elif ig.get("active_vaults") and ig_by_v:
+            lines.append(
+                f"Integrity  : enabled across {len(ig_by_v)} vault(s) (0 tracked files)"
+            )
+        if overdue > 0:
+            ov_vaults = ig.get("overdue_vaults") or []
+            ov_detail = ", ".join(
+                f"{vn}:{int(ig_by_v[vn]['overdue_files'])}"
+                for vn in ov_vaults
+                if vn in ig_by_v
+            )
+            ov_suffix = f" ({ov_detail})" if ov_detail else ""
+            lines.append(
+                f"             [INTEGRITY-OVERDUE] {overdue} file(s) overdue{ov_suffix}"
+            )
+        if ig.get("budget_deficit"):
+            def_vaults = ig.get("budget_deficit_vaults") or []
+            def_suffix = f" ({', '.join(def_vaults)})" if def_vaults else ""
+            lines.append(
+                f"             [INTEGRITY-BUDGET] verification behind deadline budget{def_suffix}"
+            )
 
     if not st["disks"]:
         lines.append("Disks      : (none configured)")
@@ -2536,18 +2873,21 @@ def _pool_reconcile_cmd(
 ) -> int:
     pool_arg: str | None = None
     plan_only = False
+    use_full_scan = False
     force_prune = False
     use_json = json_output
     use_sim = simulate
     for arg in argv:
         if arg in ("-h", "--help"):
             print(
-                "Usage: pelago pool reconcile [<pool>] [--plan] [--simulate|--dry-run] "
-                "[--force-prune] [--json]"
+                "Usage: pelago pool reconcile [<pool>] [--plan] [--full-scan] "
+                "[--simulate|--dry-run] [--force-prune] [--json]"
             )
             return 0
         if arg == "--plan":
             plan_only = True
+        elif arg == "--full-scan":
+            use_full_scan = True
         elif arg == "--force-prune":
             force_prune = True
         elif arg in ("--simulate", "--dry-run"):
@@ -2571,6 +2911,7 @@ def _pool_reconcile_cmd(
 
     from pelago.reconcile import reconcile_pool
 
+    _ = use_full_scan  # Wave3-wire: pass full_scan=use_full_scan
     rc = reconcile_pool(
         pcfg.name,
         backend=backend,
@@ -2578,7 +2919,7 @@ def _pool_reconcile_cmd(
         plan_only=plan_only,
         json_output=use_json,
         force_prune=force_prune,
-    )
+    )  # Wave3-wire: pass full_scan=use_full_scan
     return int(rc)
 
 
@@ -4670,16 +5011,25 @@ def _discover_vault_disk_branches(
     return branches
 
 
-def _prepare_conflict_user_paths(vcfg: VaultConfig, backend: SystemBackend) -> None:
-    if backend.is_test_mode or os.geteuid() != 0 or vcfg.user == "root":
-        return
+def _resolve_vault_uid_gid(vcfg: VaultConfig) -> tuple[int, int] | None:
+    if vcfg.user == "root":
+        return None
     try:
         pw = pwd.getpwnam(vcfg.user)
-        uid = pw.pw_uid
-        gid = grp.getgrnam(vcfg.group).gr_gid if vcfg.group else pw.pw_gid
     except KeyError:
-        return
+        return None
+    uid = pw.pw_uid
+    gid = grp.getgrnam(vcfg.group).gr_gid if vcfg.group else pw.pw_gid
+    return uid, gid
 
+
+def _precreate_vault_lock(vcfg: VaultConfig, backend: SystemBackend) -> None:
+    if backend.is_test_mode or os.geteuid() != 0 or vcfg.user == "root":
+        return
+    resolved = _resolve_vault_uid_gid(vcfg)
+    if resolved is None:
+        return
+    uid, gid = resolved
     vlock = vault_lock_path(vcfg.name)
     with suppress(OSError):
         vlock.parent.mkdir(parents=True, exist_ok=True)
@@ -4687,6 +5037,16 @@ def _prepare_conflict_user_paths(vcfg: VaultConfig, backend: SystemBackend) -> N
             fd = os.open(vlock, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o644)
             os.close(fd)
         os.chown(vlock, uid, gid)
+
+
+def _prepare_conflict_user_paths(vcfg: VaultConfig, backend: SystemBackend) -> None:
+    if backend.is_test_mode or os.geteuid() != 0 or vcfg.user == "root":
+        return
+    resolved = _resolve_vault_uid_gid(vcfg)
+    if resolved is None:
+        return
+    uid, gid = resolved
+    _precreate_vault_lock(vcfg, backend)
 
     with VaultStateDB(vcfg.name, vault_user=vcfg.user) as vdb:
         for p in (vdb.db_path, Path(f"{vdb.db_path}-journal")):
@@ -4834,6 +5194,8 @@ def _locate_archive_candidates(
     branches: Sequence[_VaultDiskBranch],
     backend: SystemBackend,
 ) -> list[tuple[_VaultDiskBranch, Path]]:
+    if not conflict.archive_rel:
+        return []
     preferred = set(conflict.archive_disks)
     ordered = [b for b in branches if b.online and b.disk_name in preferred] + [
         b for b in branches if b.online and b.disk_name not in preferred
@@ -4864,6 +5226,8 @@ def _remove_archive_from_branches(
     *,
     simulate: bool,
 ) -> int:
+    if not archive_rel:
+        return 0
     removed = 0
     for br in branches:
         if not br.online:
@@ -5270,6 +5634,7 @@ def _conflicts_show_cmd(
             "blake2b": manifest.blake2b,
             "disks": list(manifest.disks),
             "synced_at": manifest.synced_at,
+            "verified_at": manifest.verified_at,
         }
         if manifest is not None
         else None
@@ -5297,7 +5662,8 @@ def _conflicts_show_cmd(
     )
     print(f"Archive Rel      : {safe_display(conflict.archive_rel) or '-'}")
     print(f"Archive Disks DB : {', '.join(conflict.archive_disks) or '-'}")
-    print(f"Archive On Disk  : {', '.join(arch_present) or '(missing)'}")
+    arch_disk_str = "(none)" if not conflict.archive_rel else (", ".join(arch_present) or "(missing)")
+    print(f"Archive On Disk  : {arch_disk_str}")
     print(f"Canonical On Disk: {', '.join(canon_present) or '(absent)'}")
     print(f"Detected At      : {_format_conflict_ts(conflict.detected_at)}")
     if conflict.resolved_at > 0.0:
@@ -5381,6 +5747,7 @@ def _upsert_restored_dir_manifest(
                 symlink_target=info.symlink_target,
                 disks_csv=disks_csv,
                 synced_at=now_ts,
+                verified_at=now_ts,
             )
         )
     vdb.upsert_replica_manifest_batch(entries)
@@ -5457,13 +5824,16 @@ def _conflicts_restore_cmd(
 
     try:
         vcfg, conflict = _resolve_vault_and_conflict(conflict_id, vault_arg)
+        if not conflict.archive_rel:
+            detail = f" ({conflict.note})" if conflict.note else ""
+            raise _ConflictCliError(
+                f"Cannot restore: no archived payload exists for {conflict.conflict_id}{detail}."
+            )
         canonical_rel = _conflict_canonical_rel(conflict)
         if not custom_path and not canonical_rel:
             raise _ConflictCliError(
                 f"Conflict '{conflict_id}' has no canonical path for --to-canonical."
             )
-        if not conflict.archive_rel:
-            raise _ConflictCliError(f"Conflict '{conflict_id}' has no archive_rel recorded.")
 
         branches = _discover_vault_disk_branches(vcfg, backend)
         candidates = _locate_archive_candidates(conflict, branches, backend)
@@ -5637,6 +6007,7 @@ def _conflicts_restore_cmd(
                         atomic=True,
                         noreplace=True,
                     )
+                now_ts = float(backend.now())
                 vdb.upsert_replica_manifest(
                     ReplicaManifestEntry(
                         unit_rel=conflict.unit_rel,
@@ -5646,7 +6017,8 @@ def _conflicts_restore_cmd(
                         mtime_ns=src_st.st_mtime_ns,
                         blake2b=restored_hash,
                         disks_csv=",".join(tb.disk_name for tb in target_branches),
-                        synced_at=float(backend.now()),
+                        synced_at=now_ts,
+                        verified_at=now_ts,
                     )
                 )
             elif src_is_link:
@@ -5666,6 +6038,7 @@ def _conflicts_restore_cmd(
                     raise _ConflictCliError(
                         "Cannot restore symlink onto non-POSIX target branches."
                     )
+                now_ts = float(backend.now())
                 vdb.upsert_replica_manifest(
                     ReplicaManifestEntry(
                         unit_rel=conflict.unit_rel,
@@ -5675,7 +6048,8 @@ def _conflicts_restore_cmd(
                         mtime_ns=src_st.st_mtime_ns,
                         symlink_target=link_target,
                         disks_csv=",".join(posix_disks),
-                        synced_at=float(backend.now()),
+                        synced_at=now_ts,
+                        verified_at=now_ts,
                     )
                 )
             else:
@@ -5803,7 +6177,8 @@ def _conflicts_dismiss_cmd(
         deleted_files_total = 0
 
         for vcfg, items in targets_by_vault:
-            branches = _discover_vault_disk_branches(vcfg, backend)
+            need_branches = delete_archive and any(c.archive_rel for c in items)
+            branches = _discover_vault_disk_branches(vcfg, backend) if need_branches else []
             target_ids = {c.conflict_id for c in items}
             with _open_conflict_db(vcfg, backend, simulate=use_sim) as vdb:
                 all_c = vdb.list_replica_conflicts()
@@ -6121,4 +6496,545 @@ def run_conflicts_cli(
 
     print(f"ERROR: Unknown conflicts subcommand '{sub}'.", file=sys.stderr)
     _print_conflicts_usage()
+    return 1
+
+
+# --- Vault State DB Health & Repair CLI ---
+
+
+def _print_db_usage() -> None:
+    print(
+        "Usage:\n"
+        "  pelago db status [<vault> | --all] [--json]\n"
+        "  pelago db repair <vault> [--force] [--simulate] [--json]"
+    )
+
+
+def _inspect_vault_db_record(
+    vcfg: VaultConfig,
+    *,
+    backend: SystemBackend,
+) -> dict[str, Any]:
+    db_health, integrity_summary = _collect_vault_db_and_integrity(vcfg, backend=backend)
+    alerts: list[str] = []
+    if db_health["status"] == "corrupt":
+        alerts.append("DB-ERROR")
+    if integrity_summary is not None:
+        if int(integrity_summary.get("overdue_files", 0)) > 0:
+            alerts.append("INTEGRITY-OVERDUE")
+        if bool(integrity_summary.get("budget_deficit", False)):
+            alerts.append("INTEGRITY-BUDGET")
+    return {
+        **db_health,
+        "integrity_active": vcfg.integrity_active,
+        "verify_deadline_seconds": vcfg.integrity.verify_deadline_seconds,
+        "integrity": integrity_summary,
+        "alerts": alerts,
+    }
+
+
+def _format_db_status_table(records: Sequence[dict[str, Any]]) -> str:
+    header = (
+        f"{'VAULT':<12}  {'HEALTH':<18}  {'SCHEMA':<6}  {'JOURNAL/SYNC':<14}  "
+        f"{'SIZE':<10}  {'MANIFEST':>8}  {'DIR_CACHE':>9}  {'CONFLICTS':>9}  INTEGRITY"
+    )
+    lines: list[str] = [header]
+    for r in records:
+        status = str(r["status"])
+        health_col = "[DB-ERROR] corrupt" if status == "corrupt" else status
+        schema_col = f"v{r['schema_version']}" if r["schema_version"] else "-"
+        jmode = str(r["journal_mode"] or "")
+        smode = str(r["sync_mode"] or "")
+        mode_col = f"{jmode}/{smode}" if (jmode or smode) else "-"
+        sz = int(r["size_bytes"])
+        size_col = format_human_bytes(sz) if (sz > 0 or status != "missing") else "-"
+        mf_col = str(int(r["manifest_rows"])) if status == "ok" else "-"
+        dc_col = str(int(r["dir_cache_rows"])) if status == "ok" else "-"
+        cf_col = str(int(r["conflict_rows"])) if status == "ok" else "-"
+        ig = r.get("integrity")
+        if status == "corrupt":
+            ig_col = "[DB-ERROR]"
+        elif status == "missing":
+            ig_col = "uninitialized"
+        elif not r.get("integrity_active"):
+            ig_col = "disabled"
+        elif isinstance(ig, dict):
+            budget_tag = "DEFICIT [INTEGRITY-BUDGET]" if ig.get("budget_deficit") else "OK"
+            ov = int(ig.get("overdue_files", 0))
+            ov_tag = f"{ov} [INTEGRITY-OVERDUE]" if ov > 0 else "0"
+            ig_col = (
+                f"baselined {int(ig.get('baselined_files', 0))}/{int(ig.get('tracked_files', 0))}, "
+                f"overdue {ov_tag}, budget {budget_tag}"
+            )
+        else:
+            ig_col = "-"
+        lines.append(
+            f"{r['vault']!s:<12}  {health_col:<18}  {schema_col:<6}  {mode_col:<14}  "
+            f"{size_col:<10}  {mf_col:>8}  {dc_col:>9}  {cf_col:>9}  {ig_col}"
+        )
+
+    for r in records:
+        lines.append(f"  {r['vault']} path: {r['db_path']} ({int(r['size_bytes'])} B)")
+        if r["status"] == "corrupt":
+            detail = r.get("detail") or "database corruption detected"
+            lines.append(
+                f"    [DB-ERROR] {detail} — run: pelago db repair {r['vault']}"
+            )
+        ig = r.get("integrity")
+        if isinstance(ig, dict):
+            ov = int(ig.get("overdue_files", 0))
+            if ov > 0:
+                age_s = format_duration(int(ig.get("oldest_unverified_age_seconds", 0)))
+                lines.append(
+                    f"    [INTEGRITY-OVERDUE] {ov} file(s) overdue "
+                    f"(verified_within_deadline={int(ig.get('verified_within_deadline', 0))}/"
+                    f"{int(ig.get('baselined_files', 0))}, oldest_age={age_s})"
+                )
+            if ig.get("budget_deficit"):
+                req_b = format_human_bytes(int(ig.get("required_bytes_per_pass", 0)))
+                got_b = format_human_bytes(int(ig.get("achieved_bytes_per_pass", 0)))
+                lines.append(
+                    f"    [INTEGRITY-BUDGET] budget deficit streak="
+                    f"{int(ig.get('budget_deficit_streak', 0))} "
+                    f"(req={req_b}/pass, got={got_b}/pass)"
+                )
+    return "\n".join(lines)
+
+
+def _db_status_cmd(
+    argv: Sequence[str],
+    *,
+    vault_name: str | None,
+    json_output: bool,
+    backend: SystemBackend,
+) -> int:
+    vault_arg = vault_name or ""
+    explicit_vault = bool(vault_name)
+    pos_vault = ""
+    show_all = False
+    use_json = json_output
+
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg in ("-h", "--help"):
+            print("Usage: pelago db status [<vault> | --all] [--json]")
+            return 0
+        if arg in ("--all", "-a"):
+            show_all = True
+        elif arg == "--json":
+            use_json = True
+        elif arg in ("-v", "--vault"):
+            if idx + 1 >= len(argv) or not argv[idx + 1] or argv[idx + 1].startswith("-"):
+                print(f"ERROR: Option '{arg}' requires a vault name.", file=sys.stderr)
+                return 1
+            idx += 1
+            vault_arg = argv[idx]
+            explicit_vault = True
+        elif arg.startswith("--vault="):
+            vault_arg = arg.split("=", 1)[1]
+            if not vault_arg:
+                print("ERROR: Option '--vault=' requires a vault name.", file=sys.stderr)
+                return 1
+            explicit_vault = True
+        elif arg.startswith("-"):
+            print(f"ERROR: Unknown option '{arg}' for db status.", file=sys.stderr)
+            return 1
+        elif not pos_vault:
+            pos_vault = arg
+            vault_arg = arg
+            explicit_vault = True
+        else:
+            print(f"ERROR: Unexpected argument '{arg}' for db status.", file=sys.stderr)
+            return 1
+        idx += 1
+
+    if explicit_vault and show_all:
+        print("ERROR: --all cannot be combined with a vault name.", file=sys.stderr)
+        return 1
+
+    has_env_conf = bool(os.environ.get("PELAGO_CONF", "").strip())
+    if (vault_arg or has_env_conf) and not show_all:
+        try:
+            vcfg = load_vault_config(vault_arg or None)
+        except FileNotFoundError as exc:
+            print(
+                f"ERROR: Configuration file not found: {exc.filename or vault_arg}",
+                file=sys.stderr,
+            )
+            return 1
+        except ConfigError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        rec = _inspect_vault_db_record(vcfg, backend=backend)
+        if use_json:
+            print(json.dumps(rec, indent=2))
+        else:
+            print(_format_db_status_table([rec]))
+        return 1 if rec["status"] == "corrupt" else 0
+
+    cdir = get_conf_dir()
+    vaults = list_vaults(cdir)
+    if not vaults:
+        if use_json:
+            print(json.dumps({"vaults": [], "corrupt_vaults": []}, indent=2))
+        else:
+            print(f"No Pelago vaults configured in {cdir}.")
+        return 0
+
+    records: list[dict[str, Any]] = []
+    for vn in vaults:
+        try:
+            vcfg = load_vault_config(vn, conf_dir=cdir)
+        except (ConfigError, FileNotFoundError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        records.append(_inspect_vault_db_record(vcfg, backend=backend))
+
+    corrupt_vaults = [str(r["vault"]) for r in records if r["status"] == "corrupt"]
+    if use_json:
+        print(json.dumps({"vaults": records, "corrupt_vaults": corrupt_vaults}, indent=2))
+    else:
+        print(_format_db_status_table(records))
+    return 1 if corrupt_vaults else 0
+
+
+def _db_repair_cmd(
+    argv: Sequence[str],
+    *,
+    vault_name: str | None,
+    simulate: bool,
+    json_output: bool,
+    backend: SystemBackend,
+) -> int:
+    vault_arg = vault_name or ""
+    force = False
+    use_sim = simulate or backend.is_simulate
+    use_json = json_output
+
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg in ("-h", "--help"):
+            print("Usage: pelago db repair <vault> [--force] [--simulate] [--json]")
+            return 0
+        if arg in ("-f", "--force"):
+            force = True
+        elif arg in ("--simulate", "--dry-run"):
+            use_sim = True
+        elif arg == "--json":
+            use_json = True
+        elif arg in ("-v", "--vault"):
+            if idx + 1 >= len(argv) or not argv[idx + 1] or argv[idx + 1].startswith("-"):
+                print(f"ERROR: Option '{arg}' requires a vault name.", file=sys.stderr)
+                return 1
+            idx += 1
+            vault_arg = argv[idx]
+        elif arg.startswith("--vault="):
+            vault_arg = arg.split("=", 1)[1]
+            if not vault_arg:
+                print("ERROR: Option '--vault=' requires a vault name.", file=sys.stderr)
+                return 1
+        elif arg.startswith("-"):
+            print(f"ERROR: Unknown option '{arg}' for db repair.", file=sys.stderr)
+            return 1
+        elif not vault_arg:
+            vault_arg = arg
+        else:
+            print(f"ERROR: Unexpected argument '{arg}' for db repair.", file=sys.stderr)
+            return 1
+        idx += 1
+
+    has_env_conf = bool(os.environ.get("PELAGO_CONF", "").strip())
+    if not vault_arg and not has_env_conf:
+        print("ERROR: db repair requires <vault>.", file=sys.stderr)
+        return 1
+
+    try:
+        vcfg = load_vault_config(vault_arg or None)
+    except FileNotFoundError as exc:
+        print(
+            f"ERROR: Configuration file not found: {exc.filename or vault_arg}",
+            file=sys.stderr,
+        )
+        return 1
+    except ConfigError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    next_steps = [
+        f"pelago reconcile {vcfg.name}",
+        f"pelago scrub {vcfg.name} --seed-missing",
+    ]
+
+    if use_sim:
+        health = VaultStateDB.inspect_db_health(vcfg.name)
+        if health.status == "ok" and not force:
+            payload: dict[str, Any] = {
+                "vault": vcfg.name,
+                "db_path": safe_display(health.db_path),
+                "previous_status": health.status,
+                "previous_detail": health.detail,
+                "forced": force,
+                "simulate": True,
+                "action": "skipped_healthy",
+                "repaired": False,
+                "quarantine_path": "",
+                "next_steps": [],
+            }
+            if use_json:
+                print(json.dumps(payload, indent=2))
+            else:
+                print(
+                    f"[SIMULATE] Database for vault '{vcfg.name}' is healthy "
+                    f"({safe_display(health.db_path)}); no repair needed (pass --force to quarantine)."
+                )
+            return 0
+        if health.status == "missing" and not force:
+            payload = {
+                "vault": vcfg.name,
+                "db_path": safe_display(health.db_path),
+                "previous_status": health.status,
+                "previous_detail": health.detail,
+                "forced": force,
+                "simulate": True,
+                "action": "skipped_missing",
+                "repaired": False,
+                "quarantine_path": "",
+                "next_steps": next_steps,
+            }
+            if use_json:
+                print(json.dumps(payload, indent=2))
+            else:
+                print(
+                    f"[SIMULATE] No state database exists for vault '{vcfg.name}' "
+                    f"({safe_display(health.db_path)}); nothing to quarantine."
+                )
+            return 0
+        payload = {
+            "vault": vcfg.name,
+            "db_path": safe_display(health.db_path),
+            "previous_status": health.status,
+            "previous_detail": health.detail,
+            "forced": force,
+            "simulate": True,
+            "action": "would_quarantine",
+            "repaired": False,
+            "quarantine_path": "",
+            "next_steps": next_steps,
+        }
+        if use_json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(
+                f"[SIMULATE] Would quarantine state database for vault '{vcfg.name}' "
+                f"({safe_display(health.db_path)}) and recreate fresh schema v3 DB."
+            )
+            print(
+                f"Next steps: automatic re-baselining on 'pelago reconcile {vcfg.name}' "
+                f"or 'pelago scrub {vcfg.name} --seed-missing'"
+            )
+        return 0
+
+    db_path = get_state_dir() / "vaults" / f"{vcfg.name}.db"
+    if not _require_write_access(db_path, simulate=False, backend=backend):
+        return 1
+
+    priv_mgr = PrivilegeManager(test_mode=backend.is_test_mode)
+    _precreate_vault_lock(vcfg, backend)
+    v_lock = FileLock(vault_lock_path(vcfg.name), exclusive=True, blocking=False)
+    try:
+        with priv_mgr.as_user(vcfg.user, vcfg.group):
+            try:
+                v_lock.acquire()
+            except PermissionError as exc:
+                print(
+                    f"ERROR: Permission denied acquiring lock for vault '{vcfg.name}' "
+                    f"(run with sudo): {exc}",
+                    file=sys.stderr,
+                )
+                return 1
+            except (BlockingIOError, OSError) as exc:
+                if isinstance(exc, BlockingIOError) or exc.errno in (
+                    errno.EAGAIN,
+                    errno.EWOULDBLOCK,
+                ):
+                    print(
+                        f"ERROR: Reconciler lock is currently held for vault '{vcfg.name}'; "
+                        "retry when idle.",
+                        file=sys.stderr,
+                    )
+                    return 1
+                raise
+
+        health = VaultStateDB.inspect_db_health(vcfg.name)
+        if health.status == "ok" and not force:
+            payload = {
+                "vault": vcfg.name,
+                "db_path": safe_display(health.db_path),
+                "previous_status": health.status,
+                "previous_detail": health.detail,
+                "forced": False,
+                "simulate": False,
+                "action": "skipped_healthy",
+                "repaired": False,
+                "quarantine_path": "",
+                "next_steps": [],
+            }
+            if use_json:
+                print(json.dumps(payload, indent=2))
+            else:
+                print(
+                    f"Database for vault '{vcfg.name}' is healthy "
+                    f"(status=ok, schema=v{health.schema_version or '?'}, "
+                    f"path={safe_display(health.db_path)}); no repair needed "
+                    "(pass --force to quarantine and recreate)."
+                )
+            return 0
+
+        if health.status == "missing" and not force:
+            payload = {
+                "vault": vcfg.name,
+                "db_path": safe_display(health.db_path),
+                "previous_status": health.status,
+                "previous_detail": health.detail,
+                "forced": False,
+                "simulate": False,
+                "action": "skipped_missing",
+                "repaired": False,
+                "quarantine_path": "",
+                "next_steps": next_steps,
+            }
+            if use_json:
+                print(json.dumps(payload, indent=2))
+            else:
+                print(
+                    f"No state database exists for vault '{vcfg.name}' "
+                    f"({safe_display(health.db_path)}); nothing to quarantine. "
+                    f"Run 'pelago reconcile {vcfg.name}' or 'pelago scrub {vcfg.name} --seed-missing'."
+                )
+            return 0
+
+        q_path = VaultStateDB.quarantine_corrupt_db(
+            vcfg.name,
+            vault_user=vcfg.user,
+            vault_group=vcfg.group,
+        )
+        if q_path is None and force:
+            with VaultStateDB(
+                vcfg.name,
+                vault_user=vcfg.user or None,
+                auto_import=False,
+            ):
+                pass
+            if os.geteuid() == 0 and (vcfg.user or vcfg.group):
+                resolved = _resolve_vault_uid_gid(vcfg)
+                if resolved is not None:
+                    uid, gid = resolved
+                    for p in (db_path, Path(f"{db_path}-journal")):
+                        if p.exists():
+                            os.chmod(p, 0o644)
+                            os.chown(p, uid, gid)
+
+        q_disp = safe_display(str(q_path)) if q_path is not None else ""
+        payload = {
+            "vault": vcfg.name,
+            "db_path": safe_display(health.db_path),
+            "previous_status": health.status,
+            "previous_detail": health.detail,
+            "forced": force,
+            "simulate": False,
+            "action": "quarantined" if q_path is not None else "initialized",
+            "repaired": True,
+            "quarantine_path": q_disp,
+            "next_steps": next_steps,
+        }
+        if use_json:
+            print(json.dumps(payload, indent=2))
+        else:
+            if q_disp:
+                print(f"[DB-REPAIR] Quarantined state database for vault '{vcfg.name}':")
+                print(f"  Quarantined : {q_disp}")
+            else:
+                print(f"[DB-REPAIR] Initialized fresh state database for vault '{vcfg.name}':")
+            print(f"  Recreated   : {safe_display(health.db_path)} (fresh schema v3)")
+            print("Next steps:")
+            print(
+                f"  - Automatic re-baselining will run on the next 'pelago reconcile {vcfg.name}' pass"
+            )
+            print(f"  - Or seed baselines immediately: pelago scrub {vcfg.name} --seed-missing")
+        return 0
+    except (PermissionError, OSError, sqlite3.DatabaseError) as exc:
+        print(
+            f"ERROR: Failed to repair state database for vault '{vcfg.name}': {exc}",
+            file=sys.stderr,
+        )
+        return 1
+    finally:
+        v_lock.release()
+
+
+def _split_db_subcommand(argv: Sequence[str]) -> tuple[str, list[str]]:
+    raw = list(argv)
+    if not raw:
+        return "status", []
+
+    val_flags = ("-v", "--vault")
+    sub_names = ("status", "repair")
+    idx = 0
+    while idx < len(raw):
+        tok = raw[idx]
+        if tok in val_flags:
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        if tok == "help":
+            rest = raw[:idx] + raw[idx + 1 :]
+            if rest and rest[0] in sub_names:
+                return rest[0], ["--help"]
+            return "help", []
+        if tok in sub_names:
+            return tok, raw[:idx] + raw[idx + 1 :]
+        return tok, raw[:idx] + raw[idx + 1 :]
+
+    if "-h" in raw or "--help" in raw:
+        return "help", []
+    return "status", raw
+
+
+def run_db_cli(
+    argv: Sequence[str],
+    *,
+    vault_name: str | None = None,
+    simulate: bool = False,
+    json_output: bool = False,
+    backend: SystemBackend | None = None,
+) -> int:
+    """CLI entrypoint for `pelago db [status|repair]`."""
+    active_backend = backend if backend is not None else get_backend(simulate=simulate)
+    sub, rest = _split_db_subcommand(argv)
+
+    if sub == "help":
+        _print_db_usage()
+        return 0
+    if sub == "status":
+        return _db_status_cmd(
+            rest,
+            vault_name=vault_name,
+            json_output=json_output,
+            backend=active_backend,
+        )
+    if sub == "repair":
+        return _db_repair_cmd(
+            rest,
+            vault_name=vault_name,
+            simulate=simulate,
+            json_output=json_output,
+            backend=active_backend,
+        )
+
+    print(f"ERROR: Unknown db subcommand '{sub}'.", file=sys.stderr)
+    _print_db_usage()
     return 1
