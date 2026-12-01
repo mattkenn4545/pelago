@@ -51,13 +51,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--dataset",
-        default="tank/bulk/plots",
-        help="ZFS dataset to destroy when empty (default: tank/bulk/plots).",
+        default=None,
+        help="Optional ZFS dataset to destroy when empty (e.g., tank/bulk/plots).",
     )
     parser.add_argument(
         "--pool",
-        default="portable",
-        help="ZFS pool to export when empty (default: portable).",
+        default=None,
+        help="Optional ZFS pool to export when empty (e.g., portable).",
     )
     return parser
 
@@ -216,7 +216,10 @@ def main(argv: list[str] | None = None) -> int:
                     print(exp.stderr.rstrip(), file=sys.stderr)
                 return exp.returncode
 
-    print("Legacy ZFS plot datasets cleanly reclaimed/exported.")
+    if args.dataset or args.pool:
+        print("Legacy ZFS plot datasets cleanly reclaimed/exported.")
+    else:
+        print("Drained Chia plot source cleanup complete.")
     return 0
 
 

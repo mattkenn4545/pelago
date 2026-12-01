@@ -1,4 +1,4 @@
-.TH PELAGO-CHIA-RECLAIM-ZFS 1 "November 2026" "pelago-chia 0.6.0" "User Commands"
+.TH PELAGO-CHIA-RECLAIM-ZFS 1 "November 2026" "pelago-chia 0.8.0" "User Commands"
 .SH NAME
 pelago-chia-reclaim-zfs \- reclaim drained ZFS plot datasets after Pelago migration
 .SH SYNOPSIS
@@ -9,18 +9,19 @@ pelago-chia-reclaim-zfs \- reclaim drained ZFS plot datasets after Pelago migrat
 (default vault: \fIplots\fR), verifies that all configured
 \fBmigration.sources\fR contain zero remaining \fI.plot\fR or \fI.tmp\fR files,
 removes drained directories from Chia harvester \fIconfig.yaml\fR
-(unless BladeBit is actively targeting them), destroys the empty ZFS plot dataset,
-and exports the retired ZFS pool.
+(unless BladeBit is actively targeting them), and optionally destroys an empty
+ZFS plot dataset (\fB\-\-dataset\fR) and/or exports a retired ZFS pool
+(\fB\-\-pool\fR) when specified.
 .SH OPTIONS
 .TP
 .BI "\-v\fR, \fB\-\-vault " vault
 Vault name to inspect (default: \fIplots\fR).
 .TP
 .BI "\-\-dataset " name
-ZFS dataset to destroy when empty (default: \fItank/bulk/plots\fR).
+Optional ZFS dataset to destroy when empty (omitted by default; e.g., \fItank/bulk/plots\fR).
 .TP
 .BI "\-\-pool " name
-ZFS pool to export when empty (default: \fIportable\fR).
+Optional ZFS pool to export when empty (omitted by default; e.g., \fIportable\fR).
 .TP
 .B \-h\fR, \fB\-\-help
 Display help and exit.
