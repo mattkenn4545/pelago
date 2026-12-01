@@ -200,10 +200,7 @@ python3 -m py_compile \
 sh -n \
   "${REPO_ROOT}/debian/pelago.postinst" \
   "${REPO_ROOT}/debian/pelago.postrm" \
-  "${REPO_ROOT}/debian/pelago.prerm" \
-  "${REPO_ROOT}/debian/pelago-chia.preinst" \
-  "${REPO_ROOT}/debian/pelago-chia.postinst" \
-  "${REPO_ROOT}/debian/chia-plot-vault.postrm"
+  "${REPO_ROOT}/debian/pelago.prerm"
 
 tmpdir="$(mktemp -d)"
 trap 'rm -rf "${tmpdir}"' EXIT
@@ -545,7 +542,7 @@ fi
 
 echo "=== 8b. Balancing strategies (equal-used-pct, equal-used, pack) & TOML abstraction ==="
 for preset_f in "${REPO_ROOT}"/share/presets/*.toml; do
-  if grep -Eq '^[[:space:]]*(legacy_mergerfs_options|mergerfs_options)[[:space:]]*=' "${preset_f}"; then
+  if grep -Eq '^[[:space:]]*mergerfs_options[[:space:]]*=' "${preset_f}"; then
     fail "Preset $(basename "${preset_f}") should not expose raw mergerfs options"
   fi
 done
@@ -1474,18 +1471,39 @@ export PELAGO_TEST_BRANCHES="${tmpdir}/p4-nvme/images=RW:${tmpdir}/p4-disks/disk
 cnt_p1="$(find "${tmpdir}/p4-disks"/disk*/images/photo1.jpg -maxdepth 0 -type f | wc -l)"
 [[ "${cnt_p1}" -eq 2 ]] || fail "Expected parallel replica wave to create 2 copies of photo1.jpg, got ${cnt_p1}"
 
-# 3. Verify pelago top & pelago-top render active .pelago-meta transfers, Eff. Free, and incoming .tmp writes
-mkdir -p "${tmpdir}/p4-disks/disk01/plots/.rebalance.test123"
-dd if=/dev/zero of="${tmpdir}/p4-disks/disk01/plots/.rebalance.test123/payload" bs=1 count=100 status=none
-printf 'STAGE-FLUSH\tp4_plots\tlanding\tdisk01\tfile\t200\t1700000000\tlive_plot.plot\n' \
-  > "${tmpdir}/p4-disks/disk01/plots/.rebalance.test123/.pelago-meta"
+# 3. Verify pelago top & pelago-top render active SQLite transfers, Eff. Free, and incoming .tmp writes
+python3 - "${REPO_ROOT}" "${PELAGO_STATE_DIR}" "live_plot.plot" <<'PY'
+import sys, time
+sys.path.insert(0, sys.argv[1])
+from pelago.models import ActiveTransfer, TransferKind
+from pelago.state_db import VaultStateDB
+
+now = time.time()
+with VaultStateDB("p4_plots", state_dir=sys.argv[2]) as db:
+    db.upsert_active_transfer(
+        ActiveTransfer(
+            transfer_id="smoke-stage-flush",
+            kind=TransferKind.STAGE_SYNC,
+            vault="p4_plots",
+            src_label="landing",
+            dst_label="disk01",
+            unit_type="file",
+            rel_path=sys.argv[3],
+            total_bytes=200,
+            bytes_done=100,
+            started_at=now - 5.0,
+            updated_at=now,
+            pid=0,
+        )
+    )
+PY
 dd if=/dev/zero of="${tmpdir}/p4-nvme/plots/incoming.plot.tmp" bs=1 count=120 status=none
 unset PELAGO_TEST_BRANCHES
 top_all="$("${PELAGO}" top --pool p4pool --once)"
 grep -Fq "Eff. Free:" <<< "${top_all}" || fail "Expected Eff. Free in pelago top output, got: ${top_all}"
-grep -Fq "[STAGE-FLUSH]" <<< "${top_all}" || fail "Expected [STAGE-FLUSH] active transfer in pelago top, got: ${top_all}"
+grep -Fq "[STAGE-SYNC]" <<< "${top_all}" || fail "Expected [STAGE-SYNC] active transfer in pelago top, got: ${top_all}"
 grep -Fq "50%" <<< "${top_all}" || fail "Expected 50% progress bar in pelago top, got: ${top_all}"
-grep -Fq "<- STAGE-FLUSH (p4_plots 50%)" <<< "${top_all}" || fail "Expected disk01 activity label in pelago top, got: ${top_all}"
+grep -Fq "<- STAGE-SYNC (p4_plots 50%)" <<< "${top_all}" || fail "Expected disk01 activity label in pelago top, got: ${top_all}"
 grep -Fq "writing: 1 .tmp" <<< "${top_all}" || fail "Expected incoming .tmp writer indicator in pelago top, got: ${top_all}"
 
 top_v="$("${REPO_ROOT}/bin/pelago-top" p4_plots --once)"
@@ -1500,8 +1518,31 @@ grep -Fq "h / H / ?" <<< "${top_help}" || fail "Expected 'h / H / ?' key in pela
 
 # Verify no line wrapping, smart middle-truncation, and top-anchored height limiting
 long_plot="plot-k32-c07-2026-11-19-14-35-49254805353d426c14ab34ddc87e767ee4e001cdad57724c193f7bb5d8553a32.plot"
-printf 'STAGE-FLUSH\tp4_plots\tlanding\tdisk01\tfile\t200\t1700000000\t%s\n' "${long_plot}" \
-  > "${tmpdir}/p4-disks/disk01/plots/.rebalance.test123/.pelago-meta"
+python3 - "${REPO_ROOT}" "${PELAGO_STATE_DIR}" "${long_plot}" <<'PY'
+import sys, time
+sys.path.insert(0, sys.argv[1])
+from pelago.models import ActiveTransfer, TransferKind
+from pelago.state_db import VaultStateDB
+
+now = time.time()
+with VaultStateDB("p4_plots", state_dir=sys.argv[2]) as db:
+    db.upsert_active_transfer(
+        ActiveTransfer(
+            transfer_id="smoke-stage-flush",
+            kind=TransferKind.STAGE_SYNC,
+            vault="p4_plots",
+            src_label="landing",
+            dst_label="disk01",
+            unit_type="file",
+            rel_path=sys.argv[3],
+            total_bytes=200,
+            bytes_done=100,
+            started_at=now - 5.0,
+            updated_at=now,
+            pid=0,
+        )
+    )
+PY
 mkdir -p "${PELAGO_STATE_DIR}/log"
 : > "${PELAGO_STATE_DIR}/log/p4_plots.log"
 for log_i in 1 2 3 4 5 6 7 8; do
@@ -1515,7 +1556,7 @@ fit_lines="$(wc -l <<< "${top_fit}")"
 (( max_fit_len <= 120 )) || fail "Expected max line width <= 120, got ${max_fit_len}: ${top_fit}"
 (( fit_lines <= 26 )) || fail "Expected total lines <= 26, got ${fit_lines}"
 head -n 1 <<< "${top_fit}" | grep -Fq "Live Monitor" || fail "Expected row 1 anchored to Live Monitor title"
-grep -Eq '\[STAGE-FLUSH\].*plot-k32-c07-.*\.\.\..*\.plot' <<< "${top_fit}" || fail "Expected middle-truncated plot name in transfer row, got: ${top_fit}"
+grep -Eq '\[STAGE-SYNC\].*plot-k32-c07-.*\.\.\..*\.plot' <<< "${top_fit}" || fail "Expected middle-truncated plot name in transfer row, got: ${top_fit}"
 grep -Eq '\[STAGE-FLUSH\] Moving.*plot-k32-.*\.\.\..*\.plot \(77\.96 GiB\) -> disk01' <<< "${top_fit}" || fail "Expected middle-truncated log line preserving destination, got: ${top_fit}"
 
 # Dynamic log height budget: 21 rows -> 1 log line; 19 rows -> logs omitted cleanly; 10 rows -> body clipped with overflow line
@@ -1540,7 +1581,14 @@ max_72_len="$(awk '{ if (length > m) m = length } END { print m + 0 }' <<< "${to
 (( max_72_len <= 72 )) || fail "Expected every line clipped <= 72 cols at PELAGO_TOP_COLS=72, got ${max_72_len}: ${top_72}"
 rm -f "${PELAGO_STATE_DIR}/log/p4_plots.log"
 
-rm -rf "${tmpdir}/p4-disks/disk01/plots/.rebalance.test123"
+python3 - "${REPO_ROOT}" "${PELAGO_STATE_DIR}" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from pelago.state_db import VaultStateDB
+
+with VaultStateDB("p4_plots", state_dir=sys.argv[2]) as db:
+    db.delete_active_transfer("smoke-stage-flush")
+PY
 top_idle="$("${REPO_ROOT}/bin/pelago-top" p4_plots --once)"
 grep -Fq "(no active reconciler transfers in flight)" <<< "${top_idle}" || fail "Expected idle transfer notice when no workers active, got: ${top_idle}"
 
@@ -1980,17 +2028,45 @@ grep "${tmpdir}/tm-usb/images" <<< "${st_stale}" | grep -Fq "STALE" || fail "Exp
 mv -f "${tmpdir}/tm-usb.sentinel.bak" "${tmpdir}/tm-usb/.pelago-mirror-id"
 
 # pelago-top rendering of pool Mirror row, vault mirror summary badge, and active MIRROR-SYNC row
-mkdir -p "${tmpdir}/tm-usb/images/.rebalance.top-test"
-printf 'MIRROR-SYNC\ttm_img\tdisk01\tmirror:images\tfile\t1000\t300000\tactive.jpg\n' \
-  > "${tmpdir}/tm-usb/images/.rebalance.top-test/.pelago-meta"
-dd if=/dev/zero of="${tmpdir}/tm-usb/images/.rebalance.top-test/payload" bs=1 count=500 status=none
+python3 - "${REPO_ROOT}" "${PELAGO_STATE_DIR}" <<'PY'
+import sys, time
+sys.path.insert(0, sys.argv[1])
+from pelago.models import ActiveTransfer, TransferKind
+from pelago.state_db import VaultStateDB
+
+now = time.time()
+with VaultStateDB("tm_img", state_dir=sys.argv[2]) as db:
+    db.upsert_active_transfer(
+        ActiveTransfer(
+            transfer_id="smoke-mirror-sync",
+            kind=TransferKind.MIRROR,
+            vault="tm_img",
+            src_label="disk01",
+            dst_label="mirror:images",
+            unit_type="file",
+            rel_path="active.jpg",
+            total_bytes=1000,
+            bytes_done=500,
+            started_at=now - 5.0,
+            updated_at=now,
+            pid=0,
+        )
+    )
+PY
 top_tm="$(PELAGO_TOP_ROWS=40 PELAGO_TOP_COLS=140 "${REPO_ROOT}/bin/pelago-top" --once --pool st_tm_pool)"
 grep -Fq "Mirror   ${tmpdir}/tm-usb" <<< "${top_tm}" || fail "Expected Mirror row in pelago-top pool section, got: ${top_tm}"
 grep -Fq "mirrors: 1 ON" <<< "${top_tm}" || fail "Expected 'mirrors: 1 ON' in pelago-top vault row, got: ${top_tm}"
 grep -Fq "[MIRROR-SYNC]" <<< "${top_tm}" || fail "Expected [MIRROR-SYNC] row in pelago-top, got: ${top_tm}"
 grep -Fq "mirror:images" <<< "${top_tm}" || fail "Expected mirror:images destination in pelago-top, got: ${top_tm}"
 grep -Fq "active.jpg" <<< "${top_tm}" || fail "Expected active.jpg in pelago-top, got: ${top_tm}"
-rm -rf "${tmpdir}/tm-usb/images/.rebalance.top-test"
+python3 - "${REPO_ROOT}" "${PELAGO_STATE_DIR}" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from pelago.state_db import VaultStateDB
+
+with VaultStateDB("tm_img", state_dir=sys.argv[2]) as db:
+    db.delete_active_transfer("smoke-mirror-sync")
+PY
 
 "${PELAGO}" pool mirror-remove st_tm_pool "${tmpdir}/tm-usb" >/dev/null
 if grep -Fq '[[mirrors]]' "${PELAGO_POOL_DIR}/st_tm_pool.toml"; then
@@ -2500,55 +2576,15 @@ assert_not_exists "${wq_bf_st}/sub/recent1.mkv"
 
 unset PELAGO_TEST_MODE PELAGO_TEST_AUTO_BRANCHES PELAGO_TEST_BRANCHES PELAGO_TEST_NOW PELAGO_TEST_MIRROR_FSTYPE PELAGO_TEST_MIRROR_MOUNT PELAGO_HOLD_POOL_LOCK
 
-echo "=== 8r. 1.0.0 migration, pool reconcile priority, incremental mirror inode sync, F_SETLEASE, adversarial names & --json ==="
+echo "=== 8r. Config reserved stub, pool reconcile priority, incremental mirror inode sync, F_SETLEASE, adversarial names & --json ==="
 r8_root="${tmpdir}/r8"
 mkdir -p "${r8_root}"
 
-# 1. Legacy .conf -> .toml migration (`pelago config migrate`) + validation
-mkdir -p "${r8_root}/mig_disks"/{disk01,disk02}/migmedia "${r8_root}/mig_ro"
-cat > "${PELAGO_POOL_DIR}/r8_migpool.conf" <<EOF
-POOL_NAME="r8_migpool"
-DISK_MOUNT_BASE="${r8_root}/mig_disks"
-DISK_LABEL_PREFIX="r8m-"
-VAULT_DISKS=(
-  "01:/dev/disk/by-id/ata-R8M1"
-  "02:/dev/disk/by-id/ata-R8M2"
-)
-EOF
-cat > "${PELAGO_CONF_DIR}/r8_migvault.conf" <<EOF
-VAULT_NAME="r8_migvault"
-DISK_POOL="r8_migpool"
-VAULT_MOUNT="${r8_root}/mnt/mig"
-BRANCH_SUBDIR="migmedia"
-BALANCE_STRATEGY="equal-used-pct"
-COLOCATE_DEPTH=1
-COLOCATE_RULES=("albums:2")
-EXTRA_RO_BRANCHES=("${r8_root}/mig_ro")
-EOF
-
-mig_dry_json="$("${PELAGO}" config migrate --all --dry-run --json)"
-python3 -m json.tool <<< "${mig_dry_json}" >/dev/null || fail "Invalid JSON from config migrate --dry-run --json"
-assert_exists "${PELAGO_POOL_DIR}/r8_migpool.conf"
-assert_exists "${PELAGO_CONF_DIR}/r8_migvault.conf"
-assert_not_exists "${PELAGO_POOL_DIR}/r8_migpool.toml"
-assert_not_exists "${PELAGO_CONF_DIR}/r8_migvault.toml"
-
-"${PELAGO}" config migrate "${PELAGO_POOL_DIR}/r8_migpool.conf" "${PELAGO_CONF_DIR}/r8_migvault.conf" >/dev/null
-assert_exists "${PELAGO_POOL_DIR}/r8_migpool.toml"
-assert_exists "${PELAGO_POOL_DIR}/r8_migpool.conf.bak"
-assert_exists "${PELAGO_CONF_DIR}/r8_migvault.toml"
-assert_exists "${PELAGO_CONF_DIR}/r8_migvault.conf.bak"
-assert_not_exists "${PELAGO_POOL_DIR}/r8_migpool.conf"
-assert_not_exists "${PELAGO_CONF_DIR}/r8_migvault.conf"
-
-r8_mig_st="$("${PELAGO}" status r8_migvault)"
-grep -Fq "Disk Pool  : r8_migpool" <<< "${r8_mig_st}" || fail "Migrated vault missing Disk Pool: ${r8_mig_st}"
-grep -Fq "Strategy   : equal-used-pct" <<< "${r8_mig_st}" || fail "Migrated vault missing Strategy: ${r8_mig_st}"
-grep -Fq "rules: albums:2" <<< "${r8_mig_st}" || fail "Migrated vault missing colocate rule albums:2: ${r8_mig_st}"
-grep -Fq "Seed Paths : ${r8_root}/mig_ro" <<< "${r8_mig_st}" || fail "Migrated vault missing seed path: ${r8_mig_st}"
-"${PELAGO}" status r8_migvault --json | python3 -m json.tool >/dev/null || fail "Migrated vault status --json invalid"
-rm -f "${PELAGO_CONF_DIR}/r8_migvault.toml" "${PELAGO_CONF_DIR}/r8_migvault.conf.bak" \
-      "${PELAGO_POOL_DIR}/r8_migpool.toml" "${PELAGO_POOL_DIR}/r8_migpool.conf.bak"
+# 1. Reserved `pelago config` subcommand guard
+"${PELAGO}" config --help >/dev/null || fail "Expected pelago config --help to exit 0"
+if "${PELAGO}" config bogus >/dev/null 2>&1; then
+  fail "Expected unknown pelago config subcommand to exit non-zero"
+fi
 
 # 2 & 3 & 5. `pelago pool reconcile` priority ordering + `sync_dir_incremental` + adversarial filenames
 mkdir -p "${r8_root}/disks"/{disk01,disk02}/{high,low,docs} \
@@ -2788,7 +2824,7 @@ PY
 
 unset PELAGO_TEST_MODE
 
-echo "=== 8s. Pelago 1.1.0 replica consistency, 17:17:45 reproducer, 3-way fast-forward, conflicts lifecycle & scrub ==="
+echo "=== 8s. Replica consistency, 17:17:45 reproducer, 3-way fast-forward, conflicts lifecycle & scrub ==="
 s8_root="${tmpdir}/s8"
 s8_d1="${s8_root}/disks/disk01/images"
 s8_d2="${s8_root}/disks/disk02/images"
@@ -3037,7 +3073,7 @@ scrub_clean_rc=0
 
 unset PELAGO_TEST_MODE PELAGO_TEST_AUTO_BRANCHES
 
-echo "=== 8t. Pelago 1.2.0 dir_cache rolling walk, auto-integrity baselining/verification, DB corruption isolation & pelago db repair ==="
+echo "=== 8t. dir_cache rolling walk, auto-integrity baselining/verification, DB corruption isolation & pelago db repair ==="
 s8t_root="${tmpdir}/s8t"
 s8t_d1_img="${s8t_root}/disks/disk01/images"
 s8t_d2_img="${s8t_root}/disks/disk02/images"
@@ -3556,7 +3592,7 @@ assert qp.is_file() and ".db.corrupt." in qp.name, d
 assert list(vdir.glob("s8t_img.db.corrupt.*")), "Expected quarantined corrupt DB file on disk"
 PY
 
-"${PELAGO}" db status s8t_img --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["status"]=="ok" and d["schema_version"]=="3", d'
+"${PELAGO}" db status s8t_img --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["status"]=="ok" and d["schema_version"]=="1", d'
 "${PELAGO}" db status --all --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["corrupt_vaults"]==[], d'
 
 PELAGO_TEST_NOW="$((S8T_T0 + 610))" "${PELAGO}" reconcile s8t_img >/dev/null

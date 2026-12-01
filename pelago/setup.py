@@ -72,7 +72,7 @@ def systemd_unit_dir() -> Path:
 
 
 def resolve_part1_path(disk_path: str) -> str:
-    """Resolve the first GPT partition device path matching 0.5.5 rules."""
+    """Resolve the first GPT partition device path for a block device."""
     if disk_path.startswith("/dev/disk/"):
         return f"{disk_path}-part1"
     if disk_path and disk_path[-1].isdigit():

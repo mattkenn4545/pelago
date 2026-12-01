@@ -51,7 +51,6 @@ DEFAULT_SYNC_EXCLUDES: frozenset[str] = frozenset(
         CONFLICT_DIR_NAME,
         ".pelago-mirror-id",
         ".pelago-test-df",
-        ".pelago-meta",
         ".scratch",
         ".temp",
         "lost+found",

@@ -1,4 +1,4 @@
-.TH PELAGO 1 "November 2026" "pelago 0.9.0" "User Commands"
+.TH PELAGO 1 "December 2026" "pelago 1.0.0" "User Commands"
 .SH NAME
 pelago \- multi-vault JBOD union manager and split-level free-space equalizer
 .SH SYNOPSIS
@@ -135,7 +135,7 @@ Inspect and recover per-vault SQLite state databases under
 .RS
 .TP
 .B status \fR[\fIvault\fR | \fB\-\-all\fR] [\fB\-\-json\fR]
-Run read-only \fBPRAGMA quick_check(1)\fR and inspect schema version (\fB3\fR),
+Run read-only \fBPRAGMA quick_check(1)\fR and inspect schema version (\fB1\fR),
 \fBjournal_mode\fR (\fBTRUNCATE\fR), \fBsync_mode\fR (\fBFULL\fR), database size,
 row counts (\fBreplica_manifest\fR, \fBdir_cache\fR, \fBreplica_conflicts\fR),
 and integrity baselining/deadline/budget health (\fB[DB\-ERROR]\fR,
@@ -146,7 +146,7 @@ targeted or any \fB\-\-all\fR database is corrupt.
 Acquire the vault lock, verify database health (requiring detected corruption
 unless \fB\-\-force\fR is specified), atomically quarantine corrupt
 \fI<vault>.db*\fR files to \fI<vault>.db.corrupt.<timestamp>\fR, and recreate a
-clean schema v3 database (re-baselined automatically on subsequent passes or via
+clean schema v1 database (re-baselined automatically on subsequent passes or via
 \fBpelago scrub \fIvault\fB \-\-seed\-missing\fR).
 .RE
 .TP
@@ -188,8 +188,8 @@ Manually evict warm staging files after re\-verifying SQLite catalog signatures,
 .B pool \fIsubcommand\fR [\fIargs\fR]
 Manage shared physical backing-drive pools in \fI/etc/pelago/pools.d/<pool>.toml\fR (\fBstatus\fR, \fBinit\fR [\fB\-\-filesystem\fR \fIext4\fR|\fIxfs\fR] [\fB\-\-mkfs\-args\fR \fIargs\fR], \fBsetup\fR, \fBhot\-add\fR, \fBhot\-remove\fR, \fBcordon\fR, \fBuncordon\fR, \fBdrain\fR, \fBremove\-disk\fR, \fBreconcile\fR, \fBstage\-add\fR, \fBstage\-remove\fR, \fBmirror\-add\fR, \fBmirror\-remove\fR, \fBimport\fR). Unmanaged pre-mounted POSIX drives can also be attached via \fB[[disks]]\fR with \fBmanaged = false\fR (and optional \fBmount_path\fR). \fBpelago pool reconcile\fR [\fB\-\-plan\fR] [\fB\-\-full\-scan\fR] [\fB\-\-force\-prune\fR] [\fB\-\-json\fR] executes one priority-ordered pass across all member vaults using a single shared \fBPoolSnapshot\fR and pool lock (isolating per-vault SQLite \fB[DB\-ERROR]\fR failures so healthy vaults still reconcile, and running autonomous \fB[integrity]\fR passes after releasing the pool lock). Pool\-wide staging (\fB[[staging]]\fR) applies by default to \fBreplication <= 1\fR vaults (\fBuse_pool_staging = "auto"\fR) and is opt\-in for \fBreplication > 1\fR vaults. Pool\-wide mirrors (\fB[[mirrors]]\fR) apply by default to \fBreplication >= 1\fR vaults (\fBuse_pool_mirror = "auto"\fR) and sync each vault into \fI<path>/<branch_subdir>\fR. \fBpelago pool status\fR surfaces \fB[DB\-ERROR]\fR, \fB[INTEGRITY\-OVERDUE]\fR, \fB[INTEGRITY\-BUDGET]\fR, and aggregate \fB[CONFLICTS]\fR (\fBopen_conflicts\fR) across member vaults.
 .TP
-.B config migrate \fR[\fB\-\-all\fR | \fIpath\fR...] [\fB\-\-dry\-run\fR] [\fB\-\-quiet\fR] [\fB\-\-overwrite\fR] [\fB\-\-json\fR]
-Inertly convert legacy 0.5.x Bash \fI.conf\fR pool and vault configurations into \fI.toml\fR files without executing shell code, retaining originals as \fI*.conf.bak\fR.
+.B config \fR[\fB\-\-help\fR]
+Reserved namespace for future configuration utilities (no subcommands are currently defined).
 .SH GLOBAL OPTIONS
 .TP
 .BR \-\-simulate ", " \-\-dry\-run
@@ -200,17 +200,17 @@ applicable.
 .B \-\-json
 Emit structured JSON output on supported commands (\fBstatus\fR, \fBpool status\fR,
 \fBpool reconcile\fR, \fBrebalance \-\-plan\fR, \fBconflicts\fR, \fBscrub\fR,
-\fBdb status\fR, \fBdb repair\fR, \fBmigrate\fR, \fBpresets\fR, \fBconfig migrate\fR,
+\fBdb status\fR, \fBdb repair\fR, \fBmigrate\fR, \fBpresets\fR,
 and \fBtop\fR).
 .SH REPLICA CONSISTENCY AND CONFLICT HANDLING
 For \fBreplication > 1\fR vaults (and single-copy \fBreplication == 1\fR vaults
 with \fB[integrity]\fR active), \fBpelago\fR tracks the last-synced and verified
 state of files and symlinks in the SQLite \fBreplica_manifest\fR table
-(schema version 3) and reconciles each entry individually:
+(schema version 1) and reconciles each entry individually:
 .TP
 .B 3-way reconciliation
 Fast metadata comparison (\fIsize_bytes\fR, \fImtime_ns\fR) avoids hashing
-unchanged replicas during periodic passes and bootstraps existing \fI0.6.0\fR
+unchanged replicas during periodic passes and bootstraps existing
 vaults cleanly. When metadata differs across branches, \fBpelago\fR computes
 BLAKE2b digests on divergent entries: identical digests converge \fImtime_ns\fR
 with zero conflict, single-sided edits fast-forward cleanly against
@@ -335,7 +335,7 @@ Shared physical drive pool TOML configuration files.
 Built-in and auxiliary workload TOML presets.
 .TP
 .I /var/lib/pelago/vaults/*.db\fR, \fI/var/lib/pelago/pools/*.db
-SQLite state databases (\fBPRAGMA journal_mode = TRUNCATE\fR, \fBPRAGMA synchronous = FULL\fR; schema v3 on vaults: \fBreplica_manifest\fR with \fBverified_at\fR, \fBreplica_conflicts\fR, \fBdir_cache\fR, \fBstaging_catalog\fR, \fBmirror_state\fR, \fBlog_silence\fR, \fBactive_transfers\fR, \fBdb_meta\fR; \fBreap_events\fR on pools).
+SQLite state databases (\fBPRAGMA journal_mode = TRUNCATE\fR, \fBPRAGMA synchronous = FULL\fR; schema v1 on vaults: \fBreplica_manifest\fR with \fBverified_at\fR, \fBreplica_conflicts\fR, \fBdir_cache\fR, \fBstaging_catalog\fR, \fBmirror_state\fR, \fBlog_silence\fR, \fBactive_transfers\fR, \fBdb_meta\fR; \fBreap_events\fR on pools).
 .TP
 .I /var/log/pelago/*.log
 Per-vault reconciler and migration logs.

@@ -146,7 +146,7 @@ def validate_name(name: str) -> None:
 
 
 def parse_size(raw: str | int) -> int:
-    """Parse a 0.5.5-compatible binary byte size string or non-negative integer."""
+    """Parse a binary byte size string or non-negative integer."""
     if isinstance(raw, bool) or not isinstance(raw, (str, int)):
         raise TypeError(f"Invalid size {raw!r}: expected str or int")
     if isinstance(raw, int):
@@ -164,7 +164,7 @@ def parse_size(raw: str | int) -> int:
 
 
 def format_bytes(n: int) -> str:
-    """Format byte count using 0.5.5 pelago_format_bytes rules (GiB or MiB)."""
+    """Format byte count using Pelago rules (GiB or MiB)."""
     abs_n = abs(n)
     if abs_n >= GIB:
         return f"{n / GIB:.2f} GiB"
@@ -172,7 +172,7 @@ def format_bytes(n: int) -> str:
 
 
 def format_human_bytes(n: int) -> str:
-    """Format byte count using 0.5.5 pelago_format_human_bytes rules (TiB..B)."""
+    """Format byte count using Pelago human-readable rules (TiB..B)."""
     abs_n = abs(n)
     if abs_n >= TIB:
         return f"{n / TIB:.2f} TiB"
@@ -186,7 +186,7 @@ def format_human_bytes(n: int) -> str:
 
 
 def parse_duration(raw: str | int) -> int:
-    """Parse a 0.5.5-compatible duration string (s/m/h/d) or integer into seconds."""
+    """Parse a duration string (s/m/h/d) or integer into seconds."""
     if isinstance(raw, bool) or not isinstance(raw, (str, int)):
         raise TypeError(f"Invalid duration {raw!r}: expected str or int")
     if isinstance(raw, int):
@@ -204,7 +204,7 @@ def parse_duration(raw: str | int) -> int:
 
 
 def format_duration(seconds: int) -> str:
-    """Format a duration in seconds using 0.5.5 pelago_format_duration rules."""
+    """Format a duration in seconds as compact s/m/h/d strings."""
     sec = max(0, int(seconds))
     if sec < 60:
         return f"{sec}s"
@@ -364,7 +364,6 @@ class StorageConfig:
     min_free_bytes: int | None = None
     replication: int = 1
     extra_mount_options: str = ""
-    legacy_mergerfs_options: str = ""
 
 
 @dataclass(frozen=True, slots=True)

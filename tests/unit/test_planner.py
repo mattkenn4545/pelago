@@ -689,7 +689,7 @@ class TestSpindleScheduler(unittest.TestCase):
 
 
 class TestReplicaAndNeverClobberPlanner(unittest.TestCase):
-    """Test 1.1.0 replica visibility for excluded dirs and never-overwrite destination checks."""
+    """Test replica visibility for excluded dirs and never-overwrite destination checks."""
 
     def test_analyze_replicas_includes_excluded_dir_units_for_replication_gt_1(self) -> None:
         v_rep2 = _make_vault("images", replication=2, min_free_bytes=100, threshold_bytes=50)

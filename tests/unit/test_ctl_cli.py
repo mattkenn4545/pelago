@@ -497,16 +497,11 @@ class CtlCommandsTests(unittest.TestCase):
                 "replication = 1\n",
                 encoding="utf-8",
             )
-            (share_presets / "legacy.conf").write_text(
-                'BALANCE_STRATEGY="equal-used"\nREPLICATION="2"\nCACHE_FILES="full"\n',
-                encoding="utf-8",
-            )
             with mock.patch.dict(os.environ, env, clear=False):
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
                     self.assertEqual(run_init_cli(["--list-presets"]), 0)
                 self.assertIn("fastmedia", out.getvalue())
-                self.assertIn("legacy", out.getvalue())
 
                 save_pool_config(
                     PoolConfig(
@@ -522,12 +517,6 @@ class CtlCommandsTests(unittest.TestCase):
                 v1 = load_vault_config("media")
                 self.assertEqual(v1.pool, "pool0")
                 self.assertEqual(v1.storage.balance_strategy, BalanceStrategy.EQUAL_FREE)
-
-                rc2 = run_init_cli(["legacyv", "--preset", "legacy", "--mount", "/mnt/legacyv"])
-                self.assertEqual(rc2, 0)
-                v2 = load_vault_config("legacyv")
-                self.assertEqual(v2.storage.balance_strategy, BalanceStrategy.EQUAL_USED)
-                self.assertEqual(v2.storage.replication, 2)
 
                 # Missing --preset value fails with "requires"
                 err = io.StringIO()
@@ -807,6 +796,7 @@ class CtlCommandsTests(unittest.TestCase):
         with contextlib.redirect_stderr(err):
             self.assertEqual(run_config_cli(["migrate"]), 1)
         self.assertIn("Unknown config subcommand", err.getvalue())
+
     def test_stage_evict_excludes_drained_with_multi_segment_branch_subdir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             env = _setup_env(tmp)
@@ -1858,7 +1848,7 @@ class DbCliAndIntegrityStatusTests(unittest.TestCase):
                 _pcfg, _media, _backup, _scratch, br1, _br2 = self._build_pool_and_vaults(root, env)
                 backend = TestBackend()
 
-                # Populate media DB with schema v3 manifest, dir_cache, conflict, and pacing alerts
+                # Populate media DB with schema v1 manifest, dir_cache, conflict, and pacing alerts
                 with VaultStateDB("media") as vdb:
                     vdb.upsert_replica_manifest_batch(
                         [
@@ -1920,7 +1910,7 @@ class DbCliAndIntegrityStatusTests(unittest.TestCase):
                     self.assertEqual(run_db_cli(["status", "media", "--json"], backend=backend), 0)
                 st_m = json.loads(out_json.getvalue())
                 self.assertEqual(st_m["status"], "ok")
-                self.assertEqual(st_m["schema_version"], "3")
+                self.assertEqual(st_m["schema_version"], "1")
                 self.assertIn(st_m["journal_mode"], ("DELETE", "TRUNCATE"))
                 self.assertEqual(st_m["sync_mode"], "FULL")
                 self.assertGreater(st_m["size_bytes"], 0)
@@ -2010,7 +2000,7 @@ class DbCliAndIntegrityStatusTests(unittest.TestCase):
                 finally:
                     held_lock.release()
 
-                # Real repair quarantines corrupt DB and recreates schema v3 DB
+                # Real repair quarantines corrupt DB and recreates schema v1 DB
                 out_rep = io.StringIO()
                 with contextlib.redirect_stdout(out_rep):
                     self.assertEqual(run_db_cli(["repair", "media"], backend=backend), 0)
@@ -2453,7 +2443,7 @@ class OptionAAndXfsTests(unittest.TestCase):
 
                 # Also verify reconcile._finalize_removing_disk leaves unmanaged mount untouched
                 from pelago.models import PoolSnapshot
-                from pelago.reconcile import _VaultLogger, _finalize_removing_disk
+                from pelago.reconcile import _finalize_removing_disk, _VaultLogger
 
                 mix_rem = replace(
                     mix_p,

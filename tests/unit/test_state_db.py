@@ -16,7 +16,6 @@ from unittest.mock import patch
 from pelago.models import (
     ActiveTransfer,
     DirCacheEntry,
-    IntegrityHealthSummary,
     ReapEvent,
     ReplicaConflict,
     ReplicaManifestEntry,
@@ -28,7 +27,6 @@ from pelago.state_db import (
     MirrorStateRecord,
     PoolStateDB,
     VaultStateDB,
-    catalog_entry_matches,
     decode_fs_text,
     encode_fs_text,
     list_staged_relpaths_across_pool,
@@ -72,7 +70,7 @@ class TestSQLiteModePermissionsAndReadonly(unittest.TestCase):
                 with self.assertRaises(sqlite3.OperationalError):
                     ro_miss.delete_catalog_entry("/mnt/s", "a")
 
-            with VaultStateDB("media", state_dir=state_dir, auto_import=False) as db:
+            with VaultStateDB("media", state_dir=state_dir) as db:
                 self.assertTrue(db.exists)
                 self.assertEqual(db.journal_mode, "TRUNCATE")
                 self.assertEqual(stat.S_IMODE(db.db_path.stat().st_mode), 0o644)
@@ -128,7 +126,7 @@ class TestVaultStateOperations(unittest.TestCase):
             stage_root = "/mnt/nvme/chia"
             bad_rel = os.fsdecode(b"plots/\xff\x81plot-k32.plot")
 
-            with VaultStateDB("chia", state_dir=state_dir, auto_import=False) as db:
+            with VaultStateDB("chia", state_dir=state_dir) as db:
                 db.upsert_catalog_entries(
                     [
                         CatalogEntry(
@@ -209,14 +207,14 @@ class TestVaultStateOperations(unittest.TestCase):
     def test_cross_vault_pool_staging_queries(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             state_dir = Path(td) / "state"
-            with VaultStateDB("movies", state_dir=state_dir, auto_import=False) as db1:
+            with VaultStateDB("movies", state_dir=state_dir) as db1:
                 db1.upsert_catalog_entry(
                     CatalogEntry("/mnt/nvme/movies", "a.mkv", 10, 100, disks_csv="d01")
                 )
                 db1.upsert_catalog_entry(
                     CatalogEntry("/mnt/nvme2/movies", "other.mkv", 10, 100, disks_csv="d01")
                 )
-            with VaultStateDB("tv", state_dir=state_dir, auto_import=False) as db2:
+            with VaultStateDB("tv", state_dir=state_dir) as db2:
                 db2.upsert_catalog_entry(
                     CatalogEntry("/mnt/nvme/tv", "b.mkv", 20, 200, disks_csv="d02")
                 )
@@ -240,7 +238,7 @@ class TestVaultStateOperations(unittest.TestCase):
     def test_mirror_log_silence_active_transfers_and_thread_safety(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             state_dir = Path(td) / "state"
-            with VaultStateDB("v1", state_dir=state_dir, auto_import=False) as db:
+            with VaultStateDB("v1", state_dir=state_dir) as db:
                 # Mirror state
                 db.set_mirror_state(MirrorStateRecord("/mnt/m1", status="ok", copied_units=5))
                 self.assertEqual(db.get_mirror_state("/mnt/m1").copied_units, 5)  # type: ignore[union-attr]
@@ -322,34 +320,31 @@ class TestVaultStateOperations(unittest.TestCase):
                 self.assertEqual(len(db.get_active_transfers()), 6)
 
 
-class TestPoolStateAndLegacyImporter(unittest.TestCase):
-    def test_pool_state_db_crud_and_legacy_reap_import(self) -> None:
+class TestPoolStateDB(unittest.TestCase):
+    def test_pool_state_db_crud_and_readonly(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             state_dir = tmp / "state"
-            legacy_dir = tmp / "legacy"
-            legacy_dir.mkdir()
-            reap_log = legacy_dir / "pool-main-reap.log"
-            bad_rel = os.fsdecode(b"movies/\xfelegacy.mkv")
-            reap_log.write_text(
-                f"2026-01-15 12:30:00\tchia\tmovies\td01\tfile\t{bad_rel}\t1048576\n"
-                "1768480210.5\tchia\ttv\td02\tunit\tshows/s01\t2097152\n",
-                encoding="utf-8",
-                errors="surrogateescape",
-            )
+            bad_rel = os.fsdecode(b"movies/\xfepath.mkv")
 
-            with PoolStateDB("main", state_dir=state_dir, legacy_dir=legacy_dir) as pdb:
+            with PoolStateDB("main", state_dir=state_dir) as pdb:
                 self.assertEqual(pdb.journal_mode, "TRUNCATE")
+                self.assertEqual(pdb.sync_mode, "FULL")
+                self.assertEqual(pdb.schema_version, "1")
                 self.assertEqual(stat.S_IMODE(pdb.db_path.stat().st_mode), 0o644)
-                self.assertTrue(pdb.is_legacy_imported())
-                self.assertEqual(pdb.count_reap_events(), 2)
-                self.assertEqual(pdb.total_reaped_bytes(), 1048576 + 2097152)
 
-                # Idempotent re-import does not duplicate events
-                again = pdb.import_legacy(legacy_dir=legacy_dir)
-                self.assertFalse(again.performed)
-                self.assertEqual(pdb.count_reap_events(), 2)
-
+                pdb.record_reap(
+                    ReapEvent(
+                        timestamp=1_900_000_000.0,
+                        pool_name="main",
+                        src_vault="chia",
+                        target_vault="movies",
+                        disk="d01",
+                        unit_type="file",
+                        rel_path=bad_rel,
+                        size_bytes=1048576,
+                    )
+                )
                 pdb.record_reap(
                     ReapEvent(
                         timestamp=2_000_000_000.0,
@@ -362,294 +357,31 @@ class TestPoolStateAndLegacyImporter(unittest.TestCase):
                         size_bytes=512,
                     )
                 )
+                self.assertEqual(pdb.count_reap_events(), 2)
+                self.assertEqual(pdb.total_reaped_bytes(), 1048576 + 512)
                 d01_events = pdb.list_reap_events(disk="d01")
                 self.assertEqual(len(d01_events), 2)
-                self.assertEqual(os.fsencode(d01_events[0].rel_path), b"movies/\xfelegacy.mkv")
+                self.assertEqual(os.fsencode(d01_events[0].rel_path), b"movies/\xfepath.mkv")
                 self.assertEqual(d01_events[1].rel_path, "new.mkv")
                 self.assertEqual(pdb.last_reap_event().rel_path, "new.mkv")  # type: ignore[union-attr]
 
             with PoolStateDB("main", state_dir=state_dir, readonly=True) as ro_pdb:
-                self.assertEqual(ro_pdb.total_reaped_bytes(), 1048576 + 2097152 + 512)
+                self.assertEqual(ro_pdb.total_reaped_bytes(), 1048576 + 512)
                 self.assertEqual(len(ro_pdb.list_reap_events(limit=1)), 1)
                 with self.assertRaises(sqlite3.OperationalError):
                     ro_pdb.record_reap(
                         ReapEvent(1.0, "main", "a", "b", "d01", "file", "x", 1)
                     )
 
-    def test_vault_legacy_importer_catalog_sec_only_state_and_log(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            state_dir = tmp / "state"
-            legacy_root = tmp / "legacy" / "media"
-            (legacy_root / "staging").mkdir(parents=True)
-            (legacy_root / "mirrors").mkdir(parents=True)
 
-            (legacy_root / "staging" / "nvme.catalog").write_text(
-                "# pelago-stage-catalog v1 dir=/mnt/nvme/media\n"
-                "movies/film.mkv\t500000\t1700000000\td01,d02\t1700000050\twrite\n",
-                encoding="utf-8",
-            )
-            (legacy_root / "mirrors" / "m1.state").write_text(
-                "ok\t1700000100\t1700000110\t12\t99999\t1\t0\t0\t\t/mnt/backup/media\n",
-                encoding="utf-8",
-            )
-            (legacy_root / "reconcile-log.state").write_text(
-                "sig_abc\treconcile\t1700000200\t1\t7\n",
-                encoding="utf-8",
-            )
-            (legacy_root / "reconcile-busy.state").write_text(
-                "sig_busy\tbusy\t1700000300\t0\t2\n",
-                encoding="utf-8",
-            )
-            (legacy_root / "rebalance.log").write_text(
-                "2026-01-01 00:00:00 moved movies/film.mkv\n",
-                encoding="utf-8",
-            )
-
-            with VaultStateDB("media", state_dir=state_dir, legacy_dir=legacy_root) as db:
-                self.assertTrue(db.is_legacy_imported())
-                entry = db.get_catalog_entry("/mnt/nvme/media", "movies/film.mkv")
-                self.assertIsNotNone(entry)
-                assert entry is not None
-                self.assertTrue(entry.legacy_sec_only)
-                self.assertEqual(entry.mtime_ns, 1_700_000_000 * 1_000_000_000)
-
-                # Legacy integer-second mtime matches real sub-second file mtime within the same second
-                self.assertTrue(
-                    catalog_entry_matches(entry, 500000, 1_700_000_000_987_654_321)
-                )
-                self.assertFalse(
-                    catalog_entry_matches(entry, 500000, 1_700_000_001_000_000_000)
-                )
-
-                mir = db.get_mirror_state("/mnt/backup/media")
-                self.assertIsNotNone(mir)
-                assert mir is not None
-                self.assertEqual(mir.status, "ok")
-                self.assertEqual(mir.copied_units, 12)
-                self.assertEqual(mir.copied_bytes, 99999)
-
-                sil = db.get_log_silence("reconcile")
-                self.assertIsNotNone(sil)
-                assert sil is not None
-                self.assertTrue(sil.silenced)
-                self.assertEqual(sil.suppressed_count, 7)
-
-                busy = db.get_log_silence("busy")
-                self.assertIsNotNone(busy)
-                assert busy is not None
-                self.assertFalse(busy.silenced)
-                self.assertEqual(busy.suppressed_count, 2)
-
-                migrated_log = state_dir / "log" / "media.log"
-                self.assertTrue(migrated_log.is_file())
-                self.assertIn("moved movies/film.mkv", migrated_log.read_text(encoding="utf-8"))
-
-                # Idempotency check
-                second = db.import_legacy(legacy_dir=legacy_root)
-                self.assertFalse(second.performed)
-
-            # Without legacy_dir and without explicit PELAGO_STATE_DIR override check: make sure
-            # PELAGO_TEST_MODE=1 prevents probing real user home dir
-            with (
-                patch.dict(os.environ, {"PELAGO_TEST_MODE": "1"}),
-                VaultStateDB("never_real_home_vault", state_dir=tmp / "state2") as db2,
-            ):
-                self.assertFalse(db2.is_legacy_imported())
-
-    def test_audit_regressions_state_dir_log_precedence_last_err_and_force_import(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            env_state = tmp / "env_state"
-            explicit_state = tmp / "explicit_state"
-            legacy_root = tmp / "legacy" / "auditv"
-            (legacy_root / "staging").mkdir(parents=True)
-            (legacy_root / "mirrors").mkdir(parents=True)
-
-            # Duplicate catalog rel_path lines -> last line wins on import
-            (legacy_root / "staging" / "nvme.catalog").write_text(
-                "# pelago-stage-catalog v1 dir=/mnt/nvme/auditv\n"
-                "dup.bin\t100\t1700000000\td01\t1700000010\twrite\n"
-                "dup.bin\t200\t1700000001\td01,d02\t1700000020\twrite\n",
-                encoding="utf-8",
-            )
-            # Non-UTF-8 bytes in legacy mirror state last_err must not crash SQLite UTF-8 binding
-            (legacy_root / "mirrors" / "m1.state").write_bytes(
-                b"err\t100\t200\t0\t0\t0\t1\t50\tbad_\xff_err\t/mnt/mir/auditv\n"
-            )
-            (legacy_root / "rebalance.log").write_text("line1\n", encoding="utf-8")
-
-            # Explicit state_dir takes precedence over PELAGO_STATE_DIR env var for imported log dir
-            with (
-                patch.dict(os.environ, {"PELAGO_STATE_DIR": str(env_state)}),
-                VaultStateDB("auditv", state_dir=explicit_state, legacy_dir=legacy_root) as db,
-            ):
-                self.assertTrue((explicit_state / "log" / "auditv.log").is_file())
-                self.assertFalse((env_state / "log" / "auditv.log").exists())
-
-                ent = db.get_catalog_entry("/mnt/nvme/auditv", "dup.bin")
-                self.assertIsNotNone(ent)
-                assert ent is not None
-                self.assertEqual(ent.size_bytes, 200)
-                self.assertEqual(ent.disks, ("d01", "d02"))
-
-                mir = db.get_mirror_state("/mnt/mir/auditv")
-                self.assertIsNotNone(mir)
-                assert mir is not None
-                self.assertIn("bad_\ufffd_err", mir.last_err)
-
-                # force=True clears stale imported rows and re-imports updated catalog
-                (legacy_root / "staging" / "nvme.catalog").write_text(
-                    "# pelago-stage-catalog v1 dir=/mnt/nvme/auditv\n"
-                    "fresh.bin\t300\t1700000002\td02\t1700000030\twrite\n",
-                    encoding="utf-8",
-                )
-                rep = db.import_legacy(legacy_dir=legacy_root, force=True)
-                self.assertTrue(rep.performed)
-                self.assertIsNone(db.get_catalog_entry("/mnt/nvme/auditv", "dup.bin"))
-                self.assertIsNotNone(db.get_catalog_entry("/mnt/nvme/auditv", "fresh.bin"))
-
-    def test_empty_target_log_is_populated_by_legacy_import(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            state_dir = tmp / "state"
-            log_dir = state_dir / "log"
-            log_dir.mkdir(parents=True)
-            empty_log = log_dir / "logv.log"
-            empty_log.write_text("", encoding="utf-8")
-
-            legacy_root = tmp / "legacy" / "logv"
-            legacy_root.mkdir(parents=True)
-            (legacy_root / "rebalance.log").write_text("legacy line 1\nlegacy line 2\n", encoding="utf-8")
-
-            with (
-                patch.dict(os.environ, {"PELAGO_TEST_MODE": "1"}),
-                VaultStateDB("logv", state_dir=state_dir, legacy_dir=legacy_root) as db,
-            ):
-                self.assertTrue(db.is_legacy_imported())
-                self.assertEqual(empty_log.read_text(encoding="utf-8"), "legacy line 1\nlegacy line 2\n")
-
-
-class TestReplicaManifestAndConflictsV2(unittest.TestCase):
-    def test_v1_readonly_fallback_and_inplace_upgrade_to_v2(self) -> None:
+class TestReplicaManifestAndConflicts(unittest.TestCase):
+    def test_vault_schema_v1_tables_and_indexes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             state_dir = Path(td) / "state"
-            db_path = state_dir / "vaults" / "images.db"
-            db_path.parent.mkdir(parents=True)
-
-            # Build an authentic 1.0.0 (schema_version=1) DB lacking replica_* tables.
-            raw_conn = sqlite3.connect(str(db_path))
-            try:
-                raw_conn.executescript(
-                    """
-                    PRAGMA journal_mode = TRUNCATE;
-                    CREATE TABLE staging_catalog (
-                        stage_root TEXT NOT NULL,
-                        rel_path TEXT NOT NULL,
-                        size_bytes INTEGER NOT NULL,
-                        mtime_ns INTEGER NOT NULL,
-                        ctime_ns INTEGER NOT NULL DEFAULT 0,
-                        ino INTEGER NOT NULL DEFAULT 0,
-                        blake2b TEXT NOT NULL DEFAULT '',
-                        legacy_sec_only INTEGER NOT NULL DEFAULT 0,
-                        disks_csv TEXT NOT NULL DEFAULT '',
-                        synced_at REAL NOT NULL DEFAULT 0.0,
-                        origin TEXT NOT NULL DEFAULT 'write',
-                        PRIMARY KEY (stage_root, rel_path)
-                    );
-                    CREATE TABLE mirror_state (
-                        dest_path TEXT PRIMARY KEY,
-                        status TEXT NOT NULL DEFAULT '',
-                        last_ok REAL NOT NULL DEFAULT 0.0,
-                        last_attempt REAL NOT NULL DEFAULT 0.0,
-                        copied_units INTEGER NOT NULL DEFAULT 0,
-                        copied_bytes INTEGER NOT NULL DEFAULT 0,
-                        deleted_units INTEGER NOT NULL DEFAULT 0,
-                        pending_units INTEGER NOT NULL DEFAULT 0,
-                        pending_bytes INTEGER NOT NULL DEFAULT 0,
-                        last_err TEXT NOT NULL DEFAULT '',
-                        updated_at REAL NOT NULL DEFAULT 0.0
-                    );
-                    CREATE TABLE log_silence (
-                        channel TEXT PRIMARY KEY,
-                        sig TEXT NOT NULL DEFAULT '',
-                        tag TEXT NOT NULL DEFAULT '',
-                        first_ts REAL NOT NULL DEFAULT 0.0,
-                        silenced INTEGER NOT NULL DEFAULT 0,
-                        suppressed_count INTEGER NOT NULL DEFAULT 0,
-                        updated_at REAL NOT NULL DEFAULT 0.0
-                    );
-                    CREATE TABLE active_transfers (
-                        transfer_id TEXT PRIMARY KEY,
-                        kind TEXT NOT NULL,
-                        vault TEXT NOT NULL,
-                        src_label TEXT NOT NULL,
-                        dst_label TEXT NOT NULL,
-                        unit_type TEXT NOT NULL,
-                        rel_path TEXT NOT NULL,
-                        total_bytes INTEGER NOT NULL,
-                        bytes_done INTEGER NOT NULL DEFAULT 0,
-                        started_at REAL NOT NULL DEFAULT 0.0,
-                        updated_at REAL NOT NULL DEFAULT 0.0,
-                        pid INTEGER NOT NULL DEFAULT 0
-                    );
-                    CREATE TABLE db_meta (
-                        key TEXT PRIMARY KEY,
-                        value TEXT NOT NULL
-                    );
-                    INSERT INTO db_meta(key, value) VALUES ('schema_version', '1');
-                    INSERT INTO staging_catalog(
-                        stage_root, rel_path, size_bytes, mtime_ns, disks_csv
-                    ) VALUES ('/mnt/nvme/images', 'albums/a.jpg', 4096, 1700000000, 'disk01,disk02');
-                    INSERT INTO mirror_state(dest_path, status, copied_units)
-                    VALUES ('/mnt/backup/images', 'ok', 3);
-                    """
-                )
-                raw_conn.commit()
-            finally:
-                raw_conn.close()
-
-            # Unprivileged ?mode=ro reader on older v1 DB returns safe empty defaults.
-            with VaultStateDB("images", state_dir=state_dir, readonly=True) as ro_v1:
-                self.assertEqual(ro_v1.schema_version, "1")
-                self.assertEqual(len(ro_v1.list_catalog_entries()), 1)
-                self.assertEqual(len(ro_v1.get_mirror_states()), 1)
-                self.assertIsNone(ro_v1.get_replica_manifest("albums", "a.jpg"))
-                self.assertEqual(ro_v1.get_replica_manifest_for_unit("albums"), {})
-                self.assertEqual(ro_v1.list_replica_manifest(), [])
-                self.assertEqual(ro_v1.list_manifest_unit_rels(), [])
-                self.assertEqual(ro_v1.fetch_unbaselined_files(10), [])
-                self.assertEqual(ro_v1.fetch_oldest_verified_files(10), [])
-                self.assertEqual(ro_v1.get_dir_cache_for_branch("/mnt/d1/images"), {})
-                self.assertEqual(ro_v1.count_dir_cache_rows(), 0)
-                self.assertEqual(ro_v1.count_manifest_rows(), 0)
-                self.assertEqual(ro_v1.get_integrity_pacing_state(), {})
-                self.assertEqual(
-                    ro_v1.get_integrity_metrics(1000.0, 86400),
-                    IntegrityHealthSummary(),
-                )
-                self.assertIsNone(ro_v1.get_replica_conflict("c1"))
-                self.assertEqual(ro_v1.list_replica_conflicts(), [])
-                self.assertEqual(
-                    ro_v1.list_replica_conflicts(status="open", unit_rel="albums"), []
-                )
-                self.assertEqual(ro_v1.count_open_conflicts(), 0)
-
-            # RW open auto-upgrades v1 -> v3 idempotently while preserving all v1 rows.
-            with VaultStateDB("images", state_dir=state_dir, auto_import=False) as rw_db:
-                self.assertEqual(rw_db.schema_version, "3")
+            with VaultStateDB("images", state_dir=state_dir) as rw_db:
+                self.assertEqual(rw_db.schema_version, "1")
                 self.assertEqual(rw_db.sync_mode, "FULL")
                 self.assertEqual(stat.S_IMODE(rw_db.db_path.stat().st_mode), 0o644)
-                cat = rw_db.get_catalog_entry("/mnt/nvme/images", "albums/a.jpg")
-                self.assertIsNotNone(cat)
-                assert cat is not None
-                self.assertEqual(cat.disks, ("disk01", "disk02"))
-                mir = rw_db.get_mirror_state("/mnt/backup/images")
-                self.assertIsNotNone(mir)
-                assert mir is not None
-                self.assertEqual(mir.copied_units, 3)
-
-                # Verify new tables and indexes exist (and idx_replica_manifest_unit is absent).
                 assert rw_db._conn is not None
                 objs = {
                     (str(r["type"]), str(r["name"]))
@@ -658,22 +390,12 @@ class TestReplicaManifestAndConflictsV2(unittest.TestCase):
                     ).fetchall()
                 }
                 self.assertIn(("table", "replica_manifest"), objs)
-                self.assertNotIn(("index", "idx_replica_manifest_unit"), objs)
                 self.assertIn(("index", "idx_replica_manifest_verified_at"), objs)
                 self.assertIn(("index", "idx_replica_manifest_unbaselined"), objs)
                 self.assertIn(("table", "replica_conflicts"), objs)
                 self.assertIn(("index", "idx_replica_conflicts_status"), objs)
                 self.assertIn(("table", "dir_cache"), objs)
                 self.assertIn(("index", "idx_dir_cache_full_scan"), objs)
-
-            # Reopening again stays at schema_version=3 cleanly.
-            with VaultStateDB("images", state_dir=state_dir, auto_import=False) as rw_again:
-                self.assertEqual(rw_again.schema_version, "3")
-
-            # PoolStateDB remains at schema_version=1 and uses synchronous=FULL.
-            with PoolStateDB("main", state_dir=state_dir, auto_import=False) as pdb:
-                self.assertEqual(pdb.schema_version, "1")
-                self.assertEqual(pdb.sync_mode, "FULL")
 
     def test_replica_manifest_crud_and_surrogateescape(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -682,8 +404,8 @@ class TestReplicaManifestAndConflictsV2(unittest.TestCase):
             bad_file = os.fsdecode(b"sub/\xfeimg.jpg")
             bad_target = os.fsdecode(b"../raw/\x80target.jpg")
 
-            with VaultStateDB("images", state_dir=state_dir, auto_import=False) as db:
-                self.assertEqual(db.schema_version, "3")
+            with VaultStateDB("images", state_dir=state_dir) as db:
+                self.assertEqual(db.schema_version, "1")
                 self.assertEqual(db.delete_replica_manifest_entries([]), 0)
                 db.upsert_replica_manifest_batch([])
 
@@ -790,7 +512,7 @@ class TestReplicaManifestAndConflictsV2(unittest.TestCase):
             bad_reason = os.fsdecode(b"hash-mismatch: \xffdetail")
             bad_note = os.fsdecode(b"note-\xfe-text")
 
-            with VaultStateDB("images", state_dir=state_dir, auto_import=False) as db:
+            with VaultStateDB("images", state_dir=state_dir) as db:
                 self.assertEqual(db.count_open_conflicts(), 0)
                 self.assertIsNone(db.get_replica_conflict("missing"))
                 self.assertFalse(db.delete_replica_conflict("missing"))
@@ -925,169 +647,7 @@ class TestReplicaManifestAndConflictsV2(unittest.TestCase):
                 self.assertEqual(miss.count_open_conflicts(), 0)
 
 
-class TestSchemaV3IntegrityAndDirCache(unittest.TestCase):
-    def test_v2_readonly_fallback_and_idempotent_v2_to_v3_migration(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            state_dir = Path(td) / "state"
-            db_path = state_dir / "vaults" / "media.db"
-            db_path.parent.mkdir(parents=True)
-
-            # Build an authentic 1.1.0 (schema_version=2) DB lacking verified_at and dir_cache.
-            raw_conn = sqlite3.connect(str(db_path))
-            try:
-                raw_conn.executescript(
-                    """
-                    PRAGMA journal_mode = TRUNCATE;
-                    CREATE TABLE staging_catalog (
-                        stage_root TEXT NOT NULL, rel_path TEXT NOT NULL,
-                        size_bytes INTEGER NOT NULL, mtime_ns INTEGER NOT NULL,
-                        ctime_ns INTEGER NOT NULL DEFAULT 0, ino INTEGER NOT NULL DEFAULT 0,
-                        blake2b TEXT NOT NULL DEFAULT '', legacy_sec_only INTEGER NOT NULL DEFAULT 0,
-                        disks_csv TEXT NOT NULL DEFAULT '', synced_at REAL NOT NULL DEFAULT 0.0,
-                        origin TEXT NOT NULL DEFAULT 'write',
-                        PRIMARY KEY (stage_root, rel_path)
-                    );
-                    CREATE TABLE mirror_state (
-                        dest_path TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT '',
-                        last_ok REAL NOT NULL DEFAULT 0.0, last_attempt REAL NOT NULL DEFAULT 0.0,
-                        copied_units INTEGER NOT NULL DEFAULT 0, copied_bytes INTEGER NOT NULL DEFAULT 0,
-                        deleted_units INTEGER NOT NULL DEFAULT 0, pending_units INTEGER NOT NULL DEFAULT 0,
-                        pending_bytes INTEGER NOT NULL DEFAULT 0, last_err TEXT NOT NULL DEFAULT '',
-                        updated_at REAL NOT NULL DEFAULT 0.0
-                    );
-                    CREATE TABLE log_silence (
-                        channel TEXT PRIMARY KEY, sig TEXT NOT NULL DEFAULT '',
-                        tag TEXT NOT NULL DEFAULT '', first_ts REAL NOT NULL DEFAULT 0.0,
-                        silenced INTEGER NOT NULL DEFAULT 0, suppressed_count INTEGER NOT NULL DEFAULT 0,
-                        updated_at REAL NOT NULL DEFAULT 0.0
-                    );
-                    CREATE TABLE active_transfers (
-                        transfer_id TEXT PRIMARY KEY, kind TEXT NOT NULL, vault TEXT NOT NULL,
-                        src_label TEXT NOT NULL, dst_label TEXT NOT NULL, unit_type TEXT NOT NULL,
-                        rel_path TEXT NOT NULL, total_bytes INTEGER NOT NULL,
-                        bytes_done INTEGER NOT NULL DEFAULT 0, started_at REAL NOT NULL DEFAULT 0.0,
-                        updated_at REAL NOT NULL DEFAULT 0.0, pid INTEGER NOT NULL DEFAULT 0
-                    );
-                    CREATE TABLE replica_manifest (
-                        unit_rel TEXT NOT NULL, file_rel TEXT NOT NULL,
-                        entry_type TEXT NOT NULL DEFAULT 'file', size_bytes INTEGER NOT NULL DEFAULT 0,
-                        mtime_ns INTEGER NOT NULL DEFAULT 0, blake2b TEXT NOT NULL DEFAULT '',
-                        symlink_target TEXT NOT NULL DEFAULT '', disks_csv TEXT NOT NULL DEFAULT '',
-                        synced_at REAL NOT NULL DEFAULT 0.0,
-                        PRIMARY KEY (unit_rel, file_rel)
-                    );
-                    CREATE INDEX idx_replica_manifest_unit ON replica_manifest(unit_rel);
-                    CREATE TABLE replica_conflicts (
-                        conflict_id TEXT PRIMARY KEY, unit_rel TEXT NOT NULL, file_rel TEXT NOT NULL,
-                        reason TEXT NOT NULL DEFAULT '', winner_disk TEXT NOT NULL DEFAULT '',
-                        winner_size INTEGER NOT NULL DEFAULT 0, winner_mtime_ns INTEGER NOT NULL DEFAULT 0,
-                        winner_blake2b TEXT NOT NULL DEFAULT '', loser_disk TEXT NOT NULL DEFAULT '',
-                        loser_size INTEGER NOT NULL DEFAULT 0, loser_mtime_ns INTEGER NOT NULL DEFAULT 0,
-                        loser_blake2b TEXT NOT NULL DEFAULT '', archive_rel TEXT NOT NULL DEFAULT '',
-                        archive_disks_csv TEXT NOT NULL DEFAULT '', detected_at REAL NOT NULL DEFAULT 0.0,
-                        status TEXT NOT NULL DEFAULT 'open', resolved_at REAL NOT NULL DEFAULT 0.0,
-                        note TEXT NOT NULL DEFAULT ''
-                    );
-                    CREATE INDEX idx_replica_conflicts_status ON replica_conflicts(status);
-                    CREATE TABLE db_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                    INSERT INTO db_meta(key, value) VALUES ('schema_version', '2');
-                    INSERT INTO replica_manifest(
-                        unit_rel, file_rel, entry_type, size_bytes, mtime_ns, blake2b, disks_csv, synced_at
-                    ) VALUES
-                        ('movies/a', 'film.mkv', 'file', 1000, 100, 'aa', 'd01', 500.0),
-                        ('movies/b', 'new.mkv', 'file', 2000, 200, '', 'd01', 600.0),
-                        ('movies/b', 'link.mkv', 'symlink', 0, 300, '', 'd01', 700.0);
-                    """
-                )
-                raw_conn.commit()
-            finally:
-                raw_conn.close()
-
-            # Read-only ?mode=ro on v2 DB handles missing verified_at & dir_cache cleanly.
-            with VaultStateDB("media", state_dir=state_dir, readonly=True) as ro_v2:
-                self.assertEqual(ro_v2.schema_version, "2")
-                self.assertEqual(ro_v2.list_manifest_unit_rels(), ["movies/a", "movies/b"])
-                base_ent = ro_v2.get_replica_manifest("movies/a", "film.mkv")
-                assert base_ent is not None
-                self.assertEqual(base_ent.verified_at, 500.0)
-                unbase_ent = ro_v2.get_replica_manifest("movies/b", "new.mkv")
-                assert unbase_ent is not None
-                self.assertEqual(unbase_ent.verified_at, 0.0)
-                self.assertEqual(
-                    [e.file_rel for e in ro_v2.fetch_unbaselined_files(10)],
-                    ["new.mkv"],
-                )
-                self.assertEqual(
-                    [e.file_rel for e in ro_v2.fetch_oldest_verified_files(10)],
-                    ["film.mkv"],
-                )
-                self.assertEqual(
-                    ro_v2.fetch_oldest_verified_files(10, max_verified_at=400.0),
-                    [],
-                )
-                self.assertEqual(ro_v2.get_dir_cache_for_branch("/mnt/d1/media"), {})
-                self.assertEqual(ro_v2.count_dir_cache_rows(), 0)
-                metrics_ro = ro_v2.get_integrity_metrics(1000.0, 400)
-                self.assertEqual(metrics_ro.tracked_files, 2)
-                self.assertEqual(metrics_ro.baselined_files, 1)
-                self.assertEqual(metrics_ro.unbaselined_files, 1)
-                self.assertEqual(metrics_ro.overdue_files, 1)
-                self.assertEqual(metrics_ro.oldest_verified_at, 500.0)
-                health_v2 = VaultStateDB.inspect_db_health("media", state_dir=state_dir)
-                self.assertEqual(health_v2.status, "ok")
-                self.assertEqual(health_v2.schema_version, "2")
-                self.assertEqual(health_v2.manifest_rows, 3)
-                self.assertEqual(health_v2.dir_cache_rows, 0)
-
-            # RW open migrates v2 -> v3 atomically and idempotently.
-            with VaultStateDB("media", state_dir=state_dir, auto_import=False) as rw_db:
-                self.assertEqual(rw_db.schema_version, "3")
-                self.assertEqual(rw_db.sync_mode, "FULL")
-                self.assertEqual(rw_db.journal_mode, "TRUNCATE")
-                assert rw_db._conn is not None
-                cols = {
-                    str(r["name"])
-                    for r in rw_db._conn.execute("PRAGMA table_info(replica_manifest);").fetchall()
-                }
-                self.assertIn("verified_at", cols)
-                idxs = {
-                    str(r["name"])
-                    for r in rw_db._conn.execute(
-                        "SELECT name FROM sqlite_master WHERE type = 'index';"
-                    ).fetchall()
-                }
-                self.assertNotIn("idx_replica_manifest_unit", idxs)
-                self.assertIn("idx_replica_manifest_verified_at", idxs)
-                self.assertIn("idx_replica_manifest_unbaselined", idxs)
-                self.assertIn("idx_dir_cache_full_scan", idxs)
-
-                migrated_base = rw_db.get_replica_manifest("movies/a", "film.mkv")
-                assert migrated_base is not None
-                self.assertEqual(migrated_base.verified_at, 500.0)
-                migrated_unbase = rw_db.get_replica_manifest("movies/b", "new.mkv")
-                assert migrated_unbase is not None
-                self.assertEqual(migrated_unbase.verified_at, 0.0)
-                migrated_link = rw_db.get_replica_manifest("movies/b", "link.mkv")
-                assert migrated_link is not None
-                self.assertEqual(migrated_link.verified_at, 0.0)
-
-                # Explicit v3 row with verified_at=0.0 is NOT overwritten on subsequent reopen.
-                rw_db.upsert_replica_manifest(
-                    ReplicaManifestEntry(
-                        unit_rel="movies/c",
-                        file_rel="manual.mkv",
-                        blake2b="bb" * 32,
-                        synced_at=900.0,
-                        verified_at=0.0,
-                    )
-                )
-
-            with VaultStateDB("media", state_dir=state_dir, auto_import=False) as rw_again:
-                self.assertEqual(rw_again.schema_version, "3")
-                manual_ent = rw_again.get_replica_manifest("movies/c", "manual.mkv")
-                assert manual_ent is not None
-                self.assertEqual(manual_ent.verified_at, 0.0)
-
+class TestIntegrityAndDirCache(unittest.TestCase):
     def test_chunked_ops_index_queries_and_dir_cache_crud(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             state_dir = Path(td) / "state"
@@ -1095,7 +655,7 @@ class TestSchemaV3IntegrityAndDirCache(unittest.TestCase):
             bad_unit = os.fsdecode(b"shows/\xfeS01")
             bad_dir = os.fsdecode(b"ep/\x80dir")
 
-            with VaultStateDB("media", state_dir=state_dir, auto_import=False) as db:
+            with VaultStateDB("media", state_dir=state_dir) as db:
                 with self.assertRaises(ValueError):
                     db.upsert_replica_manifest_batch([], chunk_size=0)
                 with self.assertRaises(ValueError):
@@ -1257,7 +817,7 @@ class TestSchemaV3IntegrityAndDirCache(unittest.TestCase):
                     ro_db.clear_dir_cache_for_branch("/mnt/d2/media")
 
             # Verify default chunk_size=2000 handles > 2000 rows cleanly across multiple commits.
-            with VaultStateDB("scale_chunk", state_dir=state_dir, auto_import=False) as sdb:
+            with VaultStateDB("scale_chunk", state_dir=state_dir) as sdb:
                 bulk_manifest = [
                     ReplicaManifestEntry(
                         unit_rel=f"u/{i // 100:02d}",
@@ -1307,7 +867,7 @@ class TestSchemaV3IntegrityAndDirCache(unittest.TestCase):
                 VaultStateDB.quarantine_corrupt_db("images", state_dir=state_dir)
             )
 
-            with VaultStateDB("images", state_dir=state_dir, auto_import=False) as db:
+            with VaultStateDB("images", state_dir=state_dir) as db:
                 db.upsert_replica_manifest_batch(
                     [
                         ReplicaManifestEntry(
@@ -1414,7 +974,7 @@ class TestSchemaV3IntegrityAndDirCache(unittest.TestCase):
             ok_health = VaultStateDB.inspect_db_health("images", state_dir=state_dir)
             self.assertEqual(ok_health.status, "ok")
             self.assertGreater(ok_health.size_bytes, 0)
-            self.assertEqual(ok_health.schema_version, "3")
+            self.assertEqual(ok_health.schema_version, "1")
             self.assertEqual(ok_health.sync_mode, "FULL")
             self.assertEqual(ok_health.manifest_rows, 5)
             self.assertEqual(ok_health.dir_cache_rows, 1)
@@ -1435,7 +995,7 @@ class TestSchemaV3IntegrityAndDirCache(unittest.TestCase):
             self.assertEqual(corrupt_health.status, "corrupt")
             self.assertTrue(corrupt_health.detail)
 
-            # Quarantine moves both .db and .db-journal and recreates fresh schema-v3 DB
+            # Quarantine moves both .db and .db-journal and recreates fresh schema-v1 DB
             pw_mock = types.SimpleNamespace(pw_uid=1001, pw_gid=1002)
             gr_mock = types.SimpleNamespace(gr_gid=1003)
             with (
@@ -1462,7 +1022,7 @@ class TestSchemaV3IntegrityAndDirCache(unittest.TestCase):
 
             repaired_health = VaultStateDB.inspect_db_health("images", state_dir=state_dir)
             self.assertEqual(repaired_health.status, "ok")
-            self.assertEqual(repaired_health.schema_version, "3")
+            self.assertEqual(repaired_health.schema_version, "1")
             self.assertEqual(repaired_health.manifest_rows, 0)
             self.assertEqual(repaired_health.dir_cache_rows, 0)
             self.assertEqual(repaired_health.conflict_rows, 0)

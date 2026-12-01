@@ -384,7 +384,7 @@ class TestPoolSnapshotScanner(unittest.TestCase):
 
 
 class TestReplicaVisibilityAndUnitEntries(unittest.TestCase):
-    """Test 1.1.0 conflict ignore, include_excluded_dir_units, scan_unit_entries, and branch checks."""
+    """Test conflict ignore, include_excluded_dir_units, scan_unit_entries, and branch checks."""
 
     def test_conflict_dir_ignored_and_include_excluded_dir_units_repro(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -530,7 +530,7 @@ class TestReplicaVisibilityAndUnitEntries(unittest.TestCase):
             (unit / CONFLICT_DIR_NAME).mkdir()
             (unit / CONFLICT_DIR_NAME / "ignored.docx").write_bytes(b"ign")
             (unit / ".rebalance.tmp").write_bytes(b"ign")
-            (unit / ".pelago-meta").write_text("meta", encoding="utf-8")
+            (unit / ".pelago-tmp").write_text("meta", encoding="utf-8")
             (unit / "doc.docx").write_bytes(b"doc")
             (unit / "zero.txt").write_bytes(b"")
             (unit / ".DS_Store").write_bytes(b"dot")
@@ -611,7 +611,7 @@ class TestReplicaVisibilityAndUnitEntries(unittest.TestCase):
             (b2 / "series" / "ShowA" / "ep2.mkv").write_bytes(b"222")
             (b3 / "series" / "ShowA" / "downloading.tmp").write_bytes(b"tmp")
             (b1 / "series" / "Clean" / "ep1.mkv").write_bytes(b"ok")
-            (b2 / "series" / "Clean" / ".pelago-meta").write_text("m", encoding="utf-8")
+            (b2 / "series" / "Clean" / ".pelago-tmp").write_text("m", encoding="utf-8")
 
             os.symlink("/nonexistent/target", b2 / "broken.lnk")
             cfg = ColocateConfig(depth=2, exclude_glob=("*.tmp",))
@@ -646,7 +646,7 @@ class TestReplicaVisibilityAndUnitEntries(unittest.TestCase):
 
 
 class TestDirCacheScanner(unittest.TestCase):
-    """Test 1.2.0 dir_cache-assisted scanning, rolling full-walk, exactness, and snapshot wiring."""
+    """Test dir_cache-assisted scanning, rolling full-walk, exactness, and snapshot wiring."""
 
     def test_cold_cache_hit_skips_scandir_and_surgical_dirty_rescan(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -666,7 +666,7 @@ class TestDirCacheScanner(unittest.TestCase):
             cfg = ColocateConfig(depth=2, exclude_glob=("*.tmp",))
             real_scandir = os.scandir
 
-            with VaultStateDB("media", state_dir=state_dir, auto_import=False) as db:
+            with VaultStateDB("media", state_dir=state_dir) as db:
                 # (a) Cold scan populates dir_cache and returns exact units + all units dirty.
                 scandir_paths_cold: list[str] = []
 
@@ -801,7 +801,7 @@ class TestDirCacheScanner(unittest.TestCase):
                 (u / "file.bin").write_bytes(b"x" * 100)
 
             cfg = ColocateConfig(depth=1)
-            with VaultStateDB("media", state_dir=state_dir, auto_import=False) as db:
+            with VaultStateDB("media", state_dir=state_dir) as db:
                 units_init, _ = scan_branch_units_cached(
                     br, cfg, db=db, disk_name="disk01", full_scan_interval_seconds=1500, now_ts=1000.0
                 )
@@ -883,7 +883,7 @@ class TestDirCacheScanner(unittest.TestCase):
             (br / "movies" / "SymOnly").mkdir(parents=True)
             os.symlink("missing", br / "movies" / "SymOnly" / "alias.lnk")
             (br / "movies" / "EmptyIgnored").mkdir(parents=True)
-            (br / "movies" / "EmptyIgnored" / ".pelago-meta").write_text("m", encoding="utf-8")
+            (br / "movies" / "EmptyIgnored" / ".pelago-tmp").write_text("m", encoding="utf-8")
             (br / "series" / "ShowA" / "S1").mkdir(parents=True)
             with open(os.path.join(os.fspath(br / "series" / "ShowA" / "S1"), raw_name), "wb") as fh:
                 fh.write(b"raw" * 10)
@@ -923,7 +923,7 @@ class TestDirCacheScanner(unittest.TestCase):
 
             for label, cfg in configs:
                 for inc_exc in (False, True):
-                    with VaultStateDB(f"v_{label}_{inc_exc}", state_dir=state_dir, auto_import=False) as db:
+                    with VaultStateDB(f"v_{label}_{inc_exc}", state_dir=state_dir) as db:
                         expected = scan_branch_units(
                             br, cfg, disk_name="disk01", include_excluded_dir_units=inc_exc
                         )
@@ -951,7 +951,7 @@ class TestDirCacheScanner(unittest.TestCase):
             # Verify depth=0 cache hit skips all os.scandir calls and catches in-place edit via rolling walk.
             d0_cfg = ColocateConfig(depth=0, exclude_glob=("*.tmp",))
             real_scandir = os.scandir
-            with VaultStateDB("d0_roll", state_dir=state_dir, auto_import=False) as db0:
+            with VaultStateDB("d0_roll", state_dir=state_dir) as db0:
                 u0, _ = scan_branch_units_cached(
                     br, d0_cfg, db=db0, disk_name="disk01", full_scan_interval_seconds=600, now_ts=1000.0
                 )
@@ -983,7 +983,7 @@ class TestDirCacheScanner(unittest.TestCase):
 
             # Verify deletions, dir->symlink replacement, and type swaps update dir_cache cleanly.
             rules_cfg = configs[2][1]
-            with VaultStateDB("mut", state_dir=state_dir, auto_import=False) as dbm:
+            with VaultStateDB("mut", state_dir=state_dir) as dbm:
                 scan_branch_units_cached(br, rules_cfg, db=dbm, disk_name="disk01", now_ts=1000.0)
                 # Delete a unit, replace a subdir inside ShowA with a symlink to outside, delete loose file.
                 shutil.rmtree(br / "movies" / "Avatar")
@@ -1064,8 +1064,8 @@ class TestDirCacheScanner(unittest.TestCase):
                         "PELAGO_TEST_NOW": "2000",
                     },
                 ),
-                VaultStateDB("media", state_dir=state_dir, auto_import=False) as db_media,
-                VaultStateDB("plots", state_dir=state_dir, auto_import=False) as db_plots,
+                VaultStateDB("media", state_dir=state_dir) as db_media,
+                VaultStateDB("plots", state_dir=state_dir) as db_plots,
             ):
                 backend = TestBackend()
                 # Cold snapshot populates dir_cache for media only; plots (replication=-1) stays 0 rows.

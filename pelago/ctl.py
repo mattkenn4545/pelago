@@ -1,4 +1,4 @@
-"""Control plane commands: status, init, pool management, staging/mirror/seed, and config migrate."""
+"""Control plane commands: status, init, pool management, staging/mirror/seed, conflicts, and db."""
 
 from __future__ import annotations
 
@@ -585,7 +585,6 @@ def _collect_vault_db_and_integrity(
     *,
     backend: SystemBackend,
     state_dir: Path | None = None,
-    log_dir: Path | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Inspect vault DB health and integrity metrics read-only, isolating SQLite errors."""
     health = (
@@ -601,7 +600,6 @@ def _collect_vault_db_and_integrity(
                 vcfg.name,
                 state_dir=state_dir,
                 readonly=True,
-                log_dir=log_dir,
             ) as vdb:
                 summary = vdb.get_integrity_metrics(
                     now_ts=backend.now(),
@@ -806,7 +804,6 @@ def collect_vault_status(
         vcfg,
         backend=active_backend,
         state_dir=state_dir,
-        log_dir=log_dir,
     )
     mir_states: dict[str, MirrorStateRecord] = {}
     cat_entries: list[CatalogEntry] = []
@@ -817,7 +814,7 @@ def collect_vault_status(
 
     if db_health["status"] != "corrupt":
         try:
-            with VaultStateDB(vcfg.name, state_dir=sdir, readonly=True, log_dir=ldir) as vdb:
+            with VaultStateDB(vcfg.name, state_dir=sdir, readonly=True) as vdb:
                 mir_states = {m.dest_path: m for m in vdb.get_mirror_states()}
                 cat_entries = vdb.list_catalog_entries()
                 log_sil = vdb.get_log_silence("reconcile")
@@ -1068,10 +1065,6 @@ def collect_vault_status(
     svc_active = _systemctl_is_active(svc_unit, active_backend)
 
     log_path = ldir / f"{vcfg.name}.log"
-    if not log_path.is_file():
-        legacy_log = sdir / vcfg.name / "rebalance.log"
-        if legacy_log.is_file():
-            log_path = legacy_log
     recent_log_tail: list[str] = []
     if svc_active in ("active", "activating") and log_path.is_file():
         try:
@@ -1713,8 +1706,7 @@ def run_init_cli(
 
     preset_dir = get_share_dir() / "presets"
     preset_toml = preset_dir / f"{preset}.toml"
-    preset_conf = preset_dir / f"{preset}.conf"
-    if not preset_toml.is_file() and not preset_conf.is_file():
+    if not preset_toml.is_file():
         print(
             f"ERROR: Unknown preset '{preset}' (not found at {preset_toml}).",
             file=sys.stderr,
@@ -2686,6 +2678,7 @@ def _pool_init_cmd(argv: Sequence[str], *, simulate: bool) -> int:
     eff_base = dbase or f"/mnt/{pname}-disks"
     eff_pref = lpref or f"pelago-{pname}-"
     eff_generic_mkfs = tuple(shlex.split(margs)) if margs else ()
+    eff_ext4: tuple[str, ...]
     if eff_fs == DiskFilesystem.XFS:
         eff_ext4 = ("-m", "0")
     else:
@@ -2752,18 +2745,6 @@ def _pool_import_cmd(argv: Sequence[str], *, simulate: bool) -> int:
     cdir = get_conf_dir()
     pdir = get_pool_dir()
     v_toml = cdir / f"{vname}.toml"
-    v_conf = cdir / f"{vname}.conf"
-
-    if not v_toml.is_file() and v_conf.is_file():
-        res = migrate_conf_file(v_conf, dry_run=simulate, quiet=True, conf_dir=cdir, pool_dir=pdir)
-        if simulate:
-            target_pool = pname or vname
-            print(
-                f"[SIMULATE] Would migrate '{vname}' -> {pdir / (target_pool + '.toml')} + "
-                f"{res.target_path} (pool={target_pool!r})."
-            )
-            return 0
-        v_toml = res.target_path
 
     if not v_toml.is_file():
         print(f"ERROR: Vault config not found: {v_toml}", file=sys.stderr)
@@ -3268,7 +3249,7 @@ def run_pool_cli(
 
 
 def _parse_vault_and_path(argv: Sequence[str], vault_name: str | None) -> tuple[str, str, list[str]]:
-    """Split optional vault + path positional args flexibly matching 0.5.5."""
+    """Split optional vault and path positional arguments flexibly."""
     vault_hint = vault_name or ""
     bpath = ""
     extra: list[str] = []
@@ -4659,7 +4640,7 @@ def _evict_vault_staging_internal(
     priv_mgr = PrivilegeManager(test_mode=backend.is_test_mode)
     with (
         priv_mgr.as_user(vcfg.user, vcfg.group),
-        VaultStateDB(vcfg.name, readonly=simulate, vault_user=vcfg.user) as vdb,
+        VaultStateDB(vcfg.name, readonly=simulate) as vdb,
     ):
         for st_spec in vcfg.resolved_staging:
             s_dir = st_spec.path
@@ -4767,12 +4748,7 @@ def _evict_vault_staging_internal(
                         continue
                     if hst.st_size != cur_st.st_size:
                         continue
-                    if ce is not None and ce.legacy_sec_only:
-                        if (hst.st_mtime_ns // 1_000_000_000) >= (
-                            cur_st.st_mtime_ns // 1_000_000_000
-                        ):
-                            live_cnt += 1
-                    elif hst.st_mtime_ns >= cur_st.st_mtime_ns:
+                    if hst.st_mtime_ns >= cur_st.st_mtime_ns:
                         live_cnt += 1
 
                 if live_cnt < eff_r or live_cnt < 1:
@@ -4994,7 +4970,7 @@ def run_stage_evict_cli(
             v_lock.release()
 
 
-# --- Config CLI (Reserved) ---
+# --- Config (Reserved) ---
 
 
 def run_config_cli(
@@ -5017,6 +4993,7 @@ def run_config_cli(
         file=sys.stderr,
     )
     return 1
+
 
 # --- Replica Conflicts CLI ---
 
@@ -5230,7 +5207,7 @@ def _prepare_conflict_user_paths(vcfg: VaultConfig, backend: SystemBackend) -> N
     uid, gid = resolved
     _precreate_vault_lock(vcfg, backend)
 
-    with VaultStateDB(vcfg.name, vault_user=vcfg.user) as vdb:
+    with VaultStateDB(vcfg.name) as vdb:
         for p in (vdb.db_path, Path(f"{vdb.db_path}-journal")):
             with suppress(OSError):
                 if p.name.endswith("-journal") and not p.exists():
@@ -5274,7 +5251,7 @@ def _vault_conflict_write_context(
                     f"Reconciler lock is currently held for vault '{vcfg.name}'."
                 )
             try:
-                with VaultStateDB(vcfg.name, vault_user=vcfg.user) as vdb:
+                with VaultStateDB(vcfg.name) as vdb:
                     yield vdb
             except (PermissionError, sqlite3.OperationalError) as exc:
                 raise _ConflictCliError(
@@ -7010,7 +6987,7 @@ def _db_repair_cmd(
         else:
             print(
                 f"[SIMULATE] Would quarantine state database for vault '{vcfg.name}' "
-                f"({safe_display(health.db_path)}) and recreate fresh schema v3 DB."
+                f"({safe_display(health.db_path)}) and recreate fresh schema v1 DB."
             )
             print(
                 f"Next steps: automatic re-baselining on 'pelago reconcile {vcfg.name}' "
@@ -7103,11 +7080,7 @@ def _db_repair_cmd(
             vault_group=vcfg.group,
         )
         if q_path is None and force:
-            with VaultStateDB(
-                vcfg.name,
-                vault_user=vcfg.user or None,
-                auto_import=False,
-            ):
+            with VaultStateDB(vcfg.name):
                 pass
             if os.geteuid() == 0 and (vcfg.user or vcfg.group):
                 resolved = _resolve_vault_uid_gid(vcfg)
@@ -7139,7 +7112,7 @@ def _db_repair_cmd(
                 print(f"  Quarantined : {q_disp}")
             else:
                 print(f"[DB-REPAIR] Initialized fresh state database for vault '{vcfg.name}':")
-            print(f"  Recreated   : {safe_display(health.db_path)} (fresh schema v3)")
+            print(f"  Recreated   : {safe_display(health.db_path)} (fresh schema v1)")
             print("Next steps:")
             print(
                 f"  - Automatic re-baselining will run on the next 'pelago reconcile {vcfg.name}' pass"

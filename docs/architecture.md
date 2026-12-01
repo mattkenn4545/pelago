@@ -2,7 +2,7 @@
 
 > [← Back to README](../README.md)
 
-This document covers Pelago's internal storage stack, reconciliation pipeline, SQLite persistence model, scaling mechanisms, bit-rot verification math, and upgrade paths. For quick-start setup and day-to-day commands, see [README.md](../README.md).
+This document covers Pelago's internal storage stack, reconciliation pipeline, SQLite persistence model, scaling mechanisms, and bit-rot verification math. For quick-start setup and day-to-day commands, see [README.md](../README.md).
 
 ---
 
@@ -15,8 +15,7 @@ This document covers Pelago's internal storage stack, reconciliation pipeline, S
 - [Autonomous Bit-Rot Verification (`[integrity]`) & Background I/O Throttling](#autonomous-bit-rot-verification-integrity--background-io-throttling)
 - [Warm Staging, Eviction & Recency Backfill (`[staging]`)](#warm-staging-eviction--recency-backfill-staging)
 - [Outbound Mirrors (`[mirrors]`) & Migration Hooks](#outbound-mirrors-mirrors--migration-hooks)
-- [SQLite Persistence (Schema v3) & Corruption Isolation](#sqlite-persistence-schema-v3--corruption-isolation)
-- [Upgrading & Legacy Migrations](#upgrading--legacy-migrations)
+- [SQLite Persistence (Schema v1) & Corruption Isolation](#sqlite-persistence-schema-v1--corruption-isolation)
 
 ---
 
@@ -86,9 +85,9 @@ To scale cleanly to vaults with 1,000,000+ files without paying a full directory
 
 ### 3-Way Reconciliation & `replica_manifest`
 
-For `replication > 1` vaults (and single-copy `replication == 1` vaults when `[integrity]` is active), `/var/lib/pelago/vaults/<vault>.db` maintains a file- and symlink-level `replica_manifest` table (schema v3):
+For `replication > 1` vaults (and single-copy `replication == 1` vaults when `[integrity]` is active), `/var/lib/pelago/vaults/<vault>.db` maintains a file- and symlink-level `replica_manifest` table (schema v1):
 
-1. **Fast Metadata Path & Bootstrap**: Periodic passes compare `(size_bytes, mtime_ns)` without hashing unchanged files, bootstrapping existing vaults cleanly on upgrade.
+1. **Fast Metadata Path & Bootstrap**: Periodic passes compare `(size_bytes, mtime_ns)` without hashing unchanged files, bootstrapping existing vaults cleanly on first pass.
 2. **Selective BLAKE2b Divergence Resolution**: When metadata differs across branches, Pelago streams BLAKE2b digests only on the divergent paths:
    - Identical digests converge `mtime_ns` with zero conflict.
    - Single-sided edits relative to `replica_manifest` fast-forward across target replicas cleanly.
@@ -174,12 +173,12 @@ Configured per vault (`[[mirrors.paths]]`) or pool-wide (`[[mirrors]]`, defaulti
 
 ---
 
-## SQLite Persistence (Schema v3) & Corruption Isolation
+## SQLite Persistence (Schema v1) & Corruption Isolation
 
-Persistent state is stored per vault in `/var/lib/pelago/vaults/<vault>.db` (schema v3) and per pool in `/var/lib/pelago/pools/<pool>.db`:
+Persistent state is stored per vault in `/var/lib/pelago/vaults/<vault>.db` (schema v1) and per pool in `/var/lib/pelago/pools/<pool>.db`:
 
 - **Durability Pragmas**: Every connection enforces `PRAGMA journal_mode = TRUNCATE;` and `PRAGMA synchronous = FULL;` for power-loss safety without WAL sidecar permission drift across `seteuid` transitions.
-- **Vault Schema v3 Tables**:
+- **Vault Schema v1 Tables**:
   - `replica_manifest` (includes `verified_at` and `blake2b`)
   - `replica_conflicts`
   - `dir_cache` (with `idx_dir_cache_full_scan`)
@@ -189,13 +188,4 @@ Persistent state is stored per vault in `/var/lib/pelago/vaults/<vault>.db` (sch
   - `active_transfers` (read-only `?mode=ro` snapshots consumed by `pelago status` and `pelago-top`)
   - `db_meta` (schema version and `integrity_pacing:*` state)
 - **Per-Vault Corruption Isolation**: `PRAGMA quick_check(1)` and `sqlite3.DatabaseError` guards isolate corrupt databases to the affected vault (`[DB-ERROR]`), allowing healthy sibling vaults in `pelago pool reconcile`, `pelago status`, `pelago pool status`, and `pelago-top` to keep operating normally.
-- **Recovery (`pelago db`)**: `pelago db status [<vault> | --all] [--json]` inspects `PRAGMA quick_check(1)`, schema version, journal/sync mode, row counts, and `[integrity]` pacing health; `pelago db repair <vault> [--force]` acquires the vault lock, atomically quarantines corrupt `<vault>.db*` files to `<vault>.db.corrupt.<timestamp>`, and recreates a clean schema v3 database (re-baselined automatically on the next reconcile pass or immediately via `pelago scrub <vault> --seed-missing`).
-
----
-
-## Upgrading & Legacy Migrations
-
-- **From `0.7.0` → `0.8.0`**: Vault SQLite databases (`schema_version = 2`) auto-migrate idempotently to `schema_version = 3` (`replica_manifest.verified_at`, `dir_cache`, `idx_dir_cache_full_scan`, and `PRAGMA synchronous = FULL`) on first run. Existing vaults inherit `[integrity]` defaults (`enabled = "auto"`, `verify_deadline = "30d"`, `full_scan_interval = "24h"`, `budget_seconds = 30`, `auto_repair = true`, `io_yield_busy = true`; disabled in `chia-plots`), `dir_cache` change-skipping (`replication >= 1`), and systemd `IOWeight=10` without stopping active mounts or running reconciler services.
-- **From `0.6.0` → `0.7.0`**: Vault SQLite databases (`schema_version = 1`) auto-migrate idempotently to `schema_version = 2` (`replica_manifest` and `replica_conflicts`). Matching replicas populate `replica_manifest` automatically on first pass; run `pelago scrub <vault> --seed-missing` if you want to backfill baseline BLAKE2b digests across all existing replicated files immediately.
-- **From `0.5.5` (`.conf` → `.toml`)**: Package upgrade inertly converts `/etc/pelago/pools.d/*.conf` and `/etc/pelago/vaults.d/*.conf` to `*.toml` (retaining `*.conf.bak`), migrates shared-pool `pelago-reconcile@<vault>.timer` units to `pelago-pool-reconcile@<pool>.timer` without stopping active mounts or running services, and auto-imports legacy flat state/logs into `/var/lib/pelago/` SQLite databases on first run. Preview conversion ahead of time with `pelago config migrate --all --dry-run`.
-- **Legacy `chia-plot-vault` Upgrade & Purge**: Installing `pelago`, `pelago-chia`, and the transitional `chia-plot-vault` package upgrades legacy `chia-plot-vault` installations in-place, migrates `/etc/chia-plot-vault/vault.conf` to `/etc/pelago/vaults.d/plots.toml`, and replaces the legacy `0.2.1` `postrm` script so `sudo apt purge chia-plot-vault` cleanly removes `/etc/chia-plot-vault` and legacy timer state with zero downtime.
+- **Recovery (`pelago db`)**: `pelago db status [<vault> | --all] [--json]` inspects `PRAGMA quick_check(1)`, schema version, journal/sync mode, row counts, and `[integrity]` pacing health; `pelago db repair <vault> [--force]` acquires the vault lock, atomically quarantines corrupt `<vault>.db*` files to `<vault>.db.corrupt.<timestamp>`, and recreates a clean schema v1 database (re-baselined automatically on the next reconcile pass or immediately via `pelago scrub <vault> --seed-missing`).

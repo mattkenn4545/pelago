@@ -217,7 +217,7 @@ def main(argv: list[str] | None = None) -> int:
                 return exp.returncode
 
     if args.dataset or args.pool:
-        print("Legacy ZFS plot datasets cleanly reclaimed/exported.")
+        print("ZFS plot datasets cleanly reclaimed/exported.")
     else:
         print("Drained Chia plot source cleanup complete.")
     return 0

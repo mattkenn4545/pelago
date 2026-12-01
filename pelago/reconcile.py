@@ -1,4 +1,4 @@
-"""Pool and vault reconciliation engine for Pelago 1.2.0."""
+"""Pool and vault reconciliation engine for Pelago."""
 
 from __future__ import annotations
 
@@ -211,7 +211,7 @@ class _SimCounters:
 
 
 class _VaultLogger:
-    """Per-vault logger implementing 0.5.5 [NO-CHANGE]/[RESUME] log silencing."""
+    """Per-vault logger implementing [NO-CHANGE]/[RESUME] log silencing."""
 
     def __init__(
         self,
@@ -423,7 +423,7 @@ def _log_lock_busy(vault: VaultConfig, backend: SystemBackend, msg: str) -> None
         return
     now_ep = float(backend.now())
     try:
-        with VaultStateDB(vault.name, vault_user=vault.user) as db:
+        with VaultStateDB(vault.name) as db:
             st = db.get_log_silence("busy")
             if st is None or st.sig != "BUSY":
                 print(safe_display(msg), flush=True)
@@ -609,7 +609,7 @@ def _open_checked_vault_db(
                 raise sqlite3.DatabaseError("empty 0-byte database file")
         except OSError as exc:
             raise sqlite3.DatabaseError(str(exc)) from exc
-    db = VaultStateDB(vault.name, readonly=readonly, vault_user=vault.user)
+    db = VaultStateDB(vault.name, readonly=readonly)
     try:
         if run_quick_check and db.exists:
             ok, qc_detail = db.quick_integrity_check()
@@ -1615,7 +1615,7 @@ def _find_unbacked_warm_vaults(
         sync_delay = sib.staging.sync_delay_seconds
 
         try:
-            with VaultStateDB(sib.name, readonly=True, vault_user=sib.user) as sdb:
+            with VaultStateDB(sib.name, readonly=True) as sdb:
                 for sp in warm_specs:
                     s_dir = sp.path.rstrip("/")
                     try:
@@ -2464,8 +2464,7 @@ def _collect_tree_fileinfo_manifest(
             continue
         for entry in entries:
             if (
-                entry.name == ".pelago-meta"
-                or entry.name == CONFLICT_DIR_NAME
+                entry.name == CONFLICT_DIR_NAME
                 or entry.name.startswith(".rebalance.")
             ):
                 continue
@@ -6332,7 +6331,7 @@ def _reclaim_pool_staging_space(
                 )
                 if not removed:
                     continue
-                with VaultStateDB(sib.name, vault_user=sib.user) as sdb:
+                with VaultStateDB(sib.name) as sdb:
                     sdb.delete_catalog_entry(sib_sdir, fi.rel_path)
 
         snapshot.apply_delete(sib.name, sib_sdir, fi.rel_path, fi.size_bytes, s_root)

@@ -86,11 +86,7 @@ _pelago() {
       mapfile -t COMPREPLY < <(compgen -W "status init setup hot-add hot-remove cordon uncordon drain remove-disk reconcile stage-add stage-remove mirror-add mirror-remove import ${pools} --all --disks-base --label-prefix --filesystem --fs --mkfs-args --ext4-args --force --ttl --min-free --high-water --low-water --backfill-age --backfill-max-pct --skip-flush --skip-drain --transient --mode --max-delete-pct --stale-after --include --require-mount --plan --full-scan --force-prune --json --simulate --dry-run --help" -- "${cur}")
       ;;
     config)
-      if [[ " ${COMP_WORDS[*]} " == *" migrate "* && "${cur}" != -* ]]; then
-        mapfile -t COMPREPLY < <(compgen -f -- "${cur}")
-      else
-        mapfile -t COMPREPLY < <(compgen -W "migrate --all --dry-run --simulate --quiet -q --overwrite --json --help" -- "${cur}")
-      fi
+      mapfile -t COMPREPLY < <(compgen -W "--help" -- "${cur}")
       ;;
     setup)
       mapfile -t COMPREPLY < <(compgen -W "${vaults} --skip-fail-test --simulate --dry-run --help" -- "${cur}")

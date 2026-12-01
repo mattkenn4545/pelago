@@ -638,7 +638,7 @@ class TestSyncBackfillAndSafeRemove(unittest.TestCase):
 
 
 class TestCopierHardeningAndConflicts(unittest.TestCase):
-    """Tests for 1.1.0 copier hardening, small-file sync, conflicts, and skip_relpaths."""
+    """Tests for copier hardening, small-file sync, conflicts, and skip_relpaths."""
 
     def test_compute_file_blake2b_streaming_fadvise_cancel_and_specials(self) -> None:
         with tempfile.TemporaryDirectory() as td:

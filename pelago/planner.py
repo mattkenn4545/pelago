@@ -109,7 +109,7 @@ class ReapableHeadroomSummary:
 
 
 def effective_priority(vault: VaultConfig) -> int:
-    """Compute 0.5.5-compatible tiered priority: tier * 100000 + rebalance.priority."""
+    """Compute tiered priority: tier * 100000 + rebalance.priority."""
     repl = vault.storage.replication
     if repl > 1:
         tier = 2

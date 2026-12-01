@@ -186,7 +186,7 @@ if [[ -f "${dist_dir}/pelago_${version}_all.deb" ]]; then
     fail "pelago Depends missing python3: ${core_deps}"
   for dropped_dep in attr rsync screen; do
     if grep -Eq "(^|, )[[:space:]]*${dropped_dep}(\b| )" <<< "${core_deps}"; then
-      fail "pelago Depends must NOT contain legacy dependency '${dropped_dep}': ${core_deps}"
+      fail "pelago Depends must NOT contain dropped dependency '${dropped_dep}': ${core_deps}"
     fi
   done
 
@@ -293,28 +293,12 @@ exit 0
 MOCK_EOF
 chmod 0755 "${mock_bin}/py3clean"
 
-# Never touch host /usr/bin/pelago during sandbox test: use repo 0.6.0 CLI if ready,
-# otherwise delegate `config migrate` to pelago.conf_migrate directly.
-if [[ -f "${REPO_ROOT}/pelago/cli.py" ]]; then
-  cat << MOCK_EOF > "${mock_bin}/pelago"
+# Never touch host /usr/bin/pelago during sandbox test: use repo CLI if ready.
+cat << MOCK_EOF > "${mock_bin}/pelago"
 #!/usr/bin/env bash
 echo "pelago \$*" >> "\${MOCK_LOG_FILE}"
 PYTHONPATH="${REPO_ROOT}" exec "${REPO_ROOT}/bin/pelago" "\$@"
 MOCK_EOF
-else
-  cat << MOCK_EOF > "${mock_bin}/pelago"
-#!/usr/bin/env python3
-import os, sys
-from pathlib import Path
-with open(os.environ["MOCK_LOG_FILE"], "a", encoding="utf-8") as fh:
-    fh.write(f"pelago {' '.join(sys.argv[1:])}\n")
-sys.path.insert(0, "${REPO_ROOT}")
-if len(sys.argv) >= 3 and sys.argv[1] == "config" and sys.argv[2] == "migrate":
-    from pelago.conf_migrate import migrate_all_configs
-    migrate_all_configs(quiet="--quiet" in sys.argv)
-sys.exit(0)
-MOCK_EOF
-fi
 chmod 0755 "${mock_bin}/pelago"
 
 bash -c 'while true; do sleep 1; done' &
@@ -328,37 +312,29 @@ cleanup_mock_service() {
 }
 trap 'cleanup_mock_service; rm -rf "${tmpdir}"' EXIT
 
-# Pre-existing standalone vault + timer, shared-pool vault + timer, and legacy rebalance timer
+# Pre-existing standalone vault + timer and shared-pool vault + timer
 ln -sf "/usr/lib/systemd/system/pelago-reconcile@.timer" \
   "${mock_timers}/pelago-reconcile@plots.timer"
-cat << 'CONF_EOF' > "${mock_vaults}/plots.conf"
-VAULT_NAME="plots"
-REBALANCE_ENABLED=1
-COLOCATE_DEPTH=0
-CONF_EOF
+cat << 'TOML_EOF' > "${mock_vaults}/plots.toml"
+name = "plots"
+mount = "/mnt/plots"
+TOML_EOF
 
-cat << 'CONF_EOF' > "${mock_pools}/main.conf"
-POOL_NAME="main"
-DISK_MOUNT_BASE="/mnt/main-disks"
-VAULT_DISKS=("01:/dev/disk/by-id/fake-01")
-CONF_EOF
+cat << 'TOML_EOF' > "${mock_pools}/main.toml"
+name = "main"
+disk_mount_base = "/mnt/main-disks"
+[[disks]]
+slot = "01"
+device = "/dev/disk/by-id/fake-01"
+TOML_EOF
 
-ln -sf "/usr/lib/systemd/system/pelago-reconcile@.timer" \
-  "${mock_timers}/pelago-reconcile@media.timer"
-cat << 'CONF_EOF' > "${mock_vaults}/media.conf"
-VAULT_NAME="media"
-DISK_POOL="main"
-REBALANCE_ENABLED=1
-COLOCATE_DEPTH=2
-CONF_EOF
-
-ln -sf "/usr/lib/systemd/system/pelago-rebalance@.timer" \
-  "${mock_timers}/pelago-rebalance@archive.timer"
-cat << 'CONF_EOF' > "${mock_vaults}/archive.conf"
-VAULT_NAME="archive"
-REBALANCE_ENABLED=1
-COLOCATE_DEPTH=0
-CONF_EOF
+ln -sf "/usr/lib/systemd/system/pelago-pool-reconcile@.timer" \
+  "${mock_timers}/pelago-pool-reconcile@main.timer"
+cat << 'TOML_EOF' > "${mock_vaults}/media.toml"
+name = "media"
+pool = "main"
+mount = "/mnt/media"
+TOML_EOF
 
 ctrl_pelago="${tmpdir}/sim_pelago"
 mkdir -p "${ctrl_pelago}"
@@ -368,14 +344,6 @@ else
   cp "${REPO_ROOT}/debian/pelago.postinst" "${ctrl_pelago}/postinst"
   cp "${REPO_ROOT}/debian/pelago.prerm" "${ctrl_pelago}/prerm"
   cp "${REPO_ROOT}/debian/pelago.postrm" "${ctrl_pelago}/postrm"
-fi
-
-ctrl_chia="${tmpdir}/sim_chia"
-mkdir -p "${ctrl_chia}"
-if [[ -f "${dist_dir}/pelago-chia_${version}_all.deb" ]]; then
-  dpkg-deb -e "${dist_dir}/pelago-chia_${version}_all.deb" "${ctrl_chia}"
-else
-  cp "${REPO_ROOT}/debian/pelago-chia.postinst" "${ctrl_chia}/postinst"
 fi
 
 export MOCK_LOG_FILE="${log_file}"
@@ -389,29 +357,23 @@ export PELAGO_SYSTEMD_WANTS_DIR="${mock_timers}"
 export PELAGO_RUN_SYSTEMD_DIR="${mock_run}"
 export PELAGO_SANDBOX=1
 
-echo "Simulating upgrade: running pelago.postinst configure 0.5.5..."
-sh "${ctrl_pelago}/postinst" configure "0.5.5"
+echo "Simulating configure: running pelago.postinst configure 1.0.0..."
+sh "${ctrl_pelago}/postinst" configure "1.0.0"
 
 kill -0 "${MOCK_SERVICE_PID}" 2>/dev/null || \
   fail "Mock rebalance service process was terminated during pelago postinst configure!"
 
-# Verify py3compile ran and configs migrated cleanly inside sandbox
+# Verify py3compile ran and configs/timers remain intact inside sandbox
 grep -Fq "py3compile -p pelago /usr/share/pelago" "${log_file}" || \
   fail "pelago.postinst did not invoke py3compile -p pelago /usr/share/pelago"
 assert_exists "${mock_vaults}/plots.toml"
 assert_exists "${mock_vaults}/media.toml"
-assert_exists "${mock_vaults}/archive.toml"
 assert_exists "${mock_pools}/main.toml"
-
-# Standalone timer preserved; legacy pelago-rebalance@ migrated; shared-pool timer migrated
 assert_exists "${mock_timers}/pelago-reconcile@plots.timer"
-assert_exists "${mock_timers}/pelago-reconcile@archive.timer"
-assert_not_exists "${mock_timers}/pelago-rebalance@archive.timer"
 assert_exists "${mock_timers}/pelago-pool-reconcile@main.timer"
-assert_not_exists "${mock_timers}/pelago-reconcile@media.timer"
 
 echo "Simulating upgrade: running pelago.prerm upgrade 1.0.0..."
-sh "${ctrl_pelago}/prerm" upgrade "0.6.0"
+sh "${ctrl_pelago}/prerm" upgrade "1.0.0"
 
 kill -0 "${MOCK_SERVICE_PID}" 2>/dev/null || \
   fail "Mock rebalance service process was terminated during pelago prerm upgrade!"
@@ -419,22 +381,15 @@ grep -Fq "py3clean -p pelago" "${log_file}" || \
   fail "pelago.prerm did not invoke py3clean -p pelago"
 
 echo "Simulating upgrade: running pelago.postrm upgrade 1.0.0..."
-sh "${ctrl_pelago}/postrm" upgrade "0.6.0"
+sh "${ctrl_pelago}/postrm" upgrade "1.0.0"
 
 kill -0 "${MOCK_SERVICE_PID}" 2>/dev/null || \
   fail "Mock rebalance service process was terminated during pelago postrm upgrade!"
 assert_exists "${mock_timers}/pelago-reconcile@plots.timer"
 assert_exists "${mock_timers}/pelago-pool-reconcile@main.timer"
 
-echo "Simulating upgrade: running pelago-chia.postinst configure 0.5.5..."
-sh "${ctrl_chia}/postinst" configure "0.5.5"
-
-kill -0 "${MOCK_SERVICE_PID}" 2>/dev/null || \
-  fail "Mock rebalance service process was terminated during pelago-chia postinst configure!"
-assert_exists "${mock_timers}/pelago-reconcile@plots.timer"
-
 echo "Simulating purge: running pelago.postrm purge 1.0.0..."
-sh "${ctrl_pelago}/postrm" purge "0.6.0"
+sh "${ctrl_pelago}/postrm" purge "1.0.0"
 
 kill -0 "${MOCK_SERVICE_PID}" 2>/dev/null || \
   fail "Mock rebalance service process was terminated during pelago postrm purge!"
@@ -451,7 +406,7 @@ fi
 
 cleanup_mock_service
 
-echo "PASS: Package upgrade & purge simulation confirmed running services untouched, configs/timers migrated cleanly."
+echo "PASS: Package configure, upgrade & purge simulation confirmed running services and configs/timers preserved cleanly."
 
 echo "=== Packaging Test: 6. Host Invariant Safety Verification ==="
 if command -v findmnt >/dev/null 2>&1; then

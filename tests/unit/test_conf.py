@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import io
 import os
 import stat
 import tempfile
@@ -18,7 +17,6 @@ from pelago.conf import (
     build_mergerfs_options,
     derive_create_policy,
     format_size_compact,
-    infer_strategy_from_mergerfs_options,
     list_pools,
     list_presets,
     list_vaults,
@@ -218,26 +216,10 @@ class TestPathAndUtilityHelpers(unittest.TestCase):
         with self.assertRaises(ConfigError):
             normalize_abs_path("/mnt/bad:colon", label="mount")
 
-    def test_format_size_compact_and_infer_strategy(self) -> None:
+    def test_format_size_compact(self) -> None:
         self.assertEqual(format_size_compact(100 * GIB), "100G")
         self.assertEqual(format_size_compact(2 * TIB), "2T")
         self.assertEqual(format_size_compact(512 * MIB), "512M")
-        self.assertEqual(
-            infer_strategy_from_mergerfs_options("category.create=mfs,minfreespace=100G"),
-            BalanceStrategy.EQUAL_FREE,
-        )
-        self.assertEqual(
-            infer_strategy_from_mergerfs_options("defaults,category.create=pfrd"),
-            BalanceStrategy.EQUAL_USED_PCT,
-        )
-        self.assertEqual(
-            infer_strategy_from_mergerfs_options("category.create=lus"),
-            BalanceStrategy.EQUAL_USED,
-        )
-        self.assertEqual(
-            infer_strategy_from_mergerfs_options("category.create=eplfs"),
-            BalanceStrategy.PACK,
-        )
 
 
 class TestPoolAndVaultRoundTrip(unittest.TestCase):
@@ -369,8 +351,9 @@ class TestPoolAndVaultRoundTrip(unittest.TestCase):
             tmp = Path(td)
             share_dir = tmp / "share"
             (share_dir / "presets").mkdir(parents=True)
-            (share_dir / "presets" / "chia.conf").write_text("# preset\n", encoding="utf-8")
+            (share_dir / "presets" / "chia.toml").write_text("# preset\n", encoding="utf-8")
             (share_dir / "presets" / "media.toml").write_text("# preset\n", encoding="utf-8")
+            (share_dir / "presets" / "ignored.conf").write_text("# ignored\n", encoding="utf-8")
             self.assertEqual(list_presets(share_dir=share_dir), ["chia", "media"])
 
             base = merge_stage_spec(
@@ -838,13 +821,67 @@ class TestMergerfsOptionsAndCreatePolicy(unittest.TestCase):
             self.assertIn("dropcacheonclose=false", opts2)
             self.assertIn("category.create=ff", opts2)
 
-            v_leg = replace(
-                vault,
-                storage=replace(
-                    vault.storage, legacy_mergerfs_options="defaults,category.create=ff,fsname=@VAULT_NAME@"
-                ),
+
+class TestVaultEdgeCasesAndAudits(unittest.TestCase):
+    def test_audit_regressions_branch_subdir_and_clamped_low_water(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            pool_dir = tmp / "pools.d"
+            conf_dir = tmp / "vaults.d"
+            pool = _make_sample_pool(tmp, "p1")
+            save_pool_config(pool, pool_dir=pool_dir)
+
+            # Multi-segment and dotted branch_subdir supported in TOML
+            for sub in ("team/media", "v1.data"):
+                vc = VaultConfig(
+                    name=f"v_{sub.replace('/', '_').replace('.', '_')}",
+                    pool="p1",
+                    mount=str(tmp / "mnt" / sub),
+                    branch_subdir=sub,
+                )
+                p = save_vault_config(vc, conf_dir=conf_dir)
+                loaded = load_vault_config(p, pool_dir=pool_dir)
+                self.assertEqual(loaded.branch_subdir, sub)
+
+            # Sibling with branch_subdir="" defaults to "data" and collides with another "data" vault
+            (conf_dir / "v_empty_sub.toml").write_text(
+                f'name = "v_empty_sub"\npool = "p1"\nmount = "{tmp}/mnt/es"\nbranch_subdir = ""\n',
+                encoding="utf-8",
             )
-            self.assertEqual(build_mergerfs_options(v_leg), "defaults,category.create=ff,fsname=media")
+            with self.assertRaises(ConfigError):
+                save_vault_config(
+                    VaultConfig(
+                        name="v_data_dup",
+                        pool="p1",
+                        mount=str(tmp / "mnt" / "dup"),
+                        branch_subdir="data",
+                    ),
+                    conf_dir=conf_dir,
+                )
+
+            # Implicit low_water_pct clamped <= high_water_pct stays non-sticky across save/reload/update
+            (conf_dir / "v_clamp.toml").write_text(
+                f'name = "v_clamp"\npool = "p1"\nmount = "{tmp}/mnt/clamp"\n'
+                'branch_subdir = "clamp"\n[staging]\nhigh_water_pct = 50\n',
+                encoding="utf-8",
+            )
+            loaded_clamp = load_vault_config("v_clamp", conf_dir=conf_dir, pool_dir=pool_dir)
+            self.assertFalse(loaded_clamp.staging.low_water_explicit)
+            self.assertEqual(loaded_clamp.resolved_staging[0].low_water_pct, 50)
+
+            save_vault_config(loaded_clamp, conf_dir=conf_dir)
+            reloaded = load_vault_config("v_clamp", conf_dir=conf_dir, pool_dir=pool_dir)
+            self.assertFalse(reloaded.staging.low_water_explicit)
+
+            updated = update_vault_config(
+                "v_clamp",
+                {"staging": {"high_water_pct": 40}},
+                conf_dir=conf_dir,
+                pool_dir=pool_dir,
+            )
+            self.assertFalse(updated.staging.low_water_explicit)
+            self.assertEqual(updated.resolved_staging[0].high_water_pct, 40)
+            self.assertEqual(updated.resolved_staging[0].low_water_pct, 40)
 
 
 class TestIntegrityConfigAndPresets(unittest.TestCase):

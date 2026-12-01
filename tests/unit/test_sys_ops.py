@@ -100,7 +100,7 @@ class TestFhsPaths(unittest.TestCase):
     """Test dynamic FHS path resolution and environment overrides."""
 
     def test_version_and_defaults(self) -> None:
-        self.assertEqual(pelago.__version__, "1.2.0")
+        self.assertEqual(pelago.__version__, "1.0.0")
         env_keys = (
             "PELAGO_CONF_DIR",
             "PELAGO_POOL_DIR",
@@ -151,7 +151,7 @@ class TestFhsPaths(unittest.TestCase):
 
 
 class TestModelsAndParsers(unittest.TestCase):
-    """Test 0.5.5-compatible parsers, formatters, validators, and domain models."""
+    """Test parsers, formatters, validators, and domain models."""
 
     def test_parse_size(self) -> None:
         self.assertEqual(parse_size(0), 0)

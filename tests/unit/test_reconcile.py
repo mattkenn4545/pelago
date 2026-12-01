@@ -512,7 +512,7 @@ class TestRecoveryConsolidationReplicationAndReap(_ReconcileTestBase):
 
         self.assertEqual(reconcile_vault("docs"), 0)
 
-        # 1.1.0 file-level 3-way sync: newer e01 wins while OLD loser is archived in .pelago-conflicts/,
+        # File-level 3-way sync: newer e01 wins while OLD loser is archived in .pelago-conflicts/,
         # unmanifested extra.mkv on disk02 is preserved & union-merged onto disk01, and e02 keeps inode!
         self.assertEqual(
             (self.disks_base / "disk02" / "docs" / "Series" / "e01.mkv").read_bytes(),
@@ -1664,8 +1664,8 @@ class TestSmokeRegressionFixes(_ReconcileTestBase):
         self.assertEqual(len(list(wdisks_base.glob("disk*/va/va_unbacked.bin"))), 1)
 
 
-class TestReplicaConsistency110(_ReconcileTestBase):
-    """Comprehensive tests for Pelago 1.1.0 file-level 3-way replica sync & conflict engine."""
+class TestReplicaConsistency(_ReconcileTestBase):
+    """Comprehensive tests for file-level 3-way replica sync & conflict engine."""
 
     def test_171745_important_repro_union_merge_and_tmp_exclusion(self) -> None:
         disks = (
@@ -2095,7 +2095,7 @@ class TestReplicaConsistency110(_ReconcileTestBase):
 
 
 class TestScrubAndNeverClobber(_ReconcileTestBase):
-    """Tests for 1.1.0 scrub engine, CLI modes, and never-clobber hardening across pelago."""
+    """Tests for scrub engine, CLI modes, and never-clobber hardening across pelago."""
 
     def test_scrub_bitrot_detect_repair_seed_missing_and_cli(self) -> None:
         disks = (
@@ -2793,8 +2793,8 @@ class TestSingleCopyCrashRecoveryHardening(_ReconcileTestBase):
             self.assertEqual(db.count_open_conflicts(), 1)
 
 
-class TestIntegrityAndScaling120(_ReconcileTestBase):
-    """Comprehensive tests for Pelago 1.2.0 scaling, inline BLAKE2b, integrity & DB isolation."""
+class TestIntegrityAndScaling(_ReconcileTestBase):
+    """Comprehensive tests for scaling, inline BLAKE2b, integrity & DB isolation."""
 
     def test_dir_cache_fast_skip_zero_idle_walks_streaming_and_full_scan(self) -> None:
         disks = (

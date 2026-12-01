@@ -1,4 +1,4 @@
-"""SQLite (TRUNCATE, 0644) state persistence and legacy 0.5.5 importer for Pelago."""
+"""SQLite (TRUNCATE, 0644) state persistence for Pelago."""
 
 from __future__ import annotations
 
@@ -19,8 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, Self, TypeVar
 
-from pelago import get_log_dir, get_state_dir
-from pelago.conf import atomic_write_text
+from pelago import get_state_dir
 from pelago.models import (
     ActiveTransfer,
     DbHealthStatus,
@@ -35,7 +34,6 @@ from pelago.models import (
 
 __all__ = [
     "CatalogEntry",
-    "LegacyImportReport",
     "LogSilenceState",
     "MirrorStateRecord",
     "PoolStateDB",
@@ -47,7 +45,6 @@ __all__ = [
 ]
 
 _SURROGATE_PREFIX = "pelago-b64:"
-_NS_PER_SEC = 1_000_000_000
 _INTEGRITY_PACING_PREFIX = "integrity_pacing:"
 _INTEGRITY_PACING_PREFIX_END = "integrity_pacing;"
 _T = TypeVar("_T")
@@ -61,7 +58,6 @@ CREATE TABLE IF NOT EXISTS staging_catalog (
     ctime_ns INTEGER NOT NULL DEFAULT 0,
     ino INTEGER NOT NULL DEFAULT 0,
     blake2b TEXT NOT NULL DEFAULT '',
-    legacy_sec_only INTEGER NOT NULL DEFAULT 0,
     disks_csv TEXT NOT NULL DEFAULT '',
     synced_at REAL NOT NULL DEFAULT 0.0,
     origin TEXT NOT NULL DEFAULT 'write',
@@ -120,6 +116,13 @@ CREATE TABLE IF NOT EXISTS replica_manifest (
     verified_at REAL NOT NULL DEFAULT 0.0,
     PRIMARY KEY (unit_rel, file_rel)
 );
+
+CREATE INDEX IF NOT EXISTS idx_replica_manifest_verified_at
+    ON replica_manifest(verified_at ASC);
+
+CREATE INDEX IF NOT EXISTS idx_replica_manifest_unbaselined
+    ON replica_manifest(unit_rel, file_rel)
+    WHERE entry_type = 'file' AND blake2b = '';
 
 CREATE TABLE IF NOT EXISTS replica_conflicts (
     conflict_id TEXT PRIMARY KEY,
@@ -227,7 +230,6 @@ class CatalogEntry:
     ctime_ns: int = 0
     ino: int = 0
     blake2b: str = ""
-    legacy_sec_only: bool = False
     disks_csv: str = ""
     synced_at: float = 0.0
     origin: str = "write"
@@ -238,17 +240,13 @@ class CatalogEntry:
         return tuple(d for d in self.disks_csv.split(",") if d)
 
     def matches_file(self, size_bytes: int, mtime_ns: int) -> bool:
-        """Return True if size and mtime (with legacy integer-second tolerance) match."""
+        """Return True if size and nanosecond mtime match."""
         return catalog_entry_matches(self, size_bytes, mtime_ns)
 
 
 def catalog_entry_matches(entry: CatalogEntry, size_bytes: int, mtime_ns: int) -> bool:
     """Compare a CatalogEntry against observed file size and nanosecond mtime."""
-    if entry.size_bytes != size_bytes:
-        return False
-    if entry.legacy_sec_only:
-        return (entry.mtime_ns // _NS_PER_SEC) == (mtime_ns // _NS_PER_SEC)
-    return entry.mtime_ns == mtime_ns
+    return entry.size_bytes == size_bytes and entry.mtime_ns == mtime_ns
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,18 +279,6 @@ class LogSilenceState:
     updated_at: float = 0.0
 
 
-@dataclass(frozen=True, slots=True)
-class LegacyImportReport:
-    """Summary of records imported from legacy 0.5.5 flat state files."""
-
-    performed: bool = False
-    catalog_entries: int = 0
-    mirror_states: int = 0
-    log_silence_entries: int = 0
-    log_migrated: bool = False
-    reap_events: int = 0
-
-
 def _pid_is_alive(pid: int) -> bool:
     """Return True if a process with pid appears alive."""
     if pid <= 0:
@@ -312,17 +298,6 @@ def _chunked(items: Sequence[_T], chunk_size: int) -> Iterator[Sequence[_T]]:
         raise ValueError(f"Invalid chunk_size={chunk_size}: must be >= 1.")
     for start in range(0, len(items), chunk_size):
         yield items[start : start + chunk_size]
-
-
-def _is_missing_table_error(exc: sqlite3.OperationalError) -> bool:
-    """Return True when SQLite OperationalError indicates a missing table (v1 ?mode=ro)."""
-    return "no such table" in str(exc).lower()
-
-
-def _is_missing_schema_error(exc: sqlite3.OperationalError) -> bool:
-    """Return True when SQLite OperationalError indicates a missing table or column (v1/v2 ?mode=ro)."""
-    msg = str(exc).lower()
-    return "no such table" in msg or "no such column" in msg
 
 
 class _SQLiteBase:
@@ -376,7 +351,6 @@ class _SQLiteBase:
             conn.executescript(schema_sql)
             conn.execute("BEGIN IMMEDIATE;")
             try:
-                self._post_schema_init(conn, target_schema_version=schema_version)
                 conn.execute(
                     "INSERT INTO db_meta(key, value) VALUES ('schema_version', ?) "
                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value "
@@ -396,12 +370,6 @@ class _SQLiteBase:
             conn.close()
             raise
         self._conn = conn
-
-    def _post_schema_init(
-        self, conn: sqlite3.Connection, *, target_schema_version: str
-    ) -> None:
-        """Hook for subclasses to run idempotent schema migrations atomically."""
-        _ = (conn, target_schema_version)
 
     @property
     def schema_version(self) -> str:
@@ -506,14 +474,9 @@ class _SQLiteBase:
         with self._lock:
             if self._conn is None:
                 return None
-            try:
-                row = self._conn.execute(
-                    "SELECT value FROM db_meta WHERE key = ?;", (key,)
-                ).fetchone()
-            except sqlite3.OperationalError as exc:
-                if _is_missing_schema_error(exc):
-                    return None
-                raise
+            row = self._conn.execute(
+                "SELECT value FROM db_meta WHERE key = ?;", (key,)
+            ).fetchone()
             return str(row["value"]) if row is not None else None
 
     def _set_meta(self, conn: sqlite3.Connection, key: str, value: str) -> None:
@@ -522,195 +485,6 @@ class _SQLiteBase:
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
             (key, value),
         )
-
-
-def _user_home_for_vault(vault_user: str | None) -> Path | None:
-    """Resolve user home directory when vault_user is provided."""
-    if not vault_user:
-        return None
-    try:
-        return Path(pwd.getpwnam(vault_user).pw_dir)
-    except KeyError:
-        return None
-
-
-def _resolve_default_vault_legacy_dirs(
-    vault_name: str,
-    state_dir: Path,
-    *,
-    explicit_state_dir: bool,
-    vault_user: str | None,
-) -> list[Path]:
-    """Resolve candidate legacy vault state dirs without leaking live user state into tests."""
-    candidates: list[Path] = []
-    state_sub = state_dir / vault_name
-    candidates.append(state_sub)
-
-    in_test_env = (
-        explicit_state_dir
-        or bool(os.environ.get("PELAGO_STATE_DIR"))
-        or os.environ.get("PELAGO_TEST_MODE") == "1"
-    )
-    if not in_test_env:
-        xdg = os.environ.get("XDG_STATE_HOME", "").strip()
-        if xdg:
-            candidates.append(Path(xdg) / "pelago" / vault_name)
-        else:
-            user_home = _user_home_for_vault(vault_user) or Path.home()
-            candidates.append(user_home / ".local" / "state" / "pelago" / vault_name)
-    elif os.environ.get("XDG_STATE_HOME", "").strip():
-        candidates.append(Path(os.environ["XDG_STATE_HOME"].strip()) / "pelago" / vault_name)
-
-    deduped: list[Path] = []
-    seen: set[Path] = set()
-    for p in candidates:
-        if p not in seen:
-            seen.add(p)
-            deduped.append(p)
-    return deduped
-
-
-def _parse_catalog_file(cat_file: Path) -> list[CatalogEntry]:
-    """Parse a legacy 0.5.5 .catalog TSV file into CatalogEntry rows."""
-    lines = cat_file.read_text(encoding="utf-8", errors="surrogateescape").splitlines()
-    stage_root = ""
-    entries: list[CatalogEntry] = []
-    for line in lines:
-        if line.startswith("# pelago-stage-catalog"):
-            marker = " dir="
-            idx = line.find(marker)
-            if idx >= 0:
-                stage_root = line[idx + len(marker) :].strip()
-            continue
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split("\t")
-        if len(parts) < 5:
-            continue
-        rel_path = parts[0]
-        if not rel_path:
-            continue
-        try:
-            size_bytes = int(parts[1])
-            mtime_sec = int(parts[2])
-            synced_sec = float(int(parts[4]))
-        except ValueError:
-            continue
-        disks_csv = parts[3] if len(parts) > 3 else ""
-        origin = parts[5] if len(parts) > 5 and parts[5] else "write"
-        entries.append(
-            CatalogEntry(
-                stage_root=stage_root,
-                rel_path=rel_path,
-                size_bytes=size_bytes,
-                mtime_ns=mtime_sec * _NS_PER_SEC,
-                ctime_ns=0,
-                ino=0,
-                blake2b="",
-                legacy_sec_only=True,
-                disks_csv=disks_csv,
-                synced_at=synced_sec,
-                origin=origin,
-            )
-        )
-    return entries
-
-
-def _parse_mirror_state_file(state_file: Path) -> MirrorStateRecord | None:
-    """Parse a legacy 0.5.5 mirrors/<key>.state TSV file."""
-    text = state_file.read_text(encoding="utf-8", errors="surrogateescape").strip("\r\n")
-    if not text:
-        return None
-    first_line = text.splitlines()[0]
-    parts = first_line.split("\t")
-    if len(parts) < 10:
-        return None
-    dest_path = parts[9]
-    if not dest_path:
-        return None
-
-    def _to_int(s: str) -> int:
-        try:
-            return int(s)
-        except ValueError:
-            return 0
-
-    return MirrorStateRecord(
-        dest_path=dest_path,
-        status=_sanitize_utf8_text(parts[0]),
-        last_ok=float(_to_int(parts[1])),
-        last_attempt=float(_to_int(parts[2])),
-        copied_units=_to_int(parts[3]),
-        copied_bytes=_to_int(parts[4]),
-        deleted_units=_to_int(parts[5]),
-        pending_units=_to_int(parts[6]),
-        pending_bytes=_to_int(parts[7]),
-        last_err=_sanitize_utf8_text(parts[8]),
-        updated_at=float(_to_int(parts[2])),
-    )
-
-
-def _parse_log_silence_file(log_file: Path, *, channel: str) -> LogSilenceState | None:
-    """Parse a legacy 0.5.5 reconcile-log.state or reconcile-busy.state file."""
-    text = log_file.read_text(encoding="utf-8", errors="surrogateescape").strip("\r\n")
-    if not text:
-        return None
-    parts = text.splitlines()[0].split("\t")
-    if len(parts) < 5:
-        return None
-    try:
-        first_ts = float(int(parts[2])) if parts[2] else 0.0
-    except ValueError:
-        first_ts = 0.0
-    try:
-        silenced = int(parts[3]) != 0
-    except ValueError:
-        silenced = False
-    try:
-        suppressed = int(parts[4])
-    except ValueError:
-        suppressed = 0
-    return LogSilenceState(
-        channel=channel,
-        sig=parts[0],
-        tag=parts[1],
-        first_ts=first_ts,
-        silenced=silenced,
-        suppressed_count=suppressed,
-        updated_at=first_ts,
-    )
-
-
-def _parse_reap_log_line(line: str, *, pool_name: str) -> ReapEvent | None:
-    """Parse one line of legacy pool-<pool>-reap.log."""
-    stripped = line.rstrip("\r\n")
-    if not stripped:
-        return None
-    parts = stripped.split("\t")
-    if len(parts) < 7:
-        return None
-    ts_raw, src_vault, target_vault, disk, unit_type, rel_path, size_raw = parts[:7]
-    try:
-        ts = datetime.strptime(ts_raw, "%Y-%m-%d %H:%M:%S").timestamp()
-    except ValueError:
-        try:
-            ts = float(ts_raw)
-        except ValueError:
-            return None
-    try:
-        size_bytes = int(size_raw)
-    except ValueError:
-        return None
-    return ReapEvent(
-        timestamp=ts,
-        pool_name=pool_name,
-        src_vault=src_vault,
-        target_vault=target_vault,
-        disk=disk,
-        unit_type=unit_type,
-        rel_path=rel_path,
-        size_bytes=size_bytes,
-    )
 
 
 class VaultStateDB(_SQLiteBase):
@@ -722,67 +496,16 @@ class VaultStateDB(_SQLiteBase):
         state_dir: Path | str | None = None,
         *,
         readonly: bool = False,
-        legacy_dir: Path | str | None = None,
-        log_dir: Path | str | None = None,
-        vault_user: str | None = None,
-        auto_import: bool = True,
     ) -> None:
         validate_name(vault_name)
         self._vault_name = vault_name
-        self._explicit_state_dir = state_dir is not None
         self._state_dir = Path(state_dir) if state_dir is not None else get_state_dir()
-        self._log_dir_override = Path(log_dir) if log_dir is not None else None
-        self._vault_user = vault_user
         db_path = self._state_dir / "vaults" / f"{vault_name}.db"
         super().__init__(
             db_path,
             schema_sql=_VAULT_SCHEMA_SQL,
             readonly=readonly,
-            schema_version="3",
-        )
-
-        if auto_import and not readonly:
-            self._auto_import_legacy(legacy_dir=legacy_dir)
-
-    def _post_schema_init(
-        self, conn: sqlite3.Connection, *, target_schema_version: str
-    ) -> None:
-        """Atomically migrate v1/v2 vault DBs to schema v3 (verified_at, indexes, dir_cache)."""
-        _ = target_schema_version
-        meta_row = conn.execute(
-            "SELECT value FROM db_meta WHERE key = 'schema_version';"
-        ).fetchone()
-        try:
-            prev_ver = int(str(meta_row["value"])) if meta_row is not None else 0
-        except ValueError:
-            prev_ver = 0
-
-        cols = {
-            str(r["name"])
-            for r in conn.execute("PRAGMA table_info(replica_manifest);").fetchall()
-        }
-        added_verified_at = False
-        if "verified_at" not in cols:
-            conn.execute(
-                "ALTER TABLE replica_manifest ADD COLUMN verified_at REAL NOT NULL DEFAULT 0.0;"
-            )
-            added_verified_at = True
-
-        if added_verified_at or (0 < prev_ver < 3):
-            conn.execute(
-                "UPDATE replica_manifest SET verified_at = synced_at "
-                "WHERE blake2b != '' AND verified_at = 0.0;"
-            )
-
-        conn.execute("DROP INDEX IF EXISTS idx_replica_manifest_unit;")
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_replica_manifest_verified_at "
-            "ON replica_manifest(verified_at ASC);"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_replica_manifest_unbaselined "
-            "ON replica_manifest(unit_rel, file_rel) "
-            "WHERE entry_type = 'file' AND blake2b = '';"
+            schema_version="1",
         )
 
     @property
@@ -794,215 +517,6 @@ class VaultStateDB(_SQLiteBase):
     def state_dir(self) -> Path:
         """Return the root Pelago state directory."""
         return self._state_dir
-
-    def _effective_log_dir(self) -> Path:
-        if self._log_dir_override is not None:
-            return self._log_dir_override
-        if self._explicit_state_dir:
-            if os.environ.get("PELAGO_LOG_DIR"):
-                return get_log_dir()
-            return self._state_dir / "log"
-        return get_log_dir()
-
-    def is_legacy_imported(self) -> bool:
-        """Return True if one-time legacy state migration has already completed."""
-        return self._get_meta("legacy_imported") == "1"
-
-    def _auto_import_legacy(self, *, legacy_dir: Path | str | None) -> None:
-        if self.is_legacy_imported():
-            return
-        if legacy_dir is not None:
-            self.import_legacy(legacy_dir)
-            return
-        candidates = _resolve_default_vault_legacy_dirs(
-            self._vault_name,
-            self._state_dir,
-            explicit_state_dir=self._explicit_state_dir,
-            vault_user=self._vault_user,
-        )
-        for cand in candidates:
-            if cand.is_dir() and self._has_legacy_artifacts(cand):
-                self.import_legacy(cand)
-                break
-
-    @staticmethod
-    def _has_legacy_artifacts(d: Path) -> bool:
-        return any(
-            [
-                (d / "staging").is_dir(),
-                (d / "mirrors").is_dir(),
-                (d / "reconcile-log.state").is_file(),
-                (d / "reconcile-busy.state").is_file(),
-                (d / "rebalance.log").is_file(),
-            ]
-        )
-
-    def _resolve_legacy_source_dir(self, legacy_dir: Path | str | None) -> Path | None:
-        if legacy_dir is not None:
-            base = Path(legacy_dir)
-            if not base.is_dir():
-                return None
-            if self._has_legacy_artifacts(base):
-                return base
-            nested = base / self._vault_name
-            if nested.is_dir():
-                return nested
-            return base
-        for cand in _resolve_default_vault_legacy_dirs(
-            self._vault_name,
-            self._state_dir,
-            explicit_state_dir=self._explicit_state_dir,
-            vault_user=self._vault_user,
-        ):
-            if cand.is_dir() and self._has_legacy_artifacts(cand):
-                return cand
-        return None
-
-    def import_legacy(
-        self,
-        legacy_dir: Path | str | None = None,
-        *,
-        log_dir: Path | str | None = None,
-        vault_user: str | None = None,
-        force: bool = False,
-    ) -> LegacyImportReport:
-        """Idempotently migrate 0.5.5 .catalog, .state, reconcile-log.state, and rebalance.log."""
-        self._require_rw()
-        if not force and self.is_legacy_imported():
-            return LegacyImportReport(performed=False)
-
-        if vault_user is not None:
-            self._vault_user = vault_user
-        src_dir = self._resolve_legacy_source_dir(legacy_dir)
-        if src_dir is None:
-            return LegacyImportReport(performed=False)
-
-        cat_entries: list[CatalogEntry] = []
-        staging_dir = src_dir / "staging"
-        if staging_dir.is_dir():
-            for cat_file in sorted(staging_dir.glob("*.catalog")):
-                if cat_file.is_file():
-                    cat_entries.extend(_parse_catalog_file(cat_file))
-
-        mir_records: list[MirrorStateRecord] = []
-        mirrors_dir = src_dir / "mirrors"
-        if mirrors_dir.is_dir():
-            for st_file in sorted(mirrors_dir.glob("*.state")):
-                if st_file.is_file():
-                    rec = _parse_mirror_state_file(st_file)
-                    if rec is not None:
-                        mir_records.append(rec)
-
-        log_states: list[LogSilenceState] = []
-        for fname, chan in (
-            ("reconcile-log.state", "reconcile"),
-            ("reconcile-busy.state", "busy"),
-        ):
-            lf = src_dir / fname
-            if lf.is_file():
-                parsed = _parse_log_silence_file(lf, channel=chan)
-                if parsed is not None:
-                    log_states.append(parsed)
-
-        cat_dedup = list({(e.stage_root, e.rel_path): e for e in cat_entries}.values())
-        mir_dedup = list({r.dest_path: r for r in mir_records}.values())
-        log_dedup = list({s.channel: s for s in log_states}.values())
-
-        cat_cnt = 0
-        mir_cnt = 0
-        sil_cnt = 0
-        with self._write_tx() as conn:
-            if force:
-                conn.execute("DELETE FROM staging_catalog;")
-                conn.execute("DELETE FROM mirror_state;")
-                conn.execute("DELETE FROM log_silence;")
-
-            for entry in cat_dedup:
-                cur = conn.execute(
-                    "INSERT OR REPLACE INTO staging_catalog("
-                    "stage_root, rel_path, size_bytes, mtime_ns, ctime_ns, ino, "
-                    "blake2b, legacy_sec_only, disks_csv, synced_at, origin"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
-                    (
-                        encode_fs_text(entry.stage_root),
-                        encode_fs_text(entry.rel_path),
-                        entry.size_bytes,
-                        entry.mtime_ns,
-                        entry.ctime_ns,
-                        entry.ino,
-                        entry.blake2b,
-                        1 if entry.legacy_sec_only else 0,
-                        entry.disks_csv,
-                        entry.synced_at,
-                        entry.origin,
-                    ),
-                )
-                cat_cnt += cur.rowcount
-
-            for rec in mir_dedup:
-                cur = conn.execute(
-                    "INSERT OR REPLACE INTO mirror_state("
-                    "dest_path, status, last_ok, last_attempt, copied_units, copied_bytes, "
-                    "deleted_units, pending_units, pending_bytes, last_err, updated_at"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
-                    (
-                        encode_fs_text(rec.dest_path),
-                        _sanitize_utf8_text(rec.status),
-                        rec.last_ok,
-                        rec.last_attempt,
-                        rec.copied_units,
-                        rec.copied_bytes,
-                        rec.deleted_units,
-                        rec.pending_units,
-                        rec.pending_bytes,
-                        _sanitize_utf8_text(rec.last_err),
-                        rec.updated_at,
-                    ),
-                )
-                mir_cnt += cur.rowcount
-
-            for st in log_dedup:
-                cur = conn.execute(
-                    "INSERT OR REPLACE INTO log_silence("
-                    "channel, sig, tag, first_ts, silenced, suppressed_count, updated_at"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?);",
-                    (
-                        st.channel,
-                        _sanitize_utf8_text(st.sig),
-                        _sanitize_utf8_text(st.tag),
-                        st.first_ts,
-                        1 if st.silenced else 0,
-                        st.suppressed_count,
-                        st.updated_at,
-                    ),
-                )
-                sil_cnt += cur.rowcount
-
-            self._set_meta(conn, "legacy_imported", "1")
-            self._set_meta(conn, "legacy_source_dir", encode_fs_text(str(src_dir)))
-
-        log_migrated = False
-        legacy_log = src_dir / "rebalance.log"
-        if legacy_log.is_file():
-            target_log_dir = Path(log_dir) if log_dir is not None else self._effective_log_dir()
-            target_log = target_log_dir / f"{self._vault_name}.log"
-            raw_text = legacy_log.read_text(encoding="utf-8", errors="replace")
-            if not target_log.exists() or (raw_text and target_log.stat().st_size == 0):
-                atomic_write_text(target_log, raw_text, mode=0o644)
-                log_migrated = True
-            elif force and raw_text:
-                existing_text = target_log.read_text(encoding="utf-8", errors="replace")
-                combined = raw_text + ("" if raw_text.endswith("\n") else "\n") + existing_text
-                atomic_write_text(target_log, combined, mode=0o644)
-                log_migrated = True
-
-        return LegacyImportReport(
-            performed=True,
-            catalog_entries=cat_cnt,
-            mirror_states=mir_cnt,
-            log_silence_entries=sil_cnt,
-            log_migrated=log_migrated,
-        )
 
     # --- staging_catalog ---
 
@@ -1016,7 +530,6 @@ class VaultStateDB(_SQLiteBase):
             ctime_ns=int(row["ctime_ns"]),
             ino=int(row["ino"]),
             blake2b=str(row["blake2b"]),
-            legacy_sec_only=bool(row["legacy_sec_only"]),
             disks_csv=str(row["disks_csv"]),
             synced_at=float(row["synced_at"]),
             origin=str(row["origin"]),
@@ -1034,15 +547,14 @@ class VaultStateDB(_SQLiteBase):
             conn.executemany(
                 "INSERT INTO staging_catalog("
                 "stage_root, rel_path, size_bytes, mtime_ns, ctime_ns, ino, "
-                "blake2b, legacy_sec_only, disks_csv, synced_at, origin"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "blake2b, disks_csv, synced_at, origin"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(stage_root, rel_path) DO UPDATE SET "
                 "size_bytes = excluded.size_bytes, "
                 "mtime_ns = excluded.mtime_ns, "
                 "ctime_ns = excluded.ctime_ns, "
                 "ino = excluded.ino, "
                 "blake2b = excluded.blake2b, "
-                "legacy_sec_only = excluded.legacy_sec_only, "
                 "disks_csv = excluded.disks_csv, "
                 "synced_at = excluded.synced_at, "
                 "origin = excluded.origin;",
@@ -1055,7 +567,6 @@ class VaultStateDB(_SQLiteBase):
                         e.ctime_ns,
                         e.ino,
                         e.blake2b,
-                        1 if e.legacy_sec_only else 0,
                         e.disks_csv,
                         e.synced_at,
                         e.origin,
@@ -1075,7 +586,6 @@ class VaultStateDB(_SQLiteBase):
         ctime_ns: int = 0,
         ino: int = 0,
         blake2b: str = "",
-        legacy_sec_only: bool = False,
         synced_at: float | None = None,
         origin: str = "write",
     ) -> CatalogEntry:
@@ -1090,7 +600,6 @@ class VaultStateDB(_SQLiteBase):
             ctime_ns=ctime_ns,
             ino=ino,
             blake2b=blake2b,
-            legacy_sec_only=legacy_sec_only,
             disks_csv=clean_disks,
             synced_at=ts,
             origin=origin,
@@ -1567,15 +1076,10 @@ class VaultStateDB(_SQLiteBase):
         with self._lock:
             if self._conn is None:
                 return None
-            try:
-                row = self._conn.execute(
-                    "SELECT * FROM replica_manifest WHERE unit_rel = ? AND file_rel = ?;",
-                    (encode_fs_text(unit_rel), encode_fs_text(file_rel)),
-                ).fetchone()
-            except sqlite3.OperationalError as exc:
-                if _is_missing_schema_error(exc):
-                    return None
-                raise
+            row = self._conn.execute(
+                "SELECT * FROM replica_manifest WHERE unit_rel = ? AND file_rel = ?;",
+                (encode_fs_text(unit_rel), encode_fs_text(file_rel)),
+            ).fetchone()
             return self._row_to_replica_manifest(row) if row is not None else None
 
     def get_replica_manifest_for_unit(self, unit_rel: str) -> dict[str, ReplicaManifestEntry]:
@@ -1583,15 +1087,10 @@ class VaultStateDB(_SQLiteBase):
         with self._lock:
             if self._conn is None:
                 return {}
-            try:
-                rows = self._conn.execute(
-                    "SELECT * FROM replica_manifest WHERE unit_rel = ? ORDER BY file_rel ASC;",
-                    (encode_fs_text(unit_rel),),
-                ).fetchall()
-            except sqlite3.OperationalError as exc:
-                if _is_missing_schema_error(exc):
-                    return {}
-                raise
+            rows = self._conn.execute(
+                "SELECT * FROM replica_manifest WHERE unit_rel = ? ORDER BY file_rel ASC;",
+                (encode_fs_text(unit_rel),),
+            ).fetchall()
             entries = [self._row_to_replica_manifest(r) for r in rows]
             return {e.file_rel: e for e in entries}
 
@@ -1600,14 +1099,9 @@ class VaultStateDB(_SQLiteBase):
         with self._lock:
             if self._conn is None:
                 return []
-            try:
-                rows = self._conn.execute(
-                    "SELECT * FROM replica_manifest ORDER BY unit_rel ASC, file_rel ASC;"
-                ).fetchall()
-            except sqlite3.OperationalError as exc:
-                if _is_missing_schema_error(exc):
-                    return []
-                raise
+            rows = self._conn.execute(
+                "SELECT * FROM replica_manifest ORDER BY unit_rel ASC, file_rel ASC;"
+            ).fetchall()
             return [self._row_to_replica_manifest(r) for r in rows]
 
     def list_manifest_unit_rels(self) -> list[str]:
@@ -1615,14 +1109,9 @@ class VaultStateDB(_SQLiteBase):
         with self._lock:
             if self._conn is None:
                 return []
-            try:
-                rows = self._conn.execute(
-                    "SELECT DISTINCT unit_rel FROM replica_manifest ORDER BY unit_rel ASC;"
-                ).fetchall()
-            except sqlite3.OperationalError as exc:
-                if _is_missing_schema_error(exc):
-                    return []
-                raise
+            rows = self._conn.execute(
+                "SELECT DISTINCT unit_rel FROM replica_manifest ORDER BY unit_rel ASC;"
+            ).fetchall()
             return [decode_fs_text(str(r["unit_rel"])) for r in rows]
 
     def fetch_unbaselined_files(self, limit: int) -> list[ReplicaManifestEntry]:
@@ -1632,18 +1121,13 @@ class VaultStateDB(_SQLiteBase):
         with self._lock:
             if self._conn is None:
                 return []
-            try:
-                rows = self._conn.execute(
-                    "SELECT * FROM replica_manifest "
-                    "WHERE entry_type = 'file' AND blake2b = '' "
-                    "ORDER BY unit_rel ASC, file_rel ASC "
-                    "LIMIT ?;",
-                    (limit,),
-                ).fetchall()
-            except sqlite3.OperationalError as exc:
-                if _is_missing_schema_error(exc):
-                    return []
-                raise
+            rows = self._conn.execute(
+                "SELECT * FROM replica_manifest "
+                "WHERE entry_type = 'file' AND blake2b = '' "
+                "ORDER BY unit_rel ASC, file_rel ASC "
+                "LIMIT ?;",
+                (limit,),
+            ).fetchall()
             return [self._row_to_replica_manifest(r) for r in rows]
 
     def fetch_oldest_verified_files(
@@ -1670,41 +1154,15 @@ class VaultStateDB(_SQLiteBase):
                 "ORDER BY verified_at ASC "
                 "LIMIT ?;"
             )
-            try:
-                rows = self._conn.execute(sql, params).fetchall()
-            except sqlite3.OperationalError as exc:
-                msg = str(exc).lower()
-                if "no such table" in msg:
-                    return []
-                if "no such column" in msg:
-                    fb_params: list[object] = []
-                    fb_clause = ""
-                    if max_verified_at is not None:
-                        fb_clause = "AND synced_at <= ? "
-                        fb_params.append(max_verified_at)
-                    fb_params.append(limit)
-                    rows = self._conn.execute(
-                        "SELECT * FROM replica_manifest "
-                        f"WHERE entry_type = 'file' AND blake2b != '' {fb_clause}"
-                        "ORDER BY synced_at ASC "
-                        "LIMIT ?;",
-                        fb_params,
-                    ).fetchall()
-                else:
-                    raise
+            rows = self._conn.execute(sql, params).fetchall()
             return [self._row_to_replica_manifest(r) for r in rows]
 
     def count_manifest_rows(self) -> int:
-        """Return total row count in replica_manifest (0 if DB missing or v1 schema)."""
+        """Return total row count in replica_manifest (0 if DB missing)."""
         with self._lock:
             if self._conn is None:
                 return 0
-            try:
-                row = self._conn.execute("SELECT COUNT(*) AS cnt FROM replica_manifest;").fetchone()
-            except sqlite3.OperationalError as exc:
-                if _is_missing_schema_error(exc):
-                    return 0
-                raise
+            row = self._conn.execute("SELECT COUNT(*) AS cnt FROM replica_manifest;").fetchone()
             return int(row["cnt"]) if row is not None else 0
 
     def delete_replica_manifest_entries(
@@ -1823,15 +1281,10 @@ class VaultStateDB(_SQLiteBase):
         with self._lock:
             if self._conn is None:
                 return None
-            try:
-                row = self._conn.execute(
-                    "SELECT * FROM replica_conflicts WHERE conflict_id = ?;",
-                    (_sanitize_utf8_text(conflict_id),),
-                ).fetchone()
-            except sqlite3.OperationalError as exc:
-                if _is_missing_table_error(exc):
-                    return None
-                raise
+            row = self._conn.execute(
+                "SELECT * FROM replica_conflicts WHERE conflict_id = ?;",
+                (_sanitize_utf8_text(conflict_id),),
+            ).fetchone()
             return self._row_to_replica_conflict(row) if row is not None else None
 
     def list_replica_conflicts(
@@ -1857,12 +1310,7 @@ class VaultStateDB(_SQLiteBase):
                 f"SELECT * FROM replica_conflicts{where_sql} "
                 "ORDER BY detected_at ASC, conflict_id ASC;"
             )
-            try:
-                rows = self._conn.execute(sql, params).fetchall()
-            except sqlite3.OperationalError as exc:
-                if _is_missing_table_error(exc):
-                    return []
-                raise
+            rows = self._conn.execute(sql, params).fetchall()
             return [self._row_to_replica_conflict(r) for r in rows]
 
     def update_conflict_status(
@@ -1907,29 +1355,19 @@ class VaultStateDB(_SQLiteBase):
         with self._lock:
             if self._conn is None:
                 return 0
-            try:
-                row = self._conn.execute(
-                    "SELECT COUNT(*) AS cnt FROM replica_conflicts WHERE status = 'open';"
-                ).fetchone()
-            except sqlite3.OperationalError as exc:
-                if _is_missing_schema_error(exc):
-                    return 0
-                raise
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM replica_conflicts WHERE status = 'open';"
+            ).fetchone()
             return int(row["cnt"]) if row is not None else 0
 
     def count_total_conflicts(self) -> int:
-        """Return total number of rows in replica_conflicts (0 if missing/v1)."""
+        """Return total number of rows in replica_conflicts (0 if DB missing)."""
         with self._lock:
             if self._conn is None:
                 return 0
-            try:
-                row = self._conn.execute(
-                    "SELECT COUNT(*) AS cnt FROM replica_conflicts;"
-                ).fetchone()
-            except sqlite3.OperationalError as exc:
-                if _is_missing_schema_error(exc):
-                    return 0
-                raise
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM replica_conflicts;"
+            ).fetchone()
             return int(row["cnt"]) if row is not None else 0
 
     # --- dir_cache ---
@@ -1954,16 +1392,11 @@ class VaultStateDB(_SQLiteBase):
         with self._lock:
             if self._conn is None:
                 return {}
-            try:
-                rows = self._conn.execute(
-                    "SELECT * FROM dir_cache WHERE branch_path = ? "
-                    "ORDER BY unit_rel ASC, dir_rel ASC;",
-                    (encode_fs_text(branch_path),),
-                ).fetchall()
-            except sqlite3.OperationalError as exc:
-                if _is_missing_schema_error(exc):
-                    return {}
-                raise
+            rows = self._conn.execute(
+                "SELECT * FROM dir_cache WHERE branch_path = ? "
+                "ORDER BY unit_rel ASC, dir_rel ASC;",
+                (encode_fs_text(branch_path),),
+            ).fetchall()
             entries = [self._row_to_dir_cache_entry(r) for r in rows]
             return {(e.unit_rel, e.dir_rel): e for e in entries}
 
@@ -2047,16 +1480,11 @@ class VaultStateDB(_SQLiteBase):
             return max(0, cur.rowcount)
 
     def count_dir_cache_rows(self) -> int:
-        """Return total number of rows in dir_cache (0 if DB missing or v1/v2 schema)."""
+        """Return total number of rows in dir_cache (0 if DB missing)."""
         with self._lock:
             if self._conn is None:
                 return 0
-            try:
-                row = self._conn.execute("SELECT COUNT(*) AS cnt FROM dir_cache;").fetchone()
-            except sqlite3.OperationalError as exc:
-                if _is_missing_schema_error(exc):
-                    return 0
-                raise
+            row = self._conn.execute("SELECT COUNT(*) AS cnt FROM dir_cache;").fetchone()
             return int(row["cnt"]) if row is not None else 0
 
     # --- integrity pacing & health ---
@@ -2066,16 +1494,11 @@ class VaultStateDB(_SQLiteBase):
         with self._lock:
             if self._conn is None:
                 return {}
-            try:
-                rows = self._conn.execute(
-                    "SELECT key, value FROM db_meta "
-                    "WHERE key >= ? AND key < ? ORDER BY key ASC;",
-                    (_INTEGRITY_PACING_PREFIX, _INTEGRITY_PACING_PREFIX_END),
-                ).fetchall()
-            except sqlite3.OperationalError as exc:
-                if _is_missing_schema_error(exc):
-                    return {}
-                raise
+            rows = self._conn.execute(
+                "SELECT key, value FROM db_meta "
+                "WHERE key >= ? AND key < ? ORDER BY key ASC;",
+                (_INTEGRITY_PACING_PREFIX, _INTEGRITY_PACING_PREFIX_END),
+            ).fetchall()
             prefix_len = len(_INTEGRITY_PACING_PREFIX)
             return {str(r["key"])[prefix_len:]: str(r["value"]) for r in rows}
 
@@ -2142,61 +1565,40 @@ class VaultStateDB(_SQLiteBase):
                 )
 
             cutoff = eff_now - float(deadline_sec)
-
-            def _run_agg(ts_col: str) -> sqlite3.Row | None:
-                assert self._conn is not None
-                agg_row: sqlite3.Row | None = self._conn.execute(
-                    f"""
-                    SELECT
-                        COUNT(*) AS tracked_files,
-                        COALESCE(SUM(CASE WHEN blake2b != '' THEN 1 ELSE 0 END), 0)
-                            AS baselined_files,
-                        COALESCE(SUM(CASE WHEN blake2b = '' THEN 1 ELSE 0 END), 0)
-                            AS unbaselined_files,
-                        COALESCE(SUM(size_bytes), 0) AS total_bytes,
-                        COALESCE(SUM(CASE WHEN blake2b != '' THEN size_bytes ELSE 0 END), 0)
-                            AS baselined_bytes,
-                        COALESCE(
-                            SUM(
-                                CASE WHEN blake2b != '' AND {ts_col} > 0.0
-                                    AND (? <= 0 OR {ts_col} >= ?) THEN 1 ELSE 0 END
-                            ),
-                            0
-                        ) AS verified_within_deadline,
-                        COALESCE(
-                            SUM(
-                                CASE WHEN blake2b != '' AND ? > 0
-                                    AND ({ts_col} <= 0.0 OR {ts_col} < ?) THEN 1 ELSE 0 END
-                            ),
-                            0
-                        ) AS overdue_files,
-                        COALESCE(
-                            MIN(CASE WHEN blake2b != '' AND {ts_col} > 0.0 THEN {ts_col} END),
-                            0.0
-                        ) AS oldest_verified_at
-                    FROM replica_manifest
-                    WHERE entry_type = 'file';
-                    """,
-                    (deadline_sec, cutoff, deadline_sec, cutoff),
-                ).fetchone()
-                return agg_row
-
-            try:
-                row = _run_agg("verified_at")
-            except sqlite3.OperationalError as exc:
-                msg = str(exc).lower()
-                if "no such table" in msg:
-                    return IntegrityHealthSummary(
-                        budget_deficit=budget_deficit,
-                        budget_deficit_streak=budget_deficit_streak,
-                        required_bytes_per_pass=required_bytes_per_pass,
-                        achieved_bytes_per_pass=achieved_bytes_per_pass,
-                        last_pass_at=last_pass_at,
-                    )
-                if "no such column" in msg:
-                    row = _run_agg("synced_at")
-                else:
-                    raise
+            row = self._conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS tracked_files,
+                    COALESCE(SUM(CASE WHEN blake2b != '' THEN 1 ELSE 0 END), 0)
+                        AS baselined_files,
+                    COALESCE(SUM(CASE WHEN blake2b = '' THEN 1 ELSE 0 END), 0)
+                        AS unbaselined_files,
+                    COALESCE(SUM(size_bytes), 0) AS total_bytes,
+                    COALESCE(SUM(CASE WHEN blake2b != '' THEN size_bytes ELSE 0 END), 0)
+                        AS baselined_bytes,
+                    COALESCE(
+                        SUM(
+                            CASE WHEN blake2b != '' AND verified_at > 0.0
+                                AND (? <= 0 OR verified_at >= ?) THEN 1 ELSE 0 END
+                        ),
+                        0
+                    ) AS verified_within_deadline,
+                    COALESCE(
+                        SUM(
+                            CASE WHEN blake2b != '' AND ? > 0
+                                AND (verified_at <= 0.0 OR verified_at < ?) THEN 1 ELSE 0 END
+                        ),
+                        0
+                    ) AS overdue_files,
+                    COALESCE(
+                        MIN(CASE WHEN blake2b != '' AND verified_at > 0.0 THEN verified_at END),
+                        0.0
+                    ) AS oldest_verified_at
+                FROM replica_manifest
+                WHERE entry_type = 'file';
+                """,
+                (deadline_sec, cutoff, deadline_sec, cutoff),
+            ).fetchone()
 
         if row is None:
             return IntegrityHealthSummary(
@@ -2320,7 +1722,7 @@ class VaultStateDB(_SQLiteBase):
         vault_user: str = "",
         vault_group: str = "",
     ) -> Path | None:
-        """Atomically quarantine <vault>.db* to .db.corrupt.<ts> and recreate a fresh v3 DB."""
+        """Atomically quarantine <vault>.db* to .db.corrupt.<ts> and recreate a fresh v1 DB."""
         validate_name(vault_name)
         base_dir = Path(state_dir) if state_dir is not None else get_state_dir()
         vaults_dir = base_dir / "vaults"
@@ -2357,8 +1759,6 @@ class VaultStateDB(_SQLiteBase):
             vault_name,
             state_dir=base_dir,
             readonly=False,
-            vault_user=vault_user or None,
-            auto_import=False,
         ) as fresh_db:
             new_db_path = fresh_db.db_path
 
@@ -2409,17 +1809,12 @@ class PoolStateDB(_SQLiteBase):
         state_dir: Path | str | None = None,
         *,
         readonly: bool = False,
-        legacy_dir: Path | str | None = None,
-        auto_import: bool = True,
     ) -> None:
         validate_name(pool_name)
         self._pool_name = pool_name
         self._state_dir = Path(state_dir) if state_dir is not None else get_state_dir()
         db_path = self._state_dir / "pools" / f"{pool_name}.db"
         super().__init__(db_path, schema_sql=_POOL_SCHEMA_SQL, readonly=readonly)
-
-        if auto_import and not readonly:
-            self._auto_import_legacy(legacy_dir=legacy_dir)
 
     @property
     def pool_name(self) -> str:
@@ -2430,72 +1825,6 @@ class PoolStateDB(_SQLiteBase):
     def state_dir(self) -> Path:
         """Return the root Pelago state directory."""
         return self._state_dir
-
-    def is_legacy_imported(self) -> bool:
-        """Return True if legacy pool reap log import has already completed."""
-        return self._get_meta("legacy_imported") == "1"
-
-    def _legacy_reap_log_path(self, legacy_dir: Path | str | None) -> Path:
-        base = Path(legacy_dir) if legacy_dir is not None else self._state_dir
-        if base.is_file():
-            return base
-        return base / f"pool-{self._pool_name}-reap.log"
-
-    def _auto_import_legacy(self, *, legacy_dir: Path | str | None) -> None:
-        if self.is_legacy_imported():
-            return
-        log_path = self._legacy_reap_log_path(legacy_dir)
-        if log_path.is_file():
-            self.import_legacy(legacy_dir=legacy_dir)
-
-    def import_legacy(
-        self,
-        legacy_dir: Path | str | None = None,
-        *,
-        force: bool = False,
-    ) -> LegacyImportReport:
-        """Idempotently import legacy /var/lib/pelago/pool-<pool>-reap.log events."""
-        self._require_rw()
-        if not force and self.is_legacy_imported():
-            return LegacyImportReport(performed=False)
-
-        log_path = self._legacy_reap_log_path(legacy_dir)
-        if not log_path.is_file():
-            return LegacyImportReport(performed=False)
-
-        lines = log_path.read_text(encoding="utf-8", errors="surrogateescape").splitlines()
-        events: list[ReapEvent] = []
-        for line in lines:
-            ev = _parse_reap_log_line(line, pool_name=self._pool_name)
-            if ev is not None:
-                events.append(ev)
-
-        with self._write_tx() as conn:
-            if force:
-                conn.execute("DELETE FROM reap_events;")
-            if events:
-                conn.executemany(
-                    "INSERT INTO reap_events("
-                    "timestamp, pool_name, src_vault, target_vault, disk, unit_type, rel_path, size_bytes"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?);",
-                    [
-                        (
-                            ev.timestamp,
-                            ev.pool_name,
-                            ev.src_vault,
-                            ev.target_vault,
-                            ev.disk,
-                            ev.unit_type,
-                            encode_fs_text(ev.rel_path),
-                            ev.size_bytes,
-                        )
-                        for ev in events
-                    ],
-                )
-            self._set_meta(conn, "legacy_imported", "1")
-            self._set_meta(conn, "legacy_source_log", encode_fs_text(str(log_path)))
-
-        return LegacyImportReport(performed=True, reap_events=len(events))
 
     @staticmethod
     def _row_to_reap_event(row: sqlite3.Row) -> ReapEvent:

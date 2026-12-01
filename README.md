@@ -1,6 +1,6 @@
 # pelago
 
-[![Version](https://img.shields.io/badge/version-0.9.0-blue.svg)](debian/changelog)
+[![Version](https://img.shields.io/badge/version-1.0.0-blue.svg)](debian/changelog)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Debian%20%2F%20Ubuntu-red.svg)](debian/control)
 [![Built With](https://img.shields.io/badge/stack-Python%203.11%2B%20%E2%80%A2%20ext4%20%2F%20XFS%20%E2%80%A2%20mergerfs%20%E2%80%A2%20systemd-informational.svg)](#architecture)
@@ -45,7 +45,7 @@ Home labs and bulk-storage servers often face an awkward trade-off:
 - **Mixed-size JBOD native**: Combine any drive capacities with zero parity tax, no array rebuild storms, and simple single-disk recovery on any Linux host.
 - **Workload isolation on shared disks**: Run a `replication = 2` photo vault, a `replication = 1` media vault, and an autonomously reapable `replication = -1` scratch/plot vault on the **same** physical drives.
 - **Flexible backing filesystems**: Provision new drives as `ext4` (default) or `xfs`, attach pre-mounted POSIX drives (`managed = false`, e.g. existing `XFS`, `Btrfs`, `ZFS`, or `LUKS` mounts), and pair with any filesystem for staging (NVMe/ZFS), read-only seeds, or outbound mirrors (exFAT/NTFS/SMB/rclone).
-- **Zero legacy runtime bloat**: Pure Python 3.11+ standard library—no `attr`, `rsync`, or `screen` dependencies.
+- **Zero external tool bloat**: Pure Python 3.11+ standard library—no `attr`, `rsync`, or `screen` dependencies.
 
 ---
 
@@ -59,7 +59,7 @@ Home labs and bulk-storage servers often face an awkward trade-off:
 - **1M+ File Scaling**: Directory timestamp caching and rolling full-walks keep idle timer passes fast even on million-file trees ([architecture](docs/architecture.md#1m-file-scaling-dir_cache--rolling-full-walk)).
 - **Fast Write-Through Staging**: Land new writes on NVMe/SSD/ZFS staging with warm TTL retention, space-pressure eviction, and optional recency backfill ([architecture](docs/architecture.md#warm-staging-eviction--recency-backfill-staging)).
 - **Seeds, Mirrors & Safe Disk Lifecycle**: Attach read-only migration seeds (`=RO`), sync outbound backup targets (`mirror`/`additive`/`archive`), and live-`cordon`, `drain`, or `remove-disk` without downtime ([architecture](docs/architecture.md#outbound-mirrors-mirrors--migration-hooks)).
-- **Safe Previews & Live Monitoring**: Preview any mutating command with `--simulate`, script with `--json`, and watch live I/O, transfers, and health alerts in `pelago-top` ([architecture](docs/architecture.md#sqlite-persistence-schema-v3--corruption-isolation)).
+- **Safe Previews & Live Monitoring**: Preview any mutating command with `--simulate`, script with `--json`, and watch live I/O, transfers, and health alerts in `pelago-top` ([architecture](docs/architecture.md#sqlite-persistence-schema-v1--corruption-isolation)).
 
 ---
 
@@ -243,8 +243,8 @@ See [Autonomous Bit-Rot Verification & I/O Throttling](docs/architecture.md#auto
 - **Read-Only Seeds (`seed-add`, `seed-remove`)**: Attach existing directories as `=RO` branches to import or count them toward `replication >= 2` without ever modifying or deleting from the seed path:
 
 ```bash
-sudo pelago seed-add images /mnt/legacy-photos
-sudo pelago seed-remove images /mnt/legacy-photos
+sudo pelago seed-add images /mnt/archive-photos
+sudo pelago seed-remove images /mnt/archive-photos
 ```
 
 - **Outbound Mirrors (`mirror-add`, `mirror-remove`)**: Maintain incremental `mirror`, `additive`, or `archive` copies on external/removable drives (with target identity verification, non-POSIX FS support, and offline-disk prune protection) without holding pool locks ([details](docs/architecture.md#outbound-mirrors-mirrors--migration-hooks)):
@@ -272,10 +272,10 @@ sudo pelago rebalance images --mirrors-only
 - `[INTEGRITY-OVERDUE]` / `[INTEGRITY-BUDGET]` — files past `verify_deadline` or 3+ passes constrained by verification budget.
 - `[DB-ERROR]` — isolated per-vault SQLite database error (healthy sibling vaults continue uninterrupted).
 
-Inspect or recover vault state databases anytime ([details](docs/architecture.md#sqlite-persistence-schema-v3--corruption-isolation)):
+Inspect or recover vault state databases anytime ([details](docs/architecture.md#sqlite-persistence-schema-v1--corruption-isolation)):
 
 ```bash
-pelago db status --all             # check DB health, schema v3, row counts & integrity metrics
+pelago db status --all             # check DB health, schema v1, row counts & integrity metrics
 sudo pelago db repair media        # quarantine corrupt DB and rebuild clean state (supports --force, --simulate)
 ```
 
@@ -308,15 +308,15 @@ All managed vault mounts enable `parallel-direct-writes=true` by default for dir
 | `pelago rebalance [<vault> \| --pool <pool>] [--plan \| --status \| --once \| --sync-dirs \| --full-scan \| --mirrors-only [--force-prune] \| --incoming-size <size>] [--json]` | Plan or run streaming 3-way reconciliation, space equalization, staging flush/eviction, background `[integrity]` verification, or lock-free mirror sync (alias: `reconcile`) |
 | `pelago conflicts [list\|show\|restore\|dismiss\|prune] [options]` | Inspect, restore, dismiss, or prune preserved `.pelago-conflicts/` conflicts (`--json`, `--simulate`) |
 | `pelago scrub [<vault> \| --all] [--repair] [--seed-missing] [--json]` | Stream-verify files/replicas with BLAKE2b (`--repair` heals from clean peers; `--seed-missing` backfills baselines) |
-| `pelago db status [<vault> \| --all] [--json]` | Inspect vault SQLite DB health, schema v3, row counts, and `[integrity]` pacing/alert metrics |
-| `pelago db repair <vault> [--force] [--simulate] [--json]` | Quarantine a corrupt vault DB and recreate a clean schema v3 database |
+| `pelago db status [<vault> \| --all] [--json]` | Inspect vault SQLite DB health, schema v1, row counts, and `[integrity]` pacing/alert metrics |
+| `pelago db repair <vault> [--force] [--simulate] [--json]` | Quarantine a corrupt vault DB and recreate a clean schema v1 database |
 | `pelago migrate [<vault>] [--start-background \| --status \| --foreground] [--streams <N>] [--skip-hooks] [--json]` | Drain `migration.sources` into the vault via `systemd-run` and run `post-drain.d` hooks |
 | `pelago hot-add / hot-remove [<vault>] <diskXX>` | Live-attach or detach a configured drive branch without editing config |
 | `pelago seed-add / seed-remove [<vault>] <path> [--ro \| --mirror \| --stage]` | Attach or detach a read-only (`=RO`) seed path (or delegate to `--mirror` / `--stage`) |
 | `pelago mirror-add / mirror-remove [<vault>] <path> [options]` | Attach or detach an outbound mirror (`--transient`, `--mode mirror\|additive\|archive`, `--min-free`, `--max-delete-pct`, `--stale-after`, `--include`, `--require-mount`) |
 | `pelago stage-add / stage-remove [<vault>] <path> [options]` | Attach/update (`--ttl`, `--min-free`, `--high-water`, `--low-water`, `--backfill-age`, `--backfill-max-pct`) or flush-detach (`--skip-flush`) a staging tier |
 | `pelago stage-evict [<vault>] [--all \| --older-than <dur> \| --target-free <size>] [--force]` | Safely evict verified warm files from staging |
-| `pelago config migrate [--all \| <path>...] [--dry-run] [--quiet] [--overwrite] [--json]` | Inertly convert legacy 0.5.x `.conf` files into `.toml` (`*.conf.bak` retained) |
+| `pelago config` | Configuration utilities (reserved) |
 | `pelago pool status [<pool> \| --all] [--json]` | Show pool disk states (`normal`, `cordoned`, `drained`, `removing`), member vaults, and aggregate alerts |
 | `pelago pool init / setup <pool>` | Create `/etc/pelago/pools.d/<pool>.toml` (`--filesystem ext4\|xfs`, `--mkfs-args`) and partition/format/mount managed pool disks (or verify unmanaged mounts) |
 | `pelago pool reconcile [<pool>] [--plan] [--full-scan] [--force-prune] [--json]` | Run priority-ordered reconciliation across all member vaults using a single shared snapshot |
@@ -335,20 +335,19 @@ Add `--simulate` (`--dry-run`) to any mutating command to preview changes withou
 
 ## Packages, Building & Upgrading
 
-Building via [Makefile](Makefile) requires **no root privileges** and produces three `Architecture: all`, `lintian`-clean Debian packages in `dist/`:
+Building via [Makefile](Makefile) requires **no root privileges** and produces two `Architecture: all`, `lintian`-clean Debian packages in `dist/`:
 
 - **`pelago`**: Core runtime (`/usr/bin/pelago`, `/usr/bin/pelago-top`), TOML presets, bash completion, man pages, and systemd timer/service templates.
 - **`pelago-chia`**: Optional Chia farming integration (`chia-plots` preset, active BladeBit plotter guard, Chia harvester `post-drain.d` hook, and `pelago-chia-reclaim-zfs`).
-- **`chia-plot-vault`**: Transitional package (`Section: oldlibs`) for upgrading and cleanly purging legacy `chia-plot-vault` installations.
 
 ```bash
 make test    # run unit tests, smoke-test.sh, and packaging-test.sh unprivileged
-make deb     # build all three .deb packages into dist/
+make deb     # build both .deb packages into dist/
 make lint    # run lintian on all built .deb packages
 make clean   # remove build artifacts and dist/
 ```
 
-**Upgrading**: All `1.x` and `0.5.5` upgrades (including SQLite schema migrations, `.conf` → `.toml` conversion, timer migration, and legacy `chia-plot-vault` purge) preserve active mounts and running reconciler services. See [Upgrading & Legacy Migrations](docs/architecture.md#upgrading--legacy-migrations) for details.
+**Upgrading**: Package upgrades preserve active mounts and running reconciler services (`--no-stop-on-upgrade`).
 
 ---
 

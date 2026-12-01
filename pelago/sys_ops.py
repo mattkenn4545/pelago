@@ -1048,7 +1048,7 @@ def _sum_regular_file_bytes(scan_root: Path) -> int:
 
 
 def _locate_test_df(path: Path, fallback_root: Path | None) -> Path | None:
-    """Locate .pelago-test-df matching 0.5.5 branch/disk/staging lookup order."""
+    """Locate .pelago-test-df using branch/disk/staging lookup order."""
     direct = path / ".pelago-test-df"
     if direct.is_file():
         return direct

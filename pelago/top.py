@@ -46,7 +46,6 @@ from pelago.models import (
 )
 from pelago.planner import compute_reapable_headroom
 from pelago.scanner import (
-    resolve_vault_branch_specs,
     scan_files_in_root,
     scan_pool_snapshot,
 )
@@ -493,77 +492,6 @@ def _systemctl_is_active(unit_name: str, backend: SystemBackend) -> str:
     return res.stdout.strip() or "inactive"
 
 
-def _scan_legacy_meta_transfers(
-    scan_roots: Sequence[str],
-    now_ts: float,
-) -> list[dict[str, Any]]:
-    """Fallback scan for in-flight .rebalance.*/.pelago-backfill.* .pelago-meta directories."""
-    found: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for root_dir in scan_roots:
-        if not root_dir or root_dir in seen or not os.path.isdir(root_dir):
-            continue
-        seen.add(root_dir)
-        try:
-            with os.scandir(root_dir) as it:
-                entries = list(it)
-        except OSError:
-            continue
-        for ent in entries:
-            if not (ent.name.startswith(".rebalance.") or ent.name.startswith(".pelago-backfill.")):
-                continue
-            if not ent.is_dir(follow_symlinks=False):
-                continue
-            meta_file = os.path.join(ent.path, ".pelago-meta")
-            op_tag = "COPY"
-            mv_vault = ""
-            src_l = "?"
-            dst_l = os.path.basename(os.path.dirname(root_dir)) or "?"
-            tot_b = 0
-            start_ep = now_ts
-            urel = ent.name
-            if os.path.isfile(meta_file):
-                try:
-                    raw_line = Path(meta_file).read_text(
-                        encoding="utf-8", errors="replace"
-                    ).splitlines()[0]
-                    parts = raw_line.split("\t")
-                    if len(parts) >= 8:
-                        op_tag = parts[0] or op_tag
-                        mv_vault = parts[1]
-                        src_l = parts[2] or src_l
-                        dst_l = parts[3] or dst_l
-                        tot_b = int(parts[5]) if parts[5].isdigit() else 0
-                        start_ep = float(parts[6]) if parts[6] else now_ts
-                        urel = parts[7] or urel
-                except (OSError, IndexError, ValueError):
-                    pass
-
-            cur_b = 0
-            for r, _d, files in os.walk(ent.path):
-                for fn in files:
-                    if fn == ".pelago-meta":
-                        continue
-                    try:
-                        cur_b += os.lstat(os.path.join(r, fn)).st_size
-                    except OSError:
-                        pass
-            found.append(
-                {
-                    "id": ent.path,
-                    "op_tag": op_tag,
-                    "vault": mv_vault,
-                    "src_label": src_l,
-                    "dst_label": dst_l,
-                    "total_bytes": tot_b,
-                    "bytes_done": cur_b,
-                    "started_at": start_ep,
-                    "rel_path": urel,
-                }
-            )
-    return found
-
-
 def _get_pool_reapable_cached(
     pcfg: PoolConfig,
     pool_vaults: Sequence[VaultConfig],
@@ -794,16 +722,11 @@ def collect_top_snapshot(
         vlog = ldir / f"{vc.name}.log"
         if vlog.is_file():
             log_candidates.append(vlog)
-        else:
-            legacy_vlog = sdir / vc.name / "rebalance.log"
-            if legacy_vlog.is_file():
-                log_candidates.append(legacy_vlog)
 
         db_health, integrity_summary = _collect_vault_db_and_integrity(
             vc,
             backend=active_backend,
             state_dir=state_dir,
-            log_dir=log_dir,
         )
         db_xfers: list[ActiveTransfer] = []
         cat_entries: list[CatalogEntry] = []
@@ -811,7 +734,7 @@ def collect_top_snapshot(
         open_conflicts = 0
         if db_health["status"] == "ok":
             try:
-                with VaultStateDB(vc.name, state_dir=sdir, readonly=True, log_dir=ldir) as vdb:
+                with VaultStateDB(vc.name, state_dir=sdir, readonly=True) as vdb:
                     db_xfers = vdb.get_active_transfers(include_stale=False)
                     cat_entries = vdb.list_catalog_entries()
                     mir_states = {m.dest_path: m for m in vdb.get_mirror_states()}
@@ -841,39 +764,6 @@ def collect_top_snapshot(
                 x.bytes_done,
                 x.started_at,
                 x.rel_path,
-            )
-
-        specs = resolve_vault_branch_specs(vc, active_backend)
-        scan_roots: list[str] = [bp for bp, md in specs if md == "RW" and os.path.isdir(bp)]
-        if not scan_roots:
-            base_d = Path(vc.disk_mount_base)
-            if base_d.is_dir():
-                for ch in sorted(base_d.iterdir(), key=lambda p: p.name):
-                    sub = ch / vc.branch_subdir
-                    if ch.is_dir() and ch.name.startswith("disk") and sub.is_dir():
-                        scan_roots.append(str(sub))
-        for ms in vc.resolved_mirrors:
-            mroot = ms.root_path or ms.path
-            if os.path.isdir(ms.path) and verify_mirror_target(
-                mroot, ms.path, ms.mirror_id, ms.require_mount, backend=active_backend
-            ) == "ONLINE":
-                scan_roots.append(ms.path)
-        for st_s in vc.resolved_staging:
-            if os.path.isdir(st_s.path):
-                scan_roots.append(st_s.path)
-
-        for meta_x in _scan_legacy_meta_transfers(scan_roots, now_ts):
-            _record_xfer_item(
-                meta_x["id"],
-                meta_x["op_tag"],
-                meta_x["vault"] or vc.name,
-                vc.pool,
-                meta_x["src_label"],
-                meta_x["dst_label"],
-                int(meta_x["total_bytes"]),
-                int(meta_x["bytes_done"]),
-                float(meta_x["started_at"]),
-                meta_x["rel_path"],
             )
 
         # Staging queues & incoming .tmp writers
@@ -1161,12 +1051,11 @@ def collect_top_snapshot(
                     pv,
                     backend=active_backend,
                     state_dir=state_dir,
-                    log_dir=log_dir,
                 )
                 pv_conf = 0
                 if pv_health["status"] == "ok":
                     try:
-                        with VaultStateDB(pv.name, state_dir=sdir, readonly=True, log_dir=ldir) as vdb:
+                        with VaultStateDB(pv.name, state_dir=sdir, readonly=True) as vdb:
                             pv_conf = vdb.count_open_conflicts()
                     except sqlite3.DatabaseError as exc:
                         pv_health["status"] = "corrupt"

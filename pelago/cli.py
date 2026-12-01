@@ -112,7 +112,7 @@ def print_usage(prog: str = "pelago") -> None:
     print("  scrub [<vault>]       Verify BLAKE2b replica integrity and optionally repair bit-rot")
     print("  conflicts <subcmd>    Inspect, restore, dismiss, or prune replica conflicts")
     print("  db <subcmd>           Inspect or repair vault SQLite state databases")
-    print("  migrate               Import legacy data sources into a vault")
+    print("  migrate               Drain configured migration.sources into a vault")
     print("  pool <subcmd>         Manage shared physical disk pools")
     print("  hot-add <disk>        Format/mount and attach a hot-added disk branch")
     print("  hot-remove <disk>     Detach a disk branch cleanly")

@@ -59,7 +59,6 @@ __all__ = [
     "build_mergerfs_options",
     "derive_create_policy",
     "format_size_compact",
-    "infer_strategy_from_mergerfs_options",
     "list_pools",
     "list_presets",
     "list_vaults",
@@ -85,10 +84,6 @@ __all__ = [
 ]
 
 _BARE_TOML_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
-_CREATE_OPT_RE = re.compile(r"(?:^|,)category\.create=([^,]+)")
-_CACHE_OPT_RE = re.compile(r"(?:^|,)cache\.files=([^,]+)")
-_DROP_CACHE_OPT_RE = re.compile(r"(?:^|,)dropcacheonclose=([^,]+)")
-_MINFREE_OPT_RE = re.compile(r"(?:^|,)minfreespace=([0-9]+)[gG](?:,|$)")
 
 
 class ConfigError(ValueError):
@@ -256,7 +251,7 @@ def _validate_name_cfg(name: str, *, label: str) -> str:
 
 
 def _default_user_group(raw_user: str | None, raw_group: str | None) -> tuple[str, str]:
-    """Resolve default user and primary group matching 0.5.5 SUDO_USER/USER fallback."""
+    """Resolve default user and primary group using SUDO_USER/USER fallback."""
     user = raw_user if raw_user else (os.environ.get("SUDO_USER") or os.environ.get("USER") or "root")
     if raw_group:
         return user, raw_group
@@ -265,41 +260,6 @@ def _default_user_group(raw_user: str | None, raw_group: str | None) -> tuple[st
         return user, grp.getgrgid(pw.pw_gid).gr_name
     except KeyError:
         return user, user
-
-
-def infer_strategy_from_mergerfs_options(options: str) -> BalanceStrategy:
-    """Infer BalanceStrategy from legacy MERGERFS_OPTIONS category.create=... setting."""
-    m = _CREATE_OPT_RE.search(options)
-    if not m:
-        return BalanceStrategy.EQUAL_FREE
-    pol = m.group(1).strip()
-    if pol in ("pfrd", "msppfrd", "eppfrd"):
-        return BalanceStrategy.EQUAL_USED_PCT
-    if pol in ("lus", "msplus", "eplus"):
-        return BalanceStrategy.EQUAL_USED
-    if pol in ("lfs", "msplfs", "eplfs"):
-        return BalanceStrategy.PACK
-    return BalanceStrategy.EQUAL_FREE
-
-
-def _infer_mergerfs_hints(options: str) -> dict[str, Any]:
-    """Extract optional storage hints (strategy, cache_mode, drop_cache_on_close, min_free_gib)."""
-    hints: dict[str, Any] = {"balance_strategy": infer_strategy_from_mergerfs_options(options)}
-    if cm := _CACHE_OPT_RE.search(options):
-        val = cm.group(1).strip()
-        try:
-            hints["cache_mode"] = CacheMode(val)
-        except ValueError:
-            pass
-    if dc := _DROP_CACHE_OPT_RE.search(options):
-        val = dc.group(1).strip().lower()
-        if val in ("true", "1"):
-            hints["drop_cache_on_close"] = True
-        elif val in ("false", "0"):
-            hints["drop_cache_on_close"] = False
-    if mf := _MINFREE_OPT_RE.search(options):
-        hints["min_free_gib"] = int(mf.group(1))
-    return hints
 
 
 def _read_toml_file(path: Path) -> dict[str, Any]:
@@ -1335,7 +1295,7 @@ def list_presets(share_dir: Path | None = None) -> list[str]:
     if not preset_dir.is_dir():
         return []
     stems = {
-        p.stem for p in preset_dir.iterdir() if p.is_file() and p.suffix in (".toml", ".conf")
+        p.stem for p in preset_dir.iterdir() if p.is_file() and p.suffix == ".toml"
     }
     return sorted(stems)
 
@@ -1575,15 +1535,10 @@ def _vault_from_dict(
     st_tbl = data.get("storage", {})
     if not isinstance(st_tbl, dict):
         raise ConfigError("Invalid [storage] section: expected table.")
-    legacy_mfs_opts = _require_str(
-        st_tbl.get("legacy_mergerfs_options", st_tbl.get("mergerfs_options", "")),
-        label="storage.legacy_mergerfs_options",
-    )
-    hints = _infer_mergerfs_hints(legacy_mfs_opts) if legacy_mfs_opts else {}
 
     raw_strat = st_tbl.get("balance_strategy")
     if raw_strat is None or raw_strat == "":
-        strategy = hints.get("balance_strategy", BalanceStrategy.EQUAL_FREE)
+        strategy = BalanceStrategy.EQUAL_FREE
     else:
         if not isinstance(raw_strat, str):
             raise ConfigError("Invalid storage.balance_strategy: expected string.")
@@ -1597,7 +1552,7 @@ def _vault_from_dict(
 
     raw_cache = st_tbl.get("cache_mode")
     if raw_cache is None or raw_cache == "":
-        cache_mode = hints.get("cache_mode", CacheMode.PARTIAL)
+        cache_mode = CacheMode.PARTIAL
     else:
         if not isinstance(raw_cache, str):
             raise ConfigError("Invalid storage.cache_mode: expected string.")
@@ -1614,10 +1569,10 @@ def _vault_from_dict(
             st_tbl["drop_cache_on_close"], label="storage.drop_cache_on_close"
         )
     else:
-        drop_cache = hints.get("drop_cache_on_close", True)
+        drop_cache = True
 
     min_free_gib = _require_int(
-        st_tbl.get("min_free_gib", hints.get("min_free_gib", 50)),
+        st_tbl.get("min_free_gib", 50),
         label="storage.min_free_gib",
         minimum=0,
     )
@@ -1641,7 +1596,6 @@ def _vault_from_dict(
         min_free_bytes=min_free_bytes,
         replication=replication,
         extra_mount_options=extra_mount_options,
-        legacy_mergerfs_options=legacy_mfs_opts,
     )
 
     # [colocate]
@@ -1977,7 +1931,7 @@ def derive_create_policy(
     staging_active: bool | None = None,
     staging_write_gate_mode: str = "RW",
 ) -> str:
-    """Derive mergerfs category.create policy matching 0.5.5 defaults."""
+    """Derive mergerfs category.create policy for vault placement."""
     is_staging = bool(vault_cfg.resolved_staging) if staging_active is None else staging_active
     gate_mode = staging_write_gate_mode.strip().upper() if staging_write_gate_mode else "RW"
     if is_staging and gate_mode != "NC":
@@ -2002,10 +1956,7 @@ def build_mergerfs_options(
     staging_active: bool | None = None,
     staging_write_gate_mode: str = "RW",
 ) -> str:
-    """Build the mergerfs mount options string matching 0.5.5 defaults."""
-    if vault_cfg.storage.legacy_mergerfs_options:
-        return vault_cfg.storage.legacy_mergerfs_options.replace("@VAULT_NAME@", vault_cfg.name)
-
+    """Build the mergerfs mount options string for a vault."""
     create_policy = derive_create_policy(
         vault_cfg,
         staging_active=staging_active,
@@ -2375,8 +2326,6 @@ def render_vault_toml(
             f"extra_mount_options = {_toml_str(st.extra_mount_options)}",
         ]
     )
-    if st.legacy_mergerfs_options:
-        lines.append(f"legacy_mergerfs_options = {_toml_str(st.legacy_mergerfs_options)}")
     lines.append("")
 
     co = vault_cfg.colocate

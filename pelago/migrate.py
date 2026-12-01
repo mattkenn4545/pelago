@@ -1,4 +1,4 @@
-"""Zero-downtime parallel legacy migration engine for Pelago vaults."""
+"""Zero-downtime parallel data migration engine for Pelago vaults."""
 
 from __future__ import annotations
 
@@ -781,7 +781,7 @@ def migrate_vault(
     skip_hooks: bool = False,
     json_output: bool = False,
 ) -> tuple[int, dict[str, object]]:
-    """Execute zero-downtime parallel migration from legacy source dirs into vault branches."""
+    """Execute zero-downtime parallel migration from configured source dirs into vault branches."""
     eff_backend = _resolve_migrate_backend(backend, simulate)
     eff_sim = simulate or eff_backend.is_simulate
     log_path = _migrate_log_path(vault.name)
@@ -1420,7 +1420,6 @@ def _status_migration(
             vault.name,
             state_dir=get_state_dir(),
             readonly=True,
-            vault_user=vault.user,
         ) as db:
             for tr in db.get_active_transfers(include_stale=False):
                 if tr.kind == TransferKind.MIGRATE:

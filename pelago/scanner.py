@@ -56,7 +56,7 @@ _IGNORED_EXACT: frozenset[str] = frozenset(
 
 
 def normalize_relpath(rel_path: str) -> str:
-    """Normalize a relative path matching 0.5.5 pelago_normalize_relpath (surrogate-safe)."""
+    """Normalize a relative path safely (surrogate-safe)."""
     p = rel_path
     while p.startswith("./"):
         p = p[2:]
@@ -90,7 +90,7 @@ def name_matches_globs(name: str, globs: Sequence[str]) -> bool:
 
 
 def file_matches_filters(basename: str, colocate: ColocateConfig) -> bool:
-    """Apply 0.5.5 include/exclude glob and hidden-dotfile filtering to a file basename."""
+    """Apply include/exclude glob and hidden-dotfile filtering to a file basename."""
     if is_ignored_entry_name(basename):
         return False
     inc = colocate.include_glob
@@ -208,8 +208,6 @@ def _scan_single_unit_dir_entries(
             child_rel = f"{cur_dir_rel}/{name}" if cur_dir_rel else name
             subdirs.append((child_rel, entry.path, st))
         elif stat.S_ISREG(st.st_mode):
-            if name == ".pelago-meta":
-                continue
             if not has_included and name_matches_globs(name, colocate.include_glob):
                 has_included = True
             total_bytes += st.st_size
@@ -1290,8 +1288,6 @@ def compute_tree_digest(
         except OSError:
             continue
         for entry in entries:
-            if entry.name == ".pelago-meta":
-                continue
             rel = f"{cur_rel}/{entry.name}" if cur_rel else entry.name
             rel_b = fs_key(rel)
             try:
@@ -1369,8 +1365,6 @@ def compute_source_state_digest(
         except OSError:
             continue
         for entry in entries:
-            if entry.name == ".pelago-meta":
-                continue
             rel = f"{cur_rel}/{entry.name}" if cur_rel else entry.name
             rel_b = fs_key(rel)
             try:

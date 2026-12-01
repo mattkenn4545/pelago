@@ -48,4 +48,3 @@ Description: Chia plot farming preset and harvester hooks for Pelago
  chia-plots workload preset (tuned ext4 largefile4, cache_mode=off, and
  file-level plot balancing), active BladeBit plotter guard, post-migration
  Chia harvester directory cleanup hook, and ZFS plot reclamation helper.
-
