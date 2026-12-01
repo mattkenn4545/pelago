@@ -24,7 +24,7 @@ Combine drives of any size into shared pools where losing a physical drive loses
   - [Bit-Rot Protection (`[integrity]` & `scrub`)](#bit-rot-protection-integrity--scrub)
   - [Fast Staging, Read-Only Seeds & Outbound Mirrors](#fast-staging-read-only-seeds--outbound-mirrors)
   - [Safe Disk Lifecycle & Zero-Downtime Migration](#safe-disk-lifecycle--zero-downtime-migration)
-  - [Monitoring, Alerts & DB Recovery](#monitoring-alerts--db-recovery)
+  - [Live Monitoring (`pelago-top`), Alerts & DB Recovery](#live-monitoring-pelago-top-alerts--db-recovery)
 - [Workload Presets](#workload-presets)
 - [Command Reference](#command-reference)
 - [Packages, Building & Upgrading](#packages-building--upgrading)
@@ -139,7 +139,8 @@ pelago setup media --simulate
 sudo pelago setup media
 sudo pelago setup images
 
-# 3. Inspect pool & vault health (human-readable or --json)
+# 3. Inspect pool & vault health (live TUI, human-readable, or --json)
+pelago-top                         # live terminal monitor (or `pelago top`)
 pelago pool status main
 pelago status --all --json
 ```
@@ -264,9 +265,19 @@ sudo pelago rebalance images --mirrors-only
   5. `pelago pool hot-add` / `hot-remove <pool> <diskXX>` — attach or detach configured drives live.
 - **Background Migration (`migrate`)**: Drain `migration.sources` into a vault in the background (`--start-background`), watch live progress in `pelago-top`, and trigger optional `post-drain.d` cleanup hooks ([details](docs/architecture.md#outbound-mirrors-mirrors--migration-hooks)).
 
-### Monitoring, Alerts & DB Recovery
+### Live Monitoring (`pelago-top`), Alerts & DB Recovery
 
-`pelago status`, `pelago pool status`, `pelago rebalance --plan`, and the live `pelago-top` dashboard surface actionable health badges and support `--json` scripting:
+`pelago-top` (also runnable as `pelago top`) provides a single-screen, direct-ANSI live terminal dashboard for shared pools, backing disk utilization and live `/proc/diskstats` I/O bars, raw vs. effective free space (including reclaimable `replication = -1` headroom), fast staging queues, per-vault integrity and timer status, active reconciler transfers, and recent reconciler logs. Press `h` (or `?`) for the help/color legend, `r` to refresh immediately, or `q` to quit.
+
+![pelago-top live terminal monitor](docs/images/pelago-top.png)
+
+```bash
+pelago-top                         # live 2s dashboard across all pools & vaults
+pelago-top -p main -i 1            # filter to one pool with 1s refresh
+pelago-top --once --json           # single-shot structured JSON snapshot for scripting
+```
+
+`pelago status`, `pelago pool status`, `pelago rebalance --plan`, and `pelago-top` surface actionable health badges and support `--json` scripting:
 
 - `[CONFLICTS]` — unresolved entries in `.pelago-conflicts/` (`pelago conflicts list`).
 - `[INTEGRITY-OVERDUE]` / `[INTEGRITY-BUDGET]` — files past `verify_deadline` or 3+ passes constrained by verification budget.
@@ -301,7 +312,7 @@ All managed vault mounts enable `parallel-direct-writes=true` by default for dir
 | Command | Description |
 | :--- | :--- |
 | `pelago status [<vault> \| --all] [--json]` | Show mount state, branches, effective free space, staging queues, DB/integrity health, conflict alerts, and timers |
-| `pelago top [<vault>] [-p <pool>] [-i <sec>] [--once] [--json]` | Launch `pelago-top` live terminal dashboard (`--json` implies single-shot output and exits) |
+| `pelago-top` / `pelago top [<vault>] [-p <pool>] [-i <sec>] [--once] [--json]` | Launch `pelago-top` live terminal dashboard (`--json` implies single-shot output and exits) |
 | `pelago presets [--json]` | List available workload presets |
 | `pelago init <vault> [options]` | Create vault `.toml` config (`--preset`, `--pool`, `--mount`, `--branch-subdir`, `--strategy`, `--colocate-depth`, `--replication`, `--priority`, `--rebalance-scope`, `--user`) |
 | `pelago setup [<vault>] [--skip-fail-test]` | Partition/format uninitialized disks, render systemd mounts, sync live xattrs, and enable reconcile timers |
