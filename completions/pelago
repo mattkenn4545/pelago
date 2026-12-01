@@ -75,10 +75,10 @@ _pelago() {
       mapfile -t COMPREPLY < <(compgen -W "${vaults} -v --vault -p --pool -i --interval -1 --once --no-loop --json --help" -- "${cur}")
       ;;
     init)
-      mapfile -t COMPREPLY < <(compgen -W "--preset -p --pool --mount --disks-base --user --strategy -s --colocate-depth --replication --priority --rebalance-scope --force --list-presets --simulate --dry-run --help" -- "${cur}")
+      mapfile -t COMPREPLY < <(compgen -W "--preset -p --pool --mount --disks-base --branch-subdir --user --strategy -s --colocate-depth --replication --priority --rebalance-scope --force --list-presets --simulate --dry-run --help" -- "${cur}")
       ;;
     pool)
-      mapfile -t COMPREPLY < <(compgen -W "status init setup hot-add hot-remove cordon uncordon drain remove-disk reconcile stage-add stage-remove mirror-add mirror-remove import ${pools} --all --ttl --min-free --high-water --low-water --backfill-age --backfill-max-pct --skip-flush --skip-drain --transient --mode --max-delete-pct --stale-after --include --require-mount --plan --full-scan --force-prune --json --simulate --dry-run --help" -- "${cur}")
+      mapfile -t COMPREPLY < <(compgen -W "status init setup hot-add hot-remove cordon uncordon drain remove-disk reconcile stage-add stage-remove mirror-add mirror-remove import ${pools} --all --disks-base --label-prefix --ext4-args --force --ttl --min-free --high-water --low-water --backfill-age --backfill-max-pct --skip-flush --skip-drain --transient --mode --max-delete-pct --stale-after --include --require-mount --plan --full-scan --force-prune --json --simulate --dry-run --help" -- "${cur}")
       ;;
     config)
       if [[ " ${COMP_WORDS[*]} " == *" migrate "* && "${cur}" != -* ]]; then
@@ -94,7 +94,10 @@ _pelago() {
       mapfile -t COMPREPLY < <(compgen -W "${vaults} --plan --status --once --sync-dirs --mirrors-only --full-scan --force-prune --incoming-size --verbose --pool --json --simulate --dry-run --help" -- "${cur}")
       ;;
     migrate)
-      mapfile -t COMPREPLY < <(compgen -W "${vaults} --start-background --status --foreground --run --streams --skip-hooks --simulate --dry-run --help" -- "${cur}")
+      mapfile -t COMPREPLY < <(compgen -W "${vaults} --source --src --start-background --status --foreground --run --streams --skip-hooks --json --simulate --dry-run --help" -- "${cur}")
+      ;;
+    presets)
+      mapfile -t COMPREPLY < <(compgen -W "--json --help" -- "${cur}")
       ;;
     seed-add|seed-remove|branch-add|branch-remove|mirror-add|mirror-remove|stage-add|stage-remove)
       mapfile -t COMPREPLY < <(compgen -W "${vaults} --ro --mirror --stage --ttl --min-free --high-water --low-water --backfill-age --backfill-max-pct --skip-flush --transient --mode --max-delete-pct --stale-after --include --require-mount --simulate --dry-run --help" -- "${cur}")

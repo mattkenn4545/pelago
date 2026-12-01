@@ -10965,7 +10965,7 @@ def run_rebalance_cli(
             status_only = True
         elif arg == "--once":
             once = True
-        elif arg == "--sync-dirs":
+        elif arg in ("--sync-dirs", "--sync-dirs-only"):
             sync_dirs_only = True
         elif arg == "--mirrors-only":
             mirrors_only = True
@@ -10990,9 +10990,9 @@ def run_rebalance_cli(
             if not vault_arg:
                 print("ERROR: Option '--vault=' requires a vault name.", file=sys.stderr)
                 return 1
-        elif arg == "--pool":
+        elif arg in ("--pool", "-p"):
             if i + 1 >= len(argv) or not argv[i + 1]:
-                print("ERROR: Option '--pool' requires a pool name.", file=sys.stderr)
+                print(f"ERROR: Option '{arg}' requires a pool name.", file=sys.stderr)
                 return 1
             i += 1
             pool_arg = argv[i]

@@ -8,8 +8,9 @@ pelago \- multi-vault JBOD union manager and split-level free-space equalizer
 [\fB\-\-json\fR]
 \fIcommand\fR [\fIoptions\fR]
 .SH DESCRIPTION
-\fBpelago\fR provisions, mounts, migrates, and reconciles non-redundant multi-drive
-\fBmergerfs\fR JBOD vaults backed by independent \fBext4\fR filesystems.
+\fBpelago\fR provisions, mounts, migrates, and reconciles multi-drive
+\fBmergerfs\fR JBOD vaults (with optional per-vault file-level replication)
+backed by independent \fBext4\fR filesystems.
 Implemented in standard-library Python 3.11+, \fBpelago\fR requires no external
 \fBattr\fR, \fBrsync\fR, or \fBscreen\fR tools and preserves fault isolation:
 losing any single drive loses only the data stored on that drive while keeping
@@ -44,6 +45,9 @@ drives, effective free space, staging queues, header and per-vault alert badges
 \fB[CONFLICTS]\fR / \fI[N conflict(s)]\fR), active parallel reconciler progress
 bars/speeds/ETAs from SQLite \fBactive_transfers\fR, and recent log events.
 .TP
+.B presets \fR[\fB\-\-json\fR]
+List available workload initialization presets installed under \fI/usr/share/pelago/presets/\fR.
+.TP
 .B init \fIvault\fR \fR[\fB\-\-preset\fR \fImedia\fR|\fIlargefile\fR|\fIgeneral\fR] [\fB\-\-pool\fR \fIpool\fR] [\fB\-\-mount\fR \fIpath\fR] [\fB\-\-strategy\fR \fIequal\-free\fR|\fIequal\-used\-pct\fR|\fIequal\-used\fR|\fIpack\fR] [\fB\-\-colocate\-depth\fR \fIN\fR] [\fB\-\-replication\fR \fIN\fR]
 Create \fI/etc/pelago/vaults.d/<vault>.toml\fR from an installed TOML preset. Supports
 \fBbalance_strategy\fR (\fIequal\-free\fR, \fIequal\-used\-pct\fR, \fIequal\-used\fR, \fIpack\fR),
@@ -59,7 +63,7 @@ sync live \fBmergerfs\fR xattrs, mirror spanning directories across branches, an
 enable \fBpelago\-pool\-reconcile@\fIpool\fB.timer\fR (for pooled vaults) or
 \fBpelago\-reconcile@\fIvault\fB.timer\fR (for standalone vaults).
 .TP
-.B rebalance \fR[\fIvault\fR] [\fB\-\-plan\fR | \fB\-\-status\fR | \fB\-\-once\fR | \fB\-\-sync\-dirs\fR | \fB\-\-mirrors\-only\fR [\fB\-\-force\-prune\fR] | \fB\-\-full\-scan\fR | \fB\-\-incoming\-size\fR \fIsize\fR] [\fB\-\-json\fR]
+.B rebalance \fR[\fIvault\fR | \fB\-\-pool\fR \fIpool\fR] [\fB\-\-plan\fR | \fB\-\-status\fR | \fB\-\-once\fR | \fB\-\-sync\-dirs\fR | \fB\-\-mirrors\-only\fR [\fB\-\-force\-prune\fR] | \fB\-\-full\-scan\fR | \fB\-\-incoming\-size\fR \fIsize\fR] [\fB\-\-verbose\fR] [\fB\-\-json\fR]
 Synchronize spanning directories, consolidate split co-located directory units,
 reconcile \fBreplication > 1\fR vaults via the streaming per-unit 3-way engine
 (union-merging split directory writes, healing missing replicas, archiving
@@ -145,7 +149,7 @@ clean schema v3 database (re-baselined automatically on subsequent passes or via
 \fBpelago scrub \fIvault\fB \-\-seed\-missing\fR).
 .RE
 .TP
-.B migrate \fR[\fIvault\fR] [\fB\-\-start\-background\fR | \fB\-\-status\fR | \fB\-\-foreground\fR] [\fB\-\-streams\fR \fIN\fR] [\fB\-\-skip\-hooks\fR]
+.B migrate \fR[\fIvault\fR] [\fB\-\-start\-background\fR | \fB\-\-status\fR | \fB\-\-foreground\fR] [\fB\-\-source\fR \fIpath\fR] [\fB\-\-streams\fR \fIN\fR] [\fB\-\-skip\-hooks\fR] [\fB\-\-json\fR]
 Drain configured \fBmigration.sources\fR into the vault with native Python verified
 transfers, shared pool locks, and \fBactive_transfers\fR progress tracking, then
 invoke executable hooks in \fI/usr/share/pelago/hooks/post\-drain.d/\fR with
@@ -159,11 +163,11 @@ Mount \fIdiskXX\fR, synchronize spanning directories, and attach the branch live
 .B hot\-remove \fR[\fIvault\fR] \fIdiskXX\fR
 Detach \fIdiskXX\fR live from mergerfs and unmount it cleanly (keeps the physical disk mounted if sibling vaults in the same \fBpool\fR still use it).
 .TP
-.B seed\-add \fR[\fIvault\fR] \fIpath\fR [\fB\-\-ro\fR | \fB\-\-mirror\fR]
-Attach an arbitrary local directory as a read\-only (\fB=RO\fR) seed path via \fBmirrors.seeds\fR (alias: \fBbranch\-add\fR), or pass \fB\-\-mirror\fR to attach an outbound mirror (\fBmirrors.paths\fR). Read\-only seeds are never written to or deleted from; when \fBreplication > 1\fR, their units replicate into the pool.
+.B seed\-add \fR[\fIvault\fR] \fIpath\fR [\fB\-\-ro\fR | \fB\-\-mirror\fR | \fB\-\-stage\fR]
+Attach an arbitrary local directory as a read\-only (\fB=RO\fR) seed path via \fBmirrors.seeds\fR (alias: \fBbranch\-add\fR), or pass \fB\-\-mirror\fR to attach an outbound mirror (\fBmirrors.paths\fR) or \fB\-\-stage\fR to attach a staging tier (\fBstaging.paths\fR). Read\-only seeds are never written to or deleted from; when \fBreplication > 1\fR, their units replicate into the pool.
 .TP
-.B seed\-remove \fR[\fIvault\fR] \fIpath\fR [\fB\-\-mirror\fR]
-Detach a read\-only seed path from \fBmirrors.seeds\fR without modifying \fIpath\fR on disk (alias: \fBbranch\-remove\fR). When \fBreplication > 1\fR, subsequent rebalancing duplicates units across pool drives to restore target redundancy.
+.B seed\-remove \fR[\fIvault\fR] \fIpath\fR [\fB\-\-mirror\fR | \fB\-\-stage\fR]
+Detach a read\-only seed path from \fBmirrors.seeds\fR without modifying \fIpath\fR on disk (alias: \fBbranch\-remove\fR), or pass \fB\-\-mirror\fR / \fB\-\-stage\fR to detach an outbound mirror or staging tier. When \fBreplication > 1\fR, subsequent rebalancing duplicates units across pool drives to restore target redundancy.
 .TP
 .B mirror\-add \fR[\fIvault\fR] \fIpath\fR [\fB\-\-transient\fR] [\fB\-\-mode\fR \fImirror\fR|\fIadditive\fR|\fIarchive\fR] [\fB\-\-min\-free\fR \fIsize\fR] [\fB\-\-max\-delete\-pct\fR \fIN\fR] [\fB\-\-stale\-after\fR \fIdur\fR] [\fB\-\-include\fR \fIprefix\fR] [\fB\-\-require\-mount\fR]
 Attach an external outbound destination directory via \fBmirrors.paths\fR (alias: \fBseed\-add \-\-mirror\fR), writing a \fI.pelago\-mirror\-id\fR sentinel to verify target identity before every sync. Uses file\-level incremental directory sync supporting \fB\-\-transient\fR removable drives, \fBadditive\fR and \fBarchive\fR (\fI.pelago\-archive/\fR) modes, \fB\-\-include\fR subpath scoping, non\-POSIX filesystem tolerance (exFAT/vfat/NTFS/SMB/rclone), and hard refusal of pruning when any pool disk or seed is offline. Outbound mirror sync runs outside shared pool mutation locks.
@@ -195,7 +199,8 @@ applicable.
 .B \-\-json
 Emit structured JSON output on supported commands (\fBstatus\fR, \fBpool status\fR,
 \fBpool reconcile\fR, \fBrebalance \-\-plan\fR, \fBconflicts\fR, \fBscrub\fR,
-\fBdb status\fR, \fBdb repair\fR, \fBconfig migrate\fR, and \fBtop \-\-once\fR).
+\fBdb status\fR, \fBdb repair\fR, \fBmigrate\fR, \fBpresets\fR, \fBconfig migrate\fR,
+and \fBtop\fR).
 .SH REPLICA CONSISTENCY AND CONFLICT HANDLING
 For \fBreplication > 1\fR vaults (and single-copy \fBreplication == 1\fR vaults
 with \fB[integrity]\fR active), \fBpelago\fR tracks the last-synced and verified

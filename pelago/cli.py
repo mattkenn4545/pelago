@@ -108,7 +108,7 @@ def print_usage(prog: str = "pelago") -> None:
     print("  init <vault>          Initialize a new vault TOML configuration from a preset")
     print("  setup [<vault>]       Prepare disks, mount units, directories, and timers")
     print("  reconcile [<vault>]   Run full vault (or --pool) reconciliation pass")
-    print("  rebalance             Run parity-safe disk rebalance / equalizer pass")
+    print("  rebalance             Run disk rebalance, replication, and equalization pass")
     print("  scrub [<vault>]       Verify BLAKE2b replica integrity and optionally repair bit-rot")
     print("  conflicts <subcmd>    Inspect, restore, dismiss, or prune replica conflicts")
     print("  db <subcmd>           Inspect or repair vault SQLite state databases")
@@ -123,7 +123,7 @@ def print_usage(prog: str = "pelago") -> None:
     print("  stage-add <path>      Attach or update a fast-tier staging directory")
     print("  stage-remove <path>   Flush and detach a staging directory")
     print("  stage-evict           Reclaim eligible cold/replicated files from staging")
-    print("  config migrate        Convert legacy 0.5.x .conf files to 1.0.0 .toml")
+    print("  config                Configuration utilities (reserved)")
     print("  top                   Live terminal I/O and vault status dashboard")
     print("  presets               List built-in vault initialization presets")
     print("  help [<command>]      Show help")
@@ -201,9 +201,9 @@ def parse_cli_args(
 
 def _print_reconcile_usage() -> None:
     print(
-        "Usage: pelago reconcile [<vault> | --pool <pool>] [--plan] [--full-scan] [--sync-dirs] "
-        "[--mirrors-only] [--force-prune] [--incoming-size <size>] "
-        "[--simulate|--dry-run] [--json]"
+        "Usage: pelago reconcile [<vault> | --pool <pool>] [--plan | --status | --once] "
+        "[--full-scan] [--sync-dirs] [--mirrors-only] [--force-prune] "
+        "[--incoming-size <size>] [--verbose] [--simulate|--dry-run] [--json]"
     )
 
 
@@ -219,6 +219,9 @@ def run_reconcile_cli(
     vault_arg: str | None = vault_name
     pool_arg: str | None = None
     plan_only = False
+    status_only = False
+    once = False
+    verbose = False
     use_full_scan = False
     sync_dirs_only = False
     mirrors_only = False
@@ -236,6 +239,12 @@ def run_reconcile_cli(
             return 0
         if arg == "--plan":
             plan_only = True
+        elif arg == "--status":
+            status_only = True
+        elif arg == "--once":
+            once = True
+        elif arg == "--verbose":
+            verbose = True
         elif arg == "--full-scan":
             use_full_scan = True
         elif arg in ("--sync-dirs", "--sync-dirs-only"):
@@ -316,6 +325,14 @@ def run_reconcile_cli(
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
+    extra_kwargs: dict[str, bool] = {}
+    if once:
+        extra_kwargs["once"] = True
+    if status_only:
+        extra_kwargs["status_only"] = True
+    if verbose:
+        extra_kwargs["verbose"] = True
+
     rc = reconcile_vault(
         vcfg.name,
         backend=active_backend,
@@ -327,6 +344,7 @@ def run_reconcile_cli(
         incoming_size=incoming_size,
         json_output=use_json,
         full_scan=use_full_scan,
+        **extra_kwargs,
     )
     return int(rc)
 

@@ -230,6 +230,59 @@ class CliRoutingTests(unittest.TestCase):
         self.assertEqual(calls[2], ("reconcile_pool", ("main", False, True, True, True, False)))
         self.assertEqual(calls[3], ("migrate", (["add", "/legacy/src"], "media", True, False)))
 
+    def test_cli_reconcile_rebalance_alias_symmetry_and_help(self) -> None:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(cli_main(["--help"]), 0)
+        help_out = buf.getvalue()
+        self.assertNotIn("parity-safe", help_out)
+        self.assertNotIn("1.0.0 .toml", help_out)
+
+        rec_calls: list[dict[str, object]] = []
+
+        def _rec_vault(vault_name: str, **kwargs: object) -> int:
+            rec_calls.append({"vault": vault_name, **kwargs})
+            return 0
+
+        fake_rec = types.SimpleNamespace(reconcile_vault=_rec_vault, reconcile_pool=lambda *a, **k: 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            env = _setup_env(tmp)
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch.dict(sys.modules, {"pelago.reconcile": fake_rec}),
+            ):
+                save_vault_config(
+                    VaultConfig(
+                        name="media",
+                        mount=str(Path(tmp) / "mnt" / "media"),
+                        conf_path=str(Path(env["PELAGO_CONF_DIR"]) / "media.toml"),
+                    )
+                )
+                self.assertEqual(
+                    cli_main(["reconcile", "media", "--status", "--once", "--verbose"]),
+                    0,
+                )
+        self.assertEqual(len(rec_calls), 1)
+        self.assertTrue(rec_calls[0]["status_only"])
+        self.assertTrue(rec_calls[0]["once"])
+        self.assertTrue(rec_calls[0]["verbose"])
+
+        with (
+            mock.patch("pelago.reconcile.reconcile_pool", return_value=0) as pool_mock,
+            mock.patch("pelago.reconcile.reconcile_vault", return_value=0) as vault_mock,
+        ):
+            self.assertEqual(cli_main(["rebalance", "-p", "main", "--plan", "--json"]), 0)
+            self.assertEqual(cli_main(["rebalance", "media", "--sync-dirs-only"]), 0)
+        pool_mock.assert_called_once_with(
+            "main",
+            simulate=False,
+            plan_only=True,
+            json_output=True,
+            force_prune=False,
+            full_scan=False,
+        )
+        self.assertTrue(vault_mock.call_args.kwargs["sync_dirs_only"])
+
     def test_pelago_top_argv0_and_bin_wrappers(self) -> None:
         with (
             mock.patch("pelago.cli.run_top_cli", return_value=0) as top_mock,
