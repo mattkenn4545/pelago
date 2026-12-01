@@ -5,6 +5,7 @@ from __future__ import annotations
 import grp
 import os
 import pwd
+import shutil
 import stat
 import sys
 from collections.abc import Sequence
@@ -22,7 +23,17 @@ from pelago.conf import (
     load_vault_config,
     vaults_in_pool,
 )
-from pelago.models import DiskSpec, DiskState, PoolConfig, SplitClass, VaultConfig
+from pelago.models import (
+    DiskFilesystem,
+    DiskSpec,
+    DiskState,
+    PoolConfig,
+    SplitClass,
+    VaultConfig,
+    resolve_disk_filesystem,
+    resolve_disk_mkfs_args,
+    resolve_disk_mount_path,
+)
 from pelago.planner import resolve_vault_role
 from pelago.scanner import (
     classify_path_detail,
@@ -80,6 +91,9 @@ def render_disk_mount_unit(
     label: str,
     mount_path: str,
     *,
+    filesystem: str | DiskFilesystem = DiskFilesystem.EXT4,
+    mount_what: str = "",
+    mount_options: str = "",
     template_dir: Path | None = None,
     unit_dir: Path | None = None,
 ) -> Path:
@@ -89,6 +103,14 @@ def render_disk_mount_unit(
     if not tpl_path.is_file():
         raise FileNotFoundError(f"Systemd disk template not found: {tpl_path}")
 
+    eff_fs = DiskFilesystem(filesystem)
+    if eff_fs == DiskFilesystem.XFS:
+        eff_what = mount_what or f"/dev/disk/by-partlabel/{label}"
+        eff_opts = mount_options or "noatime,nofail,x-systemd.device-timeout=12s"
+    else:
+        eff_what = mount_what or f"/dev/disk/by-label/{label}"
+        eff_opts = mount_options or "noatime,nodiratime,nofail,x-systemd.device-timeout=12s"
+
     unit_name = systemd_escape_mount(mount_path)
     content = tpl_path.read_text(encoding="utf-8")
     rendered = (
@@ -96,6 +118,9 @@ def render_disk_mount_unit(
         .replace("@SLOT@", slot)
         .replace("@DISK_ID@", disk_id)
         .replace("@LABEL@", label)
+        .replace("@MOUNT_WHAT@", eff_what)
+        .replace("@FS_TYPE@", eff_fs.value)
+        .replace("@MOUNT_OPTIONS@", eff_opts)
         .replace("@MOUNT_PATH@", mount_path)
     )
     if not rendered.endswith("\n"):
@@ -118,10 +143,15 @@ def render_vault_mount_unit(
         raise FileNotFoundError(f"Systemd vault template not found: {tpl_path}")
 
     disks = vault_cfg.pool_config.disks if vault_cfg.pool_config is not None else vault_cfg.disks
-    disk_base = vault_cfg.disk_mount_base.rstrip("/")
+    disk_base = (
+        vault_cfg.pool_config.disk_mount_base
+        if vault_cfg.pool_config is not None and vault_cfg.pool_config.disk_mount_base
+        else vault_cfg.disk_mount_base
+    ).rstrip("/")
     has_state_overrides = any(d.state != DiskState.NORMAL for d in disks)
+    has_explicit_mounts = any(d.mount_path for d in disks)
 
-    if has_state_overrides and disks:
+    if (has_state_overrides or has_explicit_mounts) and disks:
         parts: list[str] = []
         for d in disks:
             if d.state in (DiskState.DRAINED, DiskState.REMOVING):
@@ -130,7 +160,8 @@ def render_vault_mount_unit(
                 mode = "NC"
             else:
                 mode = "RW"
-            parts.append(f"{disk_base}/disk{d.slot}/{vault_cfg.branch_subdir}={mode}")
+            mdir = resolve_disk_mount_path(d, disk_base)
+            parts.append(f"{mdir}/{vault_cfg.branch_subdir}={mode}")
         what_spec = ":".join(parts)
     else:
         what_spec = f"{disk_base}/disk*/{vault_cfg.branch_subdir}"
@@ -150,8 +181,23 @@ def render_vault_mount_unit(
         what_spec = f"{what_spec}:{sd}=RO"
         req_mounts.append(sd)
 
-    extra_req_line = f"RequiresMountsFor={' '.join(req_mounts)}" if req_mounts else ""
-    disk_units = [systemd_escape_mount(f"{disk_base}/disk{d.slot}") for d in disks]
+    managed_units = [
+        systemd_escape_mount(resolve_disk_mount_path(d, disk_base))
+        for d in disks
+        if d.managed
+    ]
+    unmanaged_units = [
+        systemd_escape_mount(resolve_disk_mount_path(d, disk_base))
+        for d in disks
+        if not d.managed
+    ]
+    extra_lines: list[str] = []
+    if unmanaged_units:
+        extra_lines.append(f"After=local-fs.target {' '.join(unmanaged_units)}")
+    if req_mounts:
+        extra_lines.append(f"RequiresMountsFor={' '.join(req_mounts)}")
+    extra_req_line = "\n".join(extra_lines)
+
     mergerfs_opts = build_mergerfs_options(
         vault_cfg, staging_write_gate_mode=staging_write_gate_mode
     )
@@ -160,7 +206,7 @@ def render_vault_mount_unit(
     content = tpl_path.read_text(encoding="utf-8")
     rendered = (
         content.replace("@VAULT_NAME@", vault_cfg.name)
-        .replace("@DISK_UNITS@", " ".join(disk_units))
+        .replace("@DISK_UNITS@", " ".join(managed_units))
         .replace("@EXTRA_REQUIRES_MOUNTS@", extra_req_line)
         .replace("@MERGERFS_WHAT@", what_spec)
         .replace("@VAULT_MOUNT@", vault_cfg.mount)
@@ -406,6 +452,7 @@ def check_device_collisions(
     cdir = conf_dir if conf_dir is not None else get_conf_dir()
     pdir = pool_dir if pool_dir is not None else get_pool_dir()
     my_devs = {d.device for d in vault_cfg.disks if d.device}
+    my_mounts = {resolve_disk_mount_path(d, vault_cfg.disk_mount_base) for d in vault_cfg.disks if d.mount_path}
 
     for pname in list_pools(pdir):
         try:
@@ -413,9 +460,15 @@ def check_device_collisions(
         except (ConfigError, FileNotFoundError):
             continue
         for d in pcfg.disks:
-            if d.device in my_devs:
+            if d.device and d.device in my_devs:
                 raise ConfigError(
                     f"Physical device {d.device!r} in vault {vault_cfg.name!r} is already "
+                    f"claimed by pool {pname!r} ({pcfg.conf_path})."
+                )
+            pm = resolve_disk_mount_path(d, pcfg.disk_mount_base)
+            if pm in my_mounts:
+                raise ConfigError(
+                    f"Mount path {pm!r} in vault {vault_cfg.name!r} is already "
                     f"claimed by pool {pname!r} ({pcfg.conf_path})."
                 )
 
@@ -429,9 +482,15 @@ def check_device_collisions(
         if other.pool:
             continue
         for d in other.disks:
-            if d.device in my_devs:
+            if d.device and d.device in my_devs:
                 raise ConfigError(
                     f"Physical device {d.device!r} in vault {vault_cfg.name!r} is already "
+                    f"claimed by vault {vname!r} ({other.conf_path})."
+                )
+            om = resolve_disk_mount_path(d, other.disk_mount_base)
+            if om in my_mounts:
+                raise ConfigError(
+                    f"Mount path {om!r} in vault {vault_cfg.name!r} is already "
                     f"claimed by vault {vname!r} ({other.conf_path})."
                 )
 
@@ -442,11 +501,35 @@ def _prepare_physical_disks(
     disk_label_prefix: str,
     ext4_mkfs_args: Sequence[str],
     backend: SystemBackend,
+    disk_mount_base: str = "",
+    filesystem: DiskFilesystem = DiskFilesystem.EXT4,
+    mkfs_args: Sequence[str] = (),
 ) -> list[str]:
-    """Validate, partition (GPT), and mkfs.ext4 uninitialized drives."""
+    """Validate, partition (GPT), and format uninitialized managed drives (ext4/xfs)."""
     slots: list[str] = []
     for d in disks:
         slots.append(d.slot)
+        if not d.managed:
+            mdir = resolve_disk_mount_path(d, disk_mount_base)
+            print(f"--- Checking unmanaged disk{d.slot}: {mdir} ---")
+            if not backend.is_dir(mdir):
+                raise ConfigError(
+                    f"Unmanaged disk{d.slot} mount directory does not exist: {mdir}"
+                )
+            if not backend.is_test_mode and not backend.is_mounted(mdir):
+                raise ConfigError(
+                    f"Unmanaged disk{d.slot} path {mdir} is not mounted. "
+                    "Mount the filesystem first before running Pelago setup."
+                )
+            if backend.is_non_posix(mdir):
+                fstype = backend.get_fstype(mdir) or "unknown"
+                raise ConfigError(
+                    f"Unmanaged disk{d.slot} path {mdir} uses non-POSIX filesystem {fstype!r}; "
+                    "backing disks require a POSIX filesystem (e.g. ext4, xfs, btrfs, zfs)."
+                )
+            print(f"Verified pre-mounted unmanaged POSIX disk{d.slot} at {mdir}.")
+            continue
+
         if not os.path.exists(d.device):
             raise FileNotFoundError(f"Expected block device not found: {d.device}")
         try:
@@ -456,9 +539,13 @@ def _prepare_physical_disks(
         if not stat.S_ISBLK(st.st_mode):
             raise ConfigError(f"Expected block device for disk{d.slot}: {d.device}")
 
+        eff_fs = resolve_disk_filesystem(d, filesystem)
+        eff_args = resolve_disk_mkfs_args(
+            eff_fs, mkfs_args=mkfs_args, ext4_mkfs_args=ext4_mkfs_args
+        )
         label = f"{disk_label_prefix}{d.slot}"
         real_dev = os.path.realpath(d.device)
-        print(f"--- Checking disk{d.slot}: {d.device} ({real_dev}) ---")
+        print(f"--- Checking disk{d.slot} ({eff_fs.value}): {d.device} ({real_dev}) ---")
 
         lsblk_fs = backend.run_command(["lsblk", "-no", "FSTYPE", real_dev])
         fstypes = [line.strip() for line in lsblk_fs.stdout.splitlines() if line.strip()]
@@ -475,14 +562,27 @@ def _prepare_physical_disks(
         part_path = resolve_part1_path(d.device)
         blkid = backend.run_command(["blkid", "-s", "LABEL", "-o", "value", part_path])
         existing_label = blkid.stdout.strip()
-        if existing_label == label:
+        if eff_fs == DiskFilesystem.EXT4 and existing_label == label:
             print(f"Partition {part_path} already formatted with LABEL={label}; skipping mkfs.")
             continue
+        if eff_fs == DiskFilesystem.XFS:
+            partlabel_res = backend.run_command(
+                ["blkid", "-s", "PARTLABEL", "-o", "value", part_path]
+            )
+            existing_partlabel = partlabel_res.stdout.strip()
+            if existing_partlabel == label or (
+                "xfs" in fstypes and existing_label == label[:12]
+            ):
+                print(
+                    f"Partition {part_path} already formatted as XFS "
+                    f"(PARTLABEL/LABEL matched); skipping mkfs."
+                )
+                continue
 
         if fstypes:
             raise ConfigError(
                 f"{real_dev} has unexpected existing filesystem '{' '.join(fstypes)}' "
-                f"(expected empty or LABEL={label}). Aborting."
+                f"(expected empty or {label}). Aborting."
             )
 
         lsblk_types = backend.run_command(["lsblk", "-rno", "TYPE", real_dev])
@@ -494,40 +594,90 @@ def _prepare_physical_disks(
         if part_types:
             raise ConfigError(
                 f"{real_dev} already contains partition/volume entries ({', '.join(part_types)}) "
-                f"without LABEL={label}. Aborting."
+                f"without matching {label}. Aborting."
+            )
+
+        mkfs_bin = f"mkfs.{eff_fs.value}"
+        if not backend.is_test_mode and shutil.which(mkfs_bin) is None:
+            pkg_hint = "xfsprogs" if eff_fs == DiskFilesystem.XFS else "e2fsprogs"
+            raise ConfigError(
+                f"Required formatter '{mkfs_bin}' not found in PATH; install {pkg_hint} first."
             )
 
         print(f"Creating aligned GPT partition on {d.device}...")
-        backend.run_command(
-            ["parted", "-s", d.device, "mklabel", "gpt", "mkpart", "primary", "ext4", "1MiB", "100%"],
-            check=True,
-        )
+        if eff_fs == DiskFilesystem.XFS:
+            parted_cmd = [
+                "parted",
+                "-s",
+                d.device,
+                "mklabel",
+                "gpt",
+                "mkpart",
+                "primary",
+                "xfs",
+                "1MiB",
+                "100%",
+                "name",
+                "1",
+                label,
+            ]
+        else:
+            parted_cmd = [
+                "parted",
+                "-s",
+                d.device,
+                "mklabel",
+                "gpt",
+                "mkpart",
+                "primary",
+                "ext4",
+                "1MiB",
+                "100%",
+            ]
+        backend.run_command(parted_cmd, check=True)
         backend.run_command(["udevadm", "settle", "--timeout=10"], check=True)
         if not os.path.exists(part_path):
             backend.run_command(["partprobe", real_dev])
             backend.run_command(["udevadm", "settle", "--timeout=10"], check=True)
 
-        args_disp = " ".join(ext4_mkfs_args)
-        print(f"Formatting {part_path} with ext4 ({args_disp} -L {label})...")
-        backend.run_command(
-            ["mkfs.ext4", "-F", *ext4_mkfs_args, "-L", label, part_path],
-            check=True,
-        )
+        args_disp = " ".join(eff_args)
+        if eff_fs == DiskFilesystem.XFS:
+            xfs_label = label[:12]
+            print(
+                f"Formatting {part_path} with xfs ({args_disp} -L {xfs_label}, "
+                f"PARTLABEL={label})..."
+            )
+            backend.run_command(
+                ["mkfs.xfs", "-f", *eff_args, "-L", xfs_label, part_path],
+                check=True,
+            )
+        else:
+            print(f"Formatting {part_path} with ext4 ({args_disp} -L {label})...")
+            backend.run_command(
+                ["mkfs.ext4", "-F", *eff_args, "-L", label, part_path],
+                check=True,
+            )
         backend.run_command(["udevadm", "settle", "--timeout=10"], check=True)
 
     return slots
 
 
 def _lock_unmounted_dir(mount_path: str, backend: SystemBackend) -> None:
-    """Ensure an unmounted disk mountpoint is empty and locked immutable (chattr +i)."""
+    """Ensure an unmounted disk mountpoint is empty and locked (chattr +i, fallback 0555)."""
     backend.mkdir(mount_path, mode=0o755, parents=True, exist_ok=True)
     if backend.is_mounted(mount_path):
         return
     backend.run_command(["chattr", "-i", mount_path])
     if any(os.scandir(mount_path)):
         raise ConfigError(f"Unmounted mountpoint {mount_path} is not empty! Aborting.")
-    backend.run_command(["chattr", "+i", mount_path])
-    print(f"Locked unmounted mountpoint {mount_path} (chattr +i).")
+    res = backend.run_command(["chattr", "+i", mount_path])
+    if res.returncode == 0:
+        print(f"Locked unmounted mountpoint {mount_path} (chattr +i).")
+    else:
+        os.chmod(mount_path, 0o555)
+        print(
+            f"Protected unmounted mountpoint {mount_path} (chmod 0555; chattr +i unsupported on parent FS)."
+        )
 
 
 def _verify_vault_write_as_user(
@@ -547,13 +697,24 @@ def _verify_vault_write_as_user(
         os.replace(tmp_path, ok_path)
 
     placed: list[str] = []
+    seen_cands: set[str] = set()
+    disks = vault_cfg.pool_config.disks if vault_cfg.pool_config is not None else vault_cfg.disks
+    for d in disks:
+        mdir = resolve_disk_mount_path(d, vault_cfg.disk_mount_base)
+        cand = Path(mdir) / vault_cfg.branch_subdir / ".pelago-verify.ok"
+        c_str = str(cand)
+        if c_str not in seen_cands and cand.exists():
+            seen_cands.add(c_str)
+            placed.append(c_str)
     disk_base = Path(vault_cfg.disk_mount_base)
     if disk_base.is_dir():
         for entry in sorted(disk_base.iterdir()):
             if entry.is_dir() and entry.name.startswith("disk"):
                 cand = entry / vault_cfg.branch_subdir / ".pelago-verify.ok"
-                if cand.exists():
-                    placed.append(str(cand))
+                c_str = str(cand)
+                if c_str not in seen_cands and cand.exists():
+                    seen_cands.add(c_str)
+                    placed.append(c_str)
 
     try:
         with priv_mgr.as_user(vault_cfg.user, vault_cfg.group):
@@ -635,17 +796,23 @@ def setup_vault(
             f"({len(vcfg.disks)} disk(s), pool={pool_desc}):"
         )
         for d in vcfg.disks:
-            if vcfg.pool:
+            mdir = resolve_disk_mount_path(d, vcfg.disk_mount_base)
+            if not d.managed:
+                print(
+                    f"[SIMULATE]   Would verify pre-mounted unmanaged POSIX disk{d.slot} at "
+                    f"{mdir} and ensure {mdir}/{vcfg.branch_subdir}"
+                )
+            elif vcfg.pool:
                 print(
                     f"[SIMULATE]   Would ensure pool disk{d.slot} ({d.device}) is mounted at "
-                    f"{vcfg.disk_mount_base}/disk{d.slot} and create "
-                    f"{vcfg.disk_mount_base}/disk{d.slot}/{vcfg.branch_subdir}"
+                    f"{mdir} and create {mdir}/{vcfg.branch_subdir}"
                 )
             else:
+                d_fs = resolve_disk_filesystem(d, vcfg.filesystem).value
+                lbl_tag = "PARTLABEL" if d_fs == "xfs" else "LABEL"
                 print(
-                    f"[SIMULATE]   Would partition/format (if unlabeled) {d.device} -> "
-                    f"LABEL={vcfg.disk_label_prefix}{d.slot} and mount at "
-                    f"{vcfg.disk_mount_base}/disk{d.slot}"
+                    f"[SIMULATE]   Would partition/format ({d_fs}, if unlabeled) {d.device} -> "
+                    f"{lbl_tag}={vcfg.disk_label_prefix}{d.slot} and mount at {mdir}"
                 )
         print(
             f"[SIMULATE]   Would render and enable mergerfs mount unit for {vcfg.mount} "
@@ -665,13 +832,16 @@ def setup_vault(
         print(f"ERROR: Systemd template directory not found: {tpl_dir}", file=sys.stderr)
         return 1
 
-    print(f"=== Phase 1 [{vcfg.name}]: Pre-flight Checks, Partitioning & ext4 Formatting ===")
+    print(f"=== Phase 1 [{vcfg.name}]: Pre-flight Checks, Partitioning & Formatting ===")
     try:
         disk_slots = _prepare_physical_disks(
             vcfg.disks,
             disk_label_prefix=vcfg.disk_label_prefix,
             ext4_mkfs_args=vcfg.ext4_mkfs_args,
             backend=active_backend,
+            disk_mount_base=vcfg.disk_mount_base,
+            filesystem=vcfg.filesystem,
+            mkfs_args=vcfg.mkfs_args,
         )
     except Exception as exc:  # noqa: BLE001
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -684,10 +854,13 @@ def setup_vault(
     vault_unit = systemd_escape_mount(vcfg.mount)
     vault_already_mounted = _is_mergerfs_mounted(vcfg, active_backend)
     owner_label = f"pool:{vcfg.pool}" if vcfg.pool else vcfg.name
+    disk_map = {d.slot: d for d in vcfg.disks}
 
     try:
         for d in vcfg.disks:
-            mount_path = os.path.join(vcfg.disk_mount_base, f"disk{d.slot}")
+            if not d.managed:
+                continue
+            mount_path = resolve_disk_mount_path(d, vcfg.disk_mount_base)
             _lock_unmounted_dir(mount_path, active_backend)
             render_disk_mount_unit(
                 owner_label,
@@ -695,6 +868,7 @@ def setup_vault(
                 os.path.basename(d.device),
                 f"{vcfg.disk_label_prefix}{d.slot}",
                 mount_path,
+                filesystem=resolve_disk_filesystem(d, vcfg.filesystem),
                 template_dir=tpl_dir,
                 unit_dir=unit_dir,
             )
@@ -720,20 +894,23 @@ def setup_vault(
 
     uid_gid = _resolve_uid_gid(vcfg.user, vcfg.group)
     for slot in disk_slots:
-        mount_path = os.path.join(vcfg.disk_mount_base, f"disk{slot}")
-        unit_name = systemd_escape_mount(mount_path)
-        active_backend.systemctl(["enable", "--now", unit_name], check=True)
-        if not active_backend.is_mounted(mount_path):
+        d_spec = disk_map[slot]
+        mount_path = resolve_disk_mount_path(d_spec, vcfg.disk_mount_base)
+        if d_spec.managed:
+            unit_name = systemd_escape_mount(mount_path)
+            active_backend.systemctl(["enable", "--now", unit_name], check=True)
+        if not active_backend.is_test_mode and not active_backend.is_mounted(mount_path):
             print(f"ERROR: Failed to mount {mount_path}", file=sys.stderr)
             return 1
         branch_path = os.path.join(mount_path, vcfg.branch_subdir)
         active_backend.mkdir(branch_path, mode=0o775, parents=True, exist_ok=True)
         if os.geteuid() == 0:
-            if vcfg.pool:
-                os.chown(mount_path, 0, 0)
-                os.chmod(mount_path, 0o755)
-            elif uid_gid is not None:
-                os.chown(mount_path, uid_gid[0], uid_gid[1])
+            if d_spec.managed:
+                if vcfg.pool:
+                    os.chown(mount_path, 0, 0)
+                    os.chmod(mount_path, 0o755)
+                elif uid_gid is not None:
+                    os.chown(mount_path, uid_gid[0], uid_gid[1])
             if uid_gid is not None:
                 os.chown(branch_path, uid_gid[0], uid_gid[1])
         os.chmod(branch_path, 0o775)
@@ -752,7 +929,10 @@ def setup_vault(
                 continue
         cur_set = {item.split("=", 1)[0].rstrip("/") for item in cur_raw.split(":") if item}
         for slot in disk_slots:
-            branch = os.path.join(vcfg.disk_mount_base, f"disk{slot}", vcfg.branch_subdir)
+            branch = os.path.join(
+                resolve_disk_mount_path(disk_map[slot], vcfg.disk_mount_base),
+                vcfg.branch_subdir,
+            )
             if branch.rstrip("/") not in cur_set:
                 print(f"Hot-attaching new branch {branch} live into {vcfg.mount}...")
                 active_backend.setxattr(ctrl, "user.mergerfs.branches", f"+>{branch}")
@@ -789,9 +969,12 @@ def setup_vault(
         return 1
     print(f"Verified write + atomic rename as {vcfg.user}: placed on {safe_display(placed)}")
 
-    if not skip_fail_test and not vault_already_mounted and len(disk_slots) >= 2:
-        test_slot = disk_slots[1]
-        test_unit = systemd_escape_mount(os.path.join(vcfg.disk_mount_base, f"disk{test_slot}"))
+    managed_slots = [d.slot for d in vcfg.disks if d.managed]
+    if not skip_fail_test and not vault_already_mounted and len(disk_slots) >= 2 and managed_slots:
+        test_slot = managed_slots[-1]
+        test_unit = systemd_escape_mount(
+            resolve_disk_mount_path(disk_map[test_slot], vcfg.disk_mount_base)
+        )
         print(f"Simulating single-drive loss (stopping disk{test_slot} and restarting {vault_unit})...")
         active_backend.systemctl(["stop", vault_unit], check=True)
         active_backend.systemctl(["stop", test_unit], check=True)
@@ -818,6 +1001,8 @@ def setup_vault(
         except OSError:
             full_branches = ""
         print(f"Active branches with all drives online: {full_branches}")
+    elif not skip_fail_test and len(disk_slots) >= 2 and not managed_slots:
+        print("All configured disks are unmanaged; skipped Pelago-managed disk unit unmount fail-test.")
     elif vault_already_mounted and not skip_fail_test:
         print(f"Vault {vcfg.mount} was already mounted live; skipped disruptive unmount fail-test.")
 
@@ -871,15 +1056,22 @@ def setup_pool(
     if is_sim:
         print(
             f"[SIMULATE] Pool '{pcfg.name}' setup simulation "
-            f"({len(pcfg.disks)} disk(s), base={pcfg.disk_mount_base}):"
+            f"({len(pcfg.disks)} disk(s), base={pcfg.disk_mount_base}, fs={pcfg.filesystem.value}):"
         )
         for d in pcfg.disks:
-            label = f"{pcfg.disk_label_prefix}{d.slot}"
-            print(
-                f"[SIMULATE]   Would partition/format (if unlabeled) {d.device} -> "
-                f"LABEL={label}, write systemd mount unit, and mount at "
-                f"{pcfg.disk_mount_base}/disk{d.slot}"
-            )
+            mdir = resolve_disk_mount_path(d, pcfg.disk_mount_base)
+            if not d.managed:
+                print(
+                    f"[SIMULATE]   Would verify pre-mounted unmanaged POSIX disk{d.slot} at {mdir}"
+                )
+            else:
+                d_fs = resolve_disk_filesystem(d, pcfg.filesystem).value
+                label = f"{pcfg.disk_label_prefix}{d.slot}"
+                lbl_tag = "PARTLABEL" if d_fs == "xfs" else "LABEL"
+                print(
+                    f"[SIMULATE]   Would partition/format ({d_fs}, if unlabeled) {d.device} -> "
+                    f"{lbl_tag}={label}, write systemd mount unit, and mount at {mdir}"
+                )
         return 0
 
     tpl_dir = _resolve_template_dir(template_dir)
@@ -894,15 +1086,21 @@ def setup_pool(
             disk_label_prefix=pcfg.disk_label_prefix,
             ext4_mkfs_args=pcfg.ext4_mkfs_args,
             backend=active_backend,
+            disk_mount_base=pcfg.disk_mount_base,
+            filesystem=pcfg.filesystem,
+            mkfs_args=pcfg.mkfs_args,
         )
     except Exception as exc:  # noqa: BLE001
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
     active_backend.mkdir(pcfg.disk_mount_base, mode=0o755, parents=True, exist_ok=True)
+    disk_map = {d.slot: d for d in pcfg.disks}
     try:
         for d in pcfg.disks:
-            mount_path = os.path.join(pcfg.disk_mount_base, f"disk{d.slot}")
+            if not d.managed:
+                continue
+            mount_path = resolve_disk_mount_path(d, pcfg.disk_mount_base)
             _lock_unmounted_dir(mount_path, active_backend)
             render_disk_mount_unit(
                 f"pool:{pcfg.name}",
@@ -910,6 +1108,7 @@ def setup_pool(
                 os.path.basename(d.device),
                 f"{pcfg.disk_label_prefix}{d.slot}",
                 mount_path,
+                filesystem=resolve_disk_filesystem(d, pcfg.filesystem),
                 template_dir=tpl_dir,
                 unit_dir=unit_dir,
             )
@@ -919,15 +1118,18 @@ def setup_pool(
 
     active_backend.systemctl(["daemon-reload"], check=True)
     for slot in disk_slots:
-        mount_path = os.path.join(pcfg.disk_mount_base, f"disk{slot}")
-        unit_name = systemd_escape_mount(mount_path)
-        active_backend.systemctl(["enable", "--now", unit_name], check=True)
-        if not active_backend.is_mounted(mount_path):
+        d_spec = disk_map[slot]
+        mount_path = resolve_disk_mount_path(d_spec, pcfg.disk_mount_base)
+        if d_spec.managed:
+            unit_name = systemd_escape_mount(mount_path)
+            active_backend.systemctl(["enable", "--now", unit_name], check=True)
+        if not active_backend.is_test_mode and not active_backend.is_mounted(mount_path):
             print(f"ERROR: Failed to mount {mount_path}", file=sys.stderr)
             return 1
-        if os.geteuid() == 0:
-            os.chown(mount_path, 0, 0)
-        os.chmod(mount_path, 0o755)
+        if d_spec.managed:
+            if os.geteuid() == 0:
+                os.chown(mount_path, 0, 0)
+            os.chmod(mount_path, 0o755)
 
     print(
         f"Pool '{pcfg.name}' physical drives ready "
@@ -941,9 +1143,9 @@ def _print_setup_usage() -> None:
         """Usage: sudo pelago setup [<vault>] [--skip-fail-test | --help]
 
 Initializes and mounts all configured target drives for <vault>:
-  1. Verifies hardware IDs, SMART health, and absence of ZFS/foreign signatures
-  2. Partitions & formats uninitialized drives using preset ext4_mkfs_args
-  3. Locks unmounted directories on root filesystem (chattr +i)
+  1. Verifies hardware IDs/SMART health (managed) or pre-mounted POSIX paths (unmanaged)
+  2. Partitions & formats uninitialized managed drives (ext4 or xfs)
+  3. Protects unmounted managed directories on root filesystem (chattr +i, fallback 0555)
   4. Renders & enables resilient systemd .mount units (nofail, Wants=/After=)
   5. Mirrors spanning directories across all branches & enables reconcile timer
   6. Verifies write routing, atomic rename, and single-drive loss isolation"""

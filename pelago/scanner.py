@@ -27,6 +27,7 @@ from pelago.models import (
     UnitEntryInfo,
     UnitInfo,
     VaultConfig,
+    resolve_disk_mount_path,
 )
 from pelago.state_db import VaultStateDB
 from pelago.sys_ops import (
@@ -1635,13 +1636,14 @@ def _disk_spec_for_branch(
     disk_mount_base: str,
     disks: Sequence[DiskSpec],
 ) -> DiskSpec | None:
+    norm_root = disk_root.rstrip("/") or "/"
     for d in disks:
         expected_root = (
-            os.path.join(disk_mount_base.rstrip("/"), f"disk{d.slot}")
-            if disk_mount_base
+            resolve_disk_mount_path(d, disk_mount_base).rstrip("/") or "/"
+            if disk_mount_base or d.mount_path
             else ""
         )
-        if disk_name == f"disk{d.slot}" or (expected_root and disk_root == expected_root):
+        if disk_name == f"disk{d.slot}" or (expected_root and norm_root == expected_root):
             return d
     return None
 
@@ -1694,7 +1696,8 @@ def resolve_vault_branch_specs(
         specs.append((st.path.rstrip("/"), "RW"))
     for d in disks:
         mode = "RO" if d.state == DiskState.DRAINED else ("NC" if d.state == DiskState.CORDONED else "RW")
-        bpath = os.path.join(disk_base.rstrip("/"), f"disk{d.slot}", vault.branch_subdir)
+        mdir = resolve_disk_mount_path(d, disk_base)
+        bpath = os.path.join(mdir, vault.branch_subdir)
         specs.append((bpath, mode))
     for seed in vault.mirrors.seeds:
         specs.append((seed.path.rstrip("/"), "RO"))
@@ -2332,6 +2335,8 @@ def scan_pool_snapshot(
                 continue
 
             disk_spec = _disk_spec_for_branch(d_root, d_name, disk_base, disks)
+            if disk_spec is not None and not is_staging and not is_seed:
+                d_name = f"disk{disk_spec.slot}"
             slot = disk_spec.slot if disk_spec is not None else ""
             is_cordoned = (
                 disk_spec.state == DiskState.CORDONED
@@ -2464,9 +2469,9 @@ def scan_pool_snapshot(
             dir_cache_used.add(vault.name)
         vault_branches[vault.name] = v_branches
 
-    if pool_cfg is not None and pool_cfg.disk_mount_base:
+    if pool_cfg is not None and (pool_cfg.disk_mount_base or pool_cfg.disks):
         for d in pool_cfg.disks:
-            d_root = os.path.join(pool_cfg.disk_mount_base.rstrip("/"), f"disk{d.slot}")
+            d_root = resolve_disk_mount_path(d, pool_cfg.disk_mount_base)
             if (
                 d_root not in disk_stats
                 and active_backend.is_dir(d_root)

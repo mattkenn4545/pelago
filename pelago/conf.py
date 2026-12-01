@@ -26,6 +26,7 @@ from pelago.models import (
     BalanceStrategy,
     CacheMode,
     ColocateConfig,
+    DiskFilesystem,
     DiskSpec,
     DiskState,
     IntegrityConfig,
@@ -45,11 +46,15 @@ from pelago.models import (
     format_duration,
     parse_duration,
     parse_size,
+    resolve_disk_filesystem,
+    resolve_disk_mkfs_args,
+    resolve_disk_mount_path,
     validate_name,
 )
 
 __all__ = [
     "ConfigError",
+    "DiskFilesystem",
     "atomic_write_text",
     "build_mergerfs_options",
     "derive_create_policy",
@@ -66,6 +71,9 @@ __all__ = [
     "path_depth",
     "render_pool_toml",
     "render_vault_toml",
+    "resolve_disk_filesystem",
+    "resolve_disk_mkfs_args",
+    "resolve_disk_mount_path",
     "resolve_vault_config",
     "save_pool_config",
     "save_vault_config",
@@ -326,9 +334,37 @@ def _parse_disks_table(raw_disks: Any, *, label: str) -> tuple[DiskSpec, ...]:
         if slot in seen_slots:
             raise ConfigError(f"Duplicate disk slot {slot!r} in {label}.")
         seen_slots.add(slot)
+        managed = _require_bool(entry.get("managed", True), label=f"{label}[{idx}].managed")
         device = _require_str(entry.get("device", ""), label=f"{label}[{idx}].device").strip()
-        if not device:
+        if managed and not device:
             raise ConfigError(f"Empty device path for disk slot {slot!r} in {label}.")
+        raw_mount = _require_str(
+            entry.get("mount_path", ""), label=f"{label}[{idx}].mount_path"
+        ).strip()
+        mount_path = ""
+        if raw_mount:
+            if managed:
+                raise ConfigError(
+                    f"Invalid {label}[{idx}].mount_path: mount_path is only supported when managed = false."
+                )
+            mount_path = normalize_abs_path(raw_mount, label=f"{label}[{idx}].mount_path")
+            if mount_path == "/":
+                raise ConfigError(f"Invalid {label}[{idx}].mount_path: '/' is not allowed.")
+        raw_fs = _require_str(
+            entry.get("filesystem", ""), label=f"{label}[{idx}].filesystem"
+        ).strip().lower()
+        fs_val = ""
+        if raw_fs:
+            if not managed:
+                raise ConfigError(
+                    f"Invalid {label}[{idx}].filesystem: filesystem is only supported when managed = true."
+                )
+            try:
+                fs_val = DiskFilesystem(raw_fs).value
+            except ValueError as exc:
+                raise ConfigError(
+                    f"Invalid {label}[{idx}].filesystem {raw_fs!r}: expected ext4 or xfs."
+                ) from exc
         raw_state = entry.get("state", DiskState.NORMAL.value)
         if not isinstance(raw_state, str):
             raise ConfigError(f"Invalid state {raw_state!r} for disk slot {slot!r}.")
@@ -336,7 +372,16 @@ def _parse_disks_table(raw_disks: Any, *, label: str) -> tuple[DiskSpec, ...]:
             state = DiskState(raw_state)
         except ValueError as exc:
             raise ConfigError(f"Invalid disk state {raw_state!r} for slot {slot!r}.") from exc
-        specs.append(DiskSpec(slot=slot, device=device, state=state))
+        specs.append(
+            DiskSpec(
+                slot=slot,
+                device=device,
+                state=state,
+                managed=managed,
+                mount_path=mount_path,
+                filesystem=fs_val,
+            )
+        )
     return tuple(specs)
 
 
@@ -607,6 +652,28 @@ def _parse_ext4_args(raw: Any, *, label: str) -> tuple[str, ...]:
     return _parse_str_list(raw, label=label)
 
 
+def _parse_filesystem(raw: Any, *, label: str) -> DiskFilesystem:
+    """Parse filesystem ('ext4' | 'xfs', default 'ext4') into DiskFilesystem."""
+    if raw is None or raw == "":
+        return DiskFilesystem.EXT4
+    raw_str = _require_str(raw, label=label).strip().lower()
+    if not raw_str:
+        return DiskFilesystem.EXT4
+    try:
+        return DiskFilesystem(raw_str)
+    except ValueError as exc:
+        raise ConfigError(f"Invalid {label} {raw!r}: expected ext4 or xfs.") from exc
+
+
+def _parse_mkfs_args(raw: Any, *, label: str) -> tuple[str, ...]:
+    """Parse generic mkfs_args from TOML list of strings or shell-quoted string."""
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        return tuple(shlex.split(raw))
+    return _parse_str_list(raw, label=label)
+
+
 def _parse_tristate_cfg(value: Any, *, label: str) -> TriState:
     """Parse a TriState setting and wrap errors into ConfigError."""
     if isinstance(value, (str, bool, int)):
@@ -670,38 +737,90 @@ def _validate_mirror_spec_bounds(spec: MirrorSpec, *, label: str) -> None:
         _validate_colocate_relpath(inc, label=f"{label}.include")
 
 
+def _validate_disk_entries(
+    disks: Sequence[DiskSpec],
+    *,
+    disk_mount_base: str,
+    label: str,
+) -> list[str]:
+    """Validate [[disks]] slots, managed/unmanaged constraints, and return resolved mount paths."""
+    seen_slots: set[str] = set()
+    seen_mounts: set[str] = set()
+    resolved_mounts: list[str] = []
+    for d in disks:
+        _validate_name_cfg(d.slot, label=f"{label}.slot")
+        if d.slot in seen_slots:
+            raise ConfigError(f"Duplicate disk slot {d.slot!r} in {label}.")
+        seen_slots.add(d.slot)
+        if d.managed:
+            if not d.device.strip():
+                raise ConfigError(f"Empty device for slot {d.slot!r} in {label}.")
+            if d.mount_path:
+                raise ConfigError(
+                    f"Disk slot {d.slot!r} in {label}: mount_path is only supported when managed = false."
+                )
+            if d.filesystem:
+                try:
+                    DiskFilesystem(d.filesystem)
+                except ValueError as exc:
+                    raise ConfigError(
+                        f"Invalid filesystem {d.filesystem!r} for slot {d.slot!r} in {label}."
+                    ) from exc
+        else:
+            if d.filesystem:
+                raise ConfigError(
+                    f"Disk slot {d.slot!r} in {label}: filesystem is only supported when managed = true."
+                )
+            if d.mount_path:
+                norm_mp = normalize_abs_path(d.mount_path, label=f"{label}.mount_path")
+                if norm_mp == "/":
+                    raise ConfigError(f"Disk slot {d.slot!r} in {label}: mount_path cannot be '/'.")
+
+        resolved = resolve_disk_mount_path(d, disk_mount_base)
+        if resolved in seen_mounts:
+            raise ConfigError(
+                f"Duplicate disk mount path {resolved!r} in {label} (slot {d.slot!r})."
+            )
+        seen_mounts.add(resolved)
+        resolved_mounts.append(resolved)
+    return resolved_mounts
+
+
 def validate_pool_config(pool_cfg: PoolConfig) -> None:
     """Validate all constraints on a PoolConfig, raising ConfigError on violation."""
     _validate_name_cfg(pool_cfg.name, label="pool.name")
     disk_base = normalize_abs_path(pool_cfg.disk_mount_base, label="pool.disk_mount_base")
     if not pool_cfg.disk_label_prefix:
         raise ConfigError("pool.disk_label_prefix must not be empty.")
+    try:
+        DiskFilesystem(pool_cfg.filesystem)
+    except ValueError as exc:
+        raise ConfigError(f"Invalid pool.filesystem {pool_cfg.filesystem!r}: expected ext4 or xfs.") from exc
 
-    seen_slots: set[str] = set()
-    for d in pool_cfg.disks:
-        _validate_name_cfg(d.slot, label="pool.disks.slot")
-        if d.slot in seen_slots:
-            raise ConfigError(f"Duplicate disk slot {d.slot!r} in pool {pool_cfg.name!r}.")
-        seen_slots.add(d.slot)
-        if not d.device.strip():
-            raise ConfigError(f"Empty device for slot {d.slot!r} in pool {pool_cfg.name!r}.")
+    disk_mounts = _validate_disk_entries(
+        pool_cfg.disks, disk_mount_base=disk_base, label=f"pool {pool_cfg.name!r} disks"
+    )
 
     mirror_paths: set[str] = set()
     for m in pool_cfg.mirrors:
         _validate_mirror_spec_bounds(m, label="pool.mirrors")
         m_path = normalize_abs_path(m.path, label="pool.mirrors.path")
-        if _is_under_or_equal(m_path, disk_base):
+        if _is_under_or_equal(m_path, disk_base) or any(
+            _is_under_or_equal(m_path, dm) or _is_under_or_equal(dm, m_path) for dm in disk_mounts
+        ):
             raise ConfigError(
-                f"Pool mirror {m_path!r} cannot be inside disk_mount_base {disk_base!r}."
+                f"Pool mirror {m_path!r} cannot overlap pool disk mount paths ({disk_base!r})."
             )
         mirror_paths.add(m_path)
 
     for s in pool_cfg.staging:
         _validate_stage_spec_bounds(s, label="pool.staging")
         s_path = normalize_abs_path(s.path, label="pool.staging.path")
-        if _is_under_or_equal(s_path, disk_base):
+        if _is_under_or_equal(s_path, disk_base) or any(
+            _is_under_or_equal(s_path, dm) or _is_under_or_equal(dm, s_path) for dm in disk_mounts
+        ):
             raise ConfigError(
-                f"Pool staging path {s_path!r} cannot be inside disk_mount_base {disk_base!r}."
+                f"Pool staging path {s_path!r} cannot overlap pool disk mount paths ({disk_base!r})."
             )
         if any(
             _is_under_or_equal(s_path, mp) or _is_under_or_equal(mp, s_path)
@@ -789,6 +908,8 @@ def resolve_vault_config(
             disk_mount_base = ""
             disk_label_prefix = ""
             ext4_mkfs_args: tuple[str, ...] = ("-m", "0")
+            filesystem = DiskFilesystem.EXT4
+            mkfs_args: tuple[str, ...] = ()
             disks: tuple[DiskSpec, ...] = ()
         else:
             if pool_cfg.name != vault_cfg.pool:
@@ -802,6 +923,8 @@ def resolve_vault_config(
             )
             disk_label_prefix = pool_cfg.disk_label_prefix
             ext4_mkfs_args = pool_cfg.ext4_mkfs_args
+            filesystem = pool_cfg.filesystem
+            mkfs_args = pool_cfg.mkfs_args
             disks = pool_cfg.disks
         if check_siblings and conf_dir is not None:
             self_p = Path(vault_cfg.conf_path) if vault_cfg.conf_path else None
@@ -819,20 +942,26 @@ def resolve_vault_config(
             else f"/mnt/{vault_cfg.name}-disks"
         )
         disk_label_prefix = vault_cfg.disk_label_prefix or f"pelago-{vault_cfg.name}-"
+        try:
+            filesystem = DiskFilesystem(vault_cfg.filesystem)
+        except ValueError as exc:
+            raise ConfigError(
+                f"Invalid vault.filesystem {vault_cfg.filesystem!r}: expected ext4 or xfs."
+            ) from exc
+        mkfs_args = tuple(vault_cfg.mkfs_args)
         ext4_mkfs_args = vault_cfg.ext4_mkfs_args or ("-m", "0")
         disks = vault_cfg.disks
-        seen_slots: set[str] = set()
-        for d in disks:
-            _validate_name_cfg(d.slot, label="vault.disks.slot")
-            if d.slot in seen_slots:
-                raise ConfigError(f"Duplicate disk slot {d.slot!r} in vault {vault_cfg.name!r}.")
-            seen_slots.add(d.slot)
-            if not d.device.strip():
-                raise ConfigError(f"Empty device for slot {d.slot!r}.")
+        _validate_disk_entries(
+            disks, disk_mount_base=disk_mount_base, label=f"vault {vault_cfg.name!r} disks"
+        )
 
-    if _is_under_or_equal(mount, disk_mount_base):
+    disk_mount_paths = [resolve_disk_mount_path(d, disk_mount_base) for d in disks] if disk_mount_base or disks else []
+
+    if _is_under_or_equal(mount, disk_mount_base) or any(
+        _is_under_or_equal(mount, dm) or _is_under_or_equal(dm, mount) for dm in disk_mount_paths
+    ):
         raise ConfigError(
-            f"Vault mount {mount!r} cannot equal or lie inside disk_mount_base {disk_mount_base!r}."
+            f"Vault mount {mount!r} cannot overlap disk mount paths ({disk_mount_base!r})."
         )
 
     storage = vault_cfg.storage
@@ -916,9 +1045,11 @@ def resolve_vault_config(
         sp = normalize_abs_path(sd.path, label="mirrors.seeds")
         if sp == mount:
             raise ConfigError(f"Seed path {sp!r} cannot equal vault mount {mount!r}.")
-        if _is_under_or_equal(sp, disk_mount_base):
+        if _is_under_or_equal(sp, disk_mount_base) or any(
+            _is_under_or_equal(sp, dm) or _is_under_or_equal(dm, sp) for dm in disk_mount_paths
+        ):
             raise ConfigError(
-                f"Seed path {sp!r} cannot be inside disk_mount_base {disk_mount_base!r}."
+                f"Seed path {sp!r} cannot overlap disk mount paths ({disk_mount_base!r})."
             )
         seed_paths.append(sp)
         norm_seeds.append(replace(sd, path=sp))
@@ -941,9 +1072,12 @@ def resolve_vault_config(
         m_dest = f"{m_root.rstrip('/')}/{branch_subdir}" if scope == "pool" else m_root
         if m_root == mount or m_dest == mount:
             raise ConfigError(f"{label} entry {m_root!r} cannot equal vault mount {mount!r}.")
-        if _is_under_or_equal(m_root, disk_mount_base):
+        if _is_under_or_equal(m_root, disk_mount_base) or any(
+            _is_under_or_equal(m_root, dm) or _is_under_or_equal(dm, m_root)
+            for dm in disk_mount_paths
+        ):
             raise ConfigError(
-                f"{label} entry {m_root!r} cannot be inside disk_mount_base {disk_mount_base!r}."
+                f"{label} entry {m_root!r} cannot overlap disk mount paths ({disk_mount_base!r})."
             )
         if m_root in seed_set or m_dest in seed_set:
             raise ConfigError(f"{label} entry {m_root!r} cannot collide with mirrors.seeds.")
@@ -1079,6 +1213,13 @@ def resolve_vault_config(
                 raise ConfigError(
                     f"Pool staging path {ps_root!r} cannot collide with mirror path."
                 )
+            if any(
+                _is_under_or_equal(ps_root, dm) or _is_under_or_equal(dm, ps_root)
+                for dm in disk_mount_paths
+            ):
+                raise ConfigError(
+                    f"Pool staging path {ps_root!r} cannot overlap disk mount paths ({disk_mount_base!r})."
+                )
             _append_resolved_stage(ps, "pool", ps_root, ps_dir)
 
     norm_vault_staging: list[StageSpec] = []
@@ -1087,9 +1228,12 @@ def resolve_vault_config(
         vs_dir = normalize_abs_path(vs.path, label="staging.paths")
         if vs_dir == mount:
             raise ConfigError(f"Staging path {vs_dir!r} cannot equal vault mount {mount!r}.")
-        if _is_under_or_equal(vs_dir, disk_mount_base):
+        if _is_under_or_equal(vs_dir, disk_mount_base) or any(
+            _is_under_or_equal(vs_dir, dm) or _is_under_or_equal(dm, vs_dir)
+            for dm in disk_mount_paths
+        ):
             raise ConfigError(
-                f"Staging path {vs_dir!r} cannot be inside disk_mount_base {disk_mount_base!r}."
+                f"Staging path {vs_dir!r} cannot overlap disk mount paths ({disk_mount_base!r})."
             )
         if vs_dir in seed_set or vs_dir in all_mirror_paths:
             raise ConfigError(
@@ -1135,6 +1279,8 @@ def resolve_vault_config(
         disk_mount_base=disk_mount_base,
         disk_label_prefix=disk_label_prefix,
         ext4_mkfs_args=ext4_mkfs_args,
+        filesystem=filesystem,
+        mkfs_args=mkfs_args,
         disks=disks,
         storage=storage,
         colocate=colocate,
@@ -1309,7 +1455,12 @@ def _pool_from_dict(data: Mapping[str, Any], *, default_name: str, conf_path: st
     if not disk_label_prefix:
         disk_label_prefix = f"pelago-{name}-"
 
+    filesystem = _parse_filesystem(data.get("filesystem"), label="pool.filesystem")
+    mkfs_args = _parse_mkfs_args(data.get("mkfs_args"), label="pool.mkfs_args")
+    has_ext4_args = "ext4_mkfs_args" in data and data.get("ext4_mkfs_args") is not None
     ext4_mkfs_args = _parse_ext4_args(data.get("ext4_mkfs_args"), label="pool.ext4_mkfs_args")
+    if filesystem == DiskFilesystem.EXT4 and mkfs_args and not has_ext4_args:
+        ext4_mkfs_args = mkfs_args
     disks = _parse_disks_table(data.get("disks"), label="pool.disks")
     staging = _parse_stage_table(data.get("staging"), label="pool.staging", default_scope="pool")
     mirrors = _parse_mirror_table(data.get("mirrors"), label="pool.mirrors", default_scope="pool")
@@ -1319,6 +1470,8 @@ def _pool_from_dict(data: Mapping[str, Any], *, default_name: str, conf_path: st
         disk_mount_base=disk_mount_base,
         disk_label_prefix=disk_label_prefix,
         ext4_mkfs_args=ext4_mkfs_args,
+        filesystem=filesystem,
+        mkfs_args=mkfs_args,
         disks=disks,
         staging=staging,
         mirrors=mirrors,
@@ -1365,6 +1518,11 @@ def _vault_from_dict(
             raise ConfigError(
                 f"Vault {name!r} references pool {pool_name!r} and must not also set disk_mount_base."
             )
+        for forbidden_key in ("filesystem", "mkfs_args", "ext4_mkfs_args"):
+            if forbidden_key in data and data.get(forbidden_key) not in (None, "", []):
+                raise ConfigError(
+                    f"Vault {name!r} references pool {pool_name!r} and must not also set {forbidden_key}."
+                )
         if pools is not None and pool_name in pools:
             pool_cfg = pools[pool_name]
         else:
@@ -1398,11 +1556,18 @@ def _vault_from_dict(
             label="vault.disk_label_prefix",
         )
         disk_label_prefix = raw_lpref or f"pelago-{name}-"
+        filesystem = _parse_filesystem(data.get("filesystem"), label="vault.filesystem")
+        mkfs_args = _parse_mkfs_args(data.get("mkfs_args"), label="vault.mkfs_args")
+        has_ext4_args = "ext4_mkfs_args" in data and data.get("ext4_mkfs_args") is not None
         ext4_mkfs_args = _parse_ext4_args(data.get("ext4_mkfs_args"), label="vault.ext4_mkfs_args")
+        if filesystem == DiskFilesystem.EXT4 and mkfs_args and not has_ext4_args:
+            ext4_mkfs_args = mkfs_args
         disks = _parse_disks_table(data.get("disks"), label="vault.disks")
     else:
         disk_mount_base = ""
         disk_label_prefix = ""
+        filesystem = DiskFilesystem.EXT4
+        mkfs_args = ()
         ext4_mkfs_args = ("-m", "0")
         disks = ()
 
@@ -1762,6 +1927,8 @@ def _vault_from_dict(
         disk_mount_base=disk_mount_base,
         disk_label_prefix=disk_label_prefix,
         ext4_mkfs_args=ext4_mkfs_args,
+        filesystem=filesystem,
+        mkfs_args=mkfs_args,
         disks=disks,
         storage=storage_cfg,
         colocate=colocate_cfg,
@@ -2065,9 +2232,31 @@ def _append_disks_toml_blocks(lines: list[str], disks: Sequence[DiskSpec]) -> No
     for d in disks:
         lines.append("[[disks]]")
         lines.append(f"slot = {_toml_str(d.slot)}")
-        lines.append(f"device = {_toml_str(d.device)}")
+        if d.device:
+            lines.append(f"device = {_toml_str(d.device)}")
+        if not d.managed:
+            lines.append("managed = false")
+        if d.mount_path:
+            lines.append(f"mount_path = {_toml_str(d.mount_path)}")
+        if d.filesystem:
+            lines.append(f"filesystem = {_toml_str(d.filesystem)}")
         lines.append(f"state = {_toml_str(d.state.value)}")
         lines.append("")
+
+
+def _render_fs_mkfs_lines(
+    filesystem: DiskFilesystem,
+    mkfs_args: Sequence[str],
+    ext4_mkfs_args: Sequence[str],
+) -> list[str]:
+    """Render filesystem and mkfs_args/ext4_mkfs_args TOML keys cleanly."""
+    if filesystem == DiskFilesystem.XFS:
+        return [
+            f"filesystem = {_toml_str(filesystem.value)}",
+            f"mkfs_args = {_toml_val(list(mkfs_args))}",
+        ]
+    eff_ext4 = list(mkfs_args) if mkfs_args else list(ext4_mkfs_args)
+    return [f"ext4_mkfs_args = {_toml_val(eff_ext4)}"]
 
 
 def _render_extra_extensions(
@@ -2116,7 +2305,9 @@ def render_pool_toml(pool_cfg: PoolConfig) -> str:
         f"name = {_toml_str(pool_cfg.name)}",
         f"disk_mount_base = {_toml_str(pool_cfg.disk_mount_base)}",
         f"disk_label_prefix = {_toml_str(pool_cfg.disk_label_prefix)}",
-        f"ext4_mkfs_args = {_toml_val(list(pool_cfg.ext4_mkfs_args))}",
+        *_render_fs_mkfs_lines(
+            DiskFilesystem(pool_cfg.filesystem), pool_cfg.mkfs_args, pool_cfg.ext4_mkfs_args
+        ),
         "",
     ]
     _append_disks_toml_blocks(lines, pool_cfg.disks)
@@ -2154,7 +2345,11 @@ def render_vault_toml(
             [
                 f"disk_mount_base = {_toml_str(base)}",
                 f"disk_label_prefix = {_toml_str(pref)}",
-                f"ext4_mkfs_args = {_toml_val(list(vault_cfg.ext4_mkfs_args))}",
+                *_render_fs_mkfs_lines(
+                    DiskFilesystem(vault_cfg.filesystem),
+                    vault_cfg.mkfs_args,
+                    vault_cfg.ext4_mkfs_args,
+                ),
             ]
         )
     lines.append("")

@@ -42,6 +42,7 @@ from pelago.models import (
     TransferKind,
     VaultConfig,
     format_human_bytes,
+    resolve_disk_mount_path,
 )
 from pelago.planner import compute_reapable_headroom
 from pelago.scanner import (
@@ -1040,7 +1041,7 @@ def collect_top_snapshot(
         disks_out: list[dict[str, Any]] = []
         for d in pcfg.disks:
             dn = f"disk{d.slot}"
-            mdir = os.path.join(pcfg.disk_mount_base, dn)
+            mdir = resolve_disk_mount_path(d, pcfg.disk_mount_base)
             online = active_backend.is_mounted(mdir)
             act = disk_act_map.get(dn, "IDLE")
             rec_bps = disk_act_rate.get(dn, 0)

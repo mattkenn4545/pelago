@@ -495,8 +495,23 @@ disk_tpl="${disk_tpl//@VAULT_NAME@/media}"
 disk_tpl="${disk_tpl//@SLOT@/01}"
 disk_tpl="${disk_tpl//@DISK_ID@/ata-EXAMPLE_DISK}"
 disk_tpl="${disk_tpl//@LABEL@/pelago-media-01}"
+disk_tpl="${disk_tpl//@MOUNT_WHAT@//dev/disk/by-label/pelago-media-01}"
+disk_tpl="${disk_tpl//@FS_TYPE@/ext4}"
+disk_tpl="${disk_tpl//@MOUNT_OPTIONS@/noatime,nodiratime,nofail,x-systemd.device-timeout=12s}"
 disk_tpl="${disk_tpl//@MOUNT_PATH@//mnt/media-disks/disk01}"
 printf '%s\n' "${disk_tpl}" > "${sys_tmp}/${disk_unit}"
+
+disk_xfs_unit="$(systemd-escape -p --suffix=mount /mnt/xpool-disks/disk01)"
+disk_xfs_tpl="$(<"${REPO_ROOT}/share/systemd/disk.mount.in")"
+disk_xfs_tpl="${disk_xfs_tpl//@VAULT_NAME@/pool:xpool}"
+disk_xfs_tpl="${disk_xfs_tpl//@SLOT@/01}"
+disk_xfs_tpl="${disk_xfs_tpl//@DISK_ID@/ata-EXAMPLE_XFS}"
+disk_xfs_tpl="${disk_xfs_tpl//@LABEL@/pelago-xpool-01}"
+disk_xfs_tpl="${disk_xfs_tpl//@MOUNT_WHAT@//dev/disk/by-partlabel/pelago-xpool-01}"
+disk_xfs_tpl="${disk_xfs_tpl//@FS_TYPE@/xfs}"
+disk_xfs_tpl="${disk_xfs_tpl//@MOUNT_OPTIONS@/noatime,nofail,x-systemd.device-timeout=12s}"
+disk_xfs_tpl="${disk_xfs_tpl//@MOUNT_PATH@//mnt/xpool-disks/disk01}"
+printf '%s\n' "${disk_xfs_tpl}" > "${sys_tmp}/${disk_xfs_unit}"
 
 vault_tpl="$(<"${REPO_ROOT}/share/systemd/vault.mount.in")"
 vault_tpl="${vault_tpl//@VAULT_NAME@/media}"
@@ -509,7 +524,7 @@ printf '%s\n' "${vault_tpl}" > "${sys_tmp}/mnt-media.mount"
 
 grep -Fq 'mnt-media\x2ddisks-disk01.mount' "${sys_tmp}/mnt-media.mount"
 grep -Fq '/mnt/media-disks/disk*/data' "${sys_tmp}/mnt-media.mount"
-systemd-analyze verify "${sys_tmp}/${disk_unit}" "${sys_tmp}/mnt-media.mount" 2>/dev/null || true
+systemd-analyze verify "${sys_tmp}/${disk_unit}" "${sys_tmp}/${disk_xfs_unit}" "${sys_tmp}/mnt-media.mount" 2>/dev/null || true
 
 echo "=== 8. Bash completion & manual page formatting verification ==="
 comp_out="$(bash -c '
@@ -3549,6 +3564,36 @@ cmp -s "${s8t_d1_img}/IsolatedImg/skip_me.bin" "${s8t_d2_img}/IsolatedImg/skip_m
 "${PELAGO}" db status s8t_img --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["status"]=="ok" and d["manifest_rows"]>=6 and d["dir_cache_rows"]>=6, d'
 "${PELAGO}" scrub s8t_img --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["corrupt_count"]==0, d'
 "${PELAGO}" scrub s8t_media --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["corrupt_count"]==0, d'
+
+echo "=== 8u. Managed XFS pool init & unmanaged pre-mounted POSIX disk simulation ==="
+s8u_root="${tmpdir}/s8u"
+mkdir -p "${s8u_root}/ext_btrfs" "${s8u_root}/xpool-disks/disk01" "${s8u_root}/mnt/xmedia"
+PELAGO_TEST_MODE=1 PELAGO_CONF_DIR="${s8u_root}/vaults.d" PELAGO_POOL_DIR="${s8u_root}/pools.d" \
+  PELAGO_STATE_DIR="${s8u_root}/state" PELAGO_LOG_DIR="${s8u_root}/log" PELAGO_LOCK_DIR="${s8u_root}/lock" \
+  bash -c '
+    set -euo pipefail
+    mkdir -p "${PELAGO_CONF_DIR}" "${PELAGO_POOL_DIR}" "${PELAGO_STATE_DIR}" "${PELAGO_LOG_DIR}" "${PELAGO_LOCK_DIR}"
+    "'"${PELAGO}"'" pool init xpool --disks-base "'"${s8u_root}"'/xpool-disks" --filesystem xfs --mkfs-args "-m crc=1" >/dev/null
+    grep -Fq "filesystem = \"xfs\"" "${PELAGO_POOL_DIR}/xpool.toml"
+    cat >> "${PELAGO_POOL_DIR}/xpool.toml" <<EOF
+
+[[disks]]
+slot = "01"
+device = "/dev/disk/by-id/ata-FAKE_XFS_01"
+state = "normal"
+
+[[disks]]
+slot = "02"
+managed = false
+mount_path = "'"${s8u_root}"'/ext_btrfs"
+state = "normal"
+EOF
+    sim_out="$("'"${PELAGO}"'" pool setup xpool --simulate)"
+    grep -Fq "(xfs, if unlabeled)" <<< "${sim_out}"
+    grep -Fq "PARTLABEL=pelago-xpool-01" <<< "${sim_out}"
+    grep -Fq "pre-mounted unmanaged POSIX disk02" <<< "${sim_out}"
+    "'"${PELAGO}"'" pool status xpool --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d[\"disks\"][1][\"managed\"] is False and d[\"disks\"][1][\"mount_path\"]==\"'"${s8u_root}"'/ext_btrfs\", d"
+  '
 
 unset PELAGO_TEST_MODE PELAGO_TEST_AUTO_BRANCHES
 

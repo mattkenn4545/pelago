@@ -79,6 +79,7 @@ from pelago.models import (
     format_duration,
     format_human_bytes,
     parse_size,
+    resolve_disk_mount_path,
 )
 from pelago.planner import (
     active_rw_branches,
@@ -7416,7 +7417,16 @@ def _render_vault_mount_unit(
         return
 
     mount_base = pool_cfg.disk_mount_base.rstrip("/")
-    disk_units = [systemd_escape_mount(f"{mount_base}/disk{d.slot}") for d in pool_cfg.disks]
+    disk_units = [
+        systemd_escape_mount(resolve_disk_mount_path(d, mount_base))
+        for d in pool_cfg.disks
+        if d.managed
+    ]
+    unmanaged_units = [
+        systemd_escape_mount(resolve_disk_mount_path(d, mount_base))
+        for d in pool_cfg.disks
+        if not d.managed
+    ]
 
     parts: list[str] = []
     req_mounts: list[str] = []
@@ -7429,12 +7439,18 @@ def _render_vault_mount_unit(
             if d.state in (DiskState.DRAINED, DiskState.REMOVING)
             else ("NC" if d.state == DiskState.CORDONED else "RW")
         )
-        parts.append(f"{mount_base}/disk{d.slot}/{vault.branch_subdir}={mode}")
+        mdir = resolve_disk_mount_path(d, mount_base)
+        parts.append(f"{mdir}/{vault.branch_subdir}={mode}")
     for seed in vault.mirrors.seeds:
         parts.append(f"{seed.path.rstrip('/')}=RO")
         req_mounts.append(seed.path.rstrip("/"))
 
-    extra_req = f"RequiresMountsFor={' '.join(req_mounts)}" if req_mounts else ""
+    extra_lines: list[str] = []
+    if unmanaged_units:
+        extra_lines.append(f"After=local-fs.target {' '.join(unmanaged_units)}")
+    if req_mounts:
+        extra_lines.append(f"RequiresMountsFor={' '.join(req_mounts)}")
+    extra_req = "\n".join(extra_lines)
     tpl = tpl_path.read_text(encoding="utf-8")
     rendered = (
         tpl.replace("@VAULT_NAME@", vault.name)
@@ -7457,7 +7473,7 @@ def _finalize_removing_disk(
 ) -> PoolConfig:
     """Atomically detach mergerfs branch, disable/remove disk unit, and update pool TOML."""
     mount_base = pool_cfg.disk_mount_base.rstrip("/")
-    mount_dir = f"{mount_base}/disk{disk_spec.slot}"
+    mount_dir = resolve_disk_mount_path(disk_spec, mount_base)
 
     for sv in pool_vaults:
         branch = f"{mount_dir}/{sv.branch_subdir}"
@@ -7475,7 +7491,7 @@ def _finalize_removing_disk(
                 if f":{branch}:" in f":{cur}:" or f":{branch}=" in f":{cur}:":
                     backend.setxattr(ctrl, "user.mergerfs.branches", f"-{branch}")
 
-    if not backend.is_test_mode:
+    if disk_spec.managed and not backend.is_test_mode:
         d_unit = systemd_escape_mount(mount_dir)
         res = backend.systemctl(["disable", "--now", d_unit])
         if res.returncode != 0 and backend.is_mounted(mount_dir):
@@ -7541,7 +7557,7 @@ def _evaluate_removing_disks(
     with priv_mgr.as_root():
         for d_spec in removing:
             pending_vault = ""
-            mount_dir = f"{updated_pool.disk_mount_base.rstrip('/')}/disk{d_spec.slot}"
+            mount_dir = resolve_disk_mount_path(d_spec, updated_pool.disk_mount_base)
             for sv in pool_vaults:
                 if sv.storage.replication <= 0:
                     continue
@@ -8071,7 +8087,7 @@ def _check_vault_degraded(
         for d in vault.disks:
             if d.state == DiskState.REMOVING:
                 continue
-            mdir = f"{mount_base}/disk{d.slot}"
+            mdir = resolve_disk_mount_path(d, mount_base)
             bpath = f"{mdir}/{vault.branch_subdir}"
             if backend.is_test_mode:
                 if bpath not in present:

@@ -28,7 +28,11 @@ from pelago.conf import (
     normalize_abs_path,
     normalize_relpath,
     path_depth,
+    render_pool_toml,
     render_vault_toml,
+    resolve_disk_filesystem,
+    resolve_disk_mkfs_args,
+    resolve_disk_mount_path,
     resolve_vault_config,
     save_pool_config,
     save_vault_config,
@@ -45,6 +49,7 @@ from pelago.models import (
     BalanceStrategy,
     CacheMode,
     ColocateConfig,
+    DiskFilesystem,
     DiskSpec,
     DiskState,
     IntegrityConfig,
@@ -1045,6 +1050,131 @@ class TestIntegrityConfigAndPresets(unittest.TestCase):
             self.assertEqual(chia_cfg.integrity.enabled, TriState.FALSE)
             self.assertFalse(chia_cfg.integrity_active)
             self.assertFalse(chia_cfg.dir_cache_active)
+
+
+class TestDiskFilesystemAndUnmanagedDisks(unittest.TestCase):
+    def test_xfs_mkfs_args_isolation_and_round_trip(self) -> None:
+        self.assertEqual(
+            resolve_disk_mkfs_args(
+                DiskFilesystem.EXT4, mkfs_args=(), ext4_mkfs_args=("-m", "0", "-T", "largefile4")
+            ),
+            ("-m", "0", "-T", "largefile4"),
+        )
+        self.assertEqual(
+            resolve_disk_mkfs_args(
+                DiskFilesystem.XFS, mkfs_args=(), ext4_mkfs_args=("-m", "0", "-T", "largefile4")
+            ),
+            (),
+        )
+        self.assertEqual(
+            resolve_disk_mkfs_args(
+                DiskFilesystem.XFS, mkfs_args=("-m", "crc=1"), ext4_mkfs_args=("-m", "0")
+            ),
+            ("-m", "crc=1"),
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            pdir = tmp / "pools"
+            cdir = tmp / "vaults"
+            pdir.mkdir()
+            cdir.mkdir()
+            p_path = pdir / "xpool.toml"
+            p_path.write_text(
+                f'name = "xpool"\n'
+                f'disk_mount_base = "{tmp}/xpool-disks"\n'
+                f'disk_label_prefix = "pelago-xpool-"\n'
+                f'filesystem = "xfs"\n'
+                f'mkfs_args = ["-m", "crc=1"]\n\n'
+                f'[[disks]]\nslot = "01"\ndevice = "/dev/disk/by-id/ata-X1"\nstate = "normal"\n',
+                encoding="utf-8",
+            )
+            pcfg = load_pool_config("xpool", pool_dir=pdir)
+            self.assertEqual(pcfg.filesystem, DiskFilesystem.XFS)
+            self.assertEqual(pcfg.mkfs_args, ("-m", "crc=1"))
+            rendered_p = render_pool_toml(pcfg)
+            self.assertIn('filesystem = "xfs"', rendered_p)
+            self.assertIn('mkfs_args = ["-m", "crc=1"]', rendered_p)
+            self.assertNotIn("ext4_mkfs_args", rendered_p)
+
+            # Pooled vault inherits filesystem & mkfs_args and rejects overrides
+            v_path = cdir / "media.toml"
+            v_path.write_text(
+                f'name = "media"\npool = "xpool"\nmount = "{tmp}/mnt/media"\n',
+                encoding="utf-8",
+            )
+            vcfg = load_vault_config("media", conf_dir=cdir, pool_dir=pdir)
+            self.assertEqual(vcfg.filesystem, DiskFilesystem.XFS)
+            self.assertEqual(vcfg.mkfs_args, ("-m", "crc=1"))
+
+            for bad_key in ('filesystem = "ext4"', 'mkfs_args = ["-f"]', 'ext4_mkfs_args = ["-m", "0"]'):
+                bad_v = cdir / "badv.toml"
+                bad_v.write_text(
+                    f'name = "badv"\npool = "xpool"\nmount = "{tmp}/mnt/badv"\n{bad_key}\n',
+                    encoding="utf-8",
+                )
+                with self.subTest(bad_key=bad_key), self.assertRaises(ConfigError):
+                    load_vault_config("badv", conf_dir=cdir, pool_dir=pdir)
+
+    def test_unmanaged_and_mixed_per_disk_filesystem_validation_and_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            pdir = tmp / "pools"
+            cdir = tmp / "vaults"
+            pdir.mkdir()
+            cdir.mkdir()
+            p_path = pdir / "mix.toml"
+            p_path.write_text(
+                f'name = "mix"\n'
+                f'disk_mount_base = "{tmp}/mix-disks"\n'
+                f'disk_label_prefix = "pelago-mix-"\n\n'
+                f'[[disks]]\nslot = "01"\ndevice = "/dev/disk/by-id/ata-1"\nfilesystem = "xfs"\nstate = "normal"\n\n'
+                f'[[disks]]\nslot = "02"\nmanaged = false\nmount_path = "{tmp}/external/btrfs1"\nstate = "normal"\n\n'
+                f'[[disks]]\nslot = "03"\nmanaged = false\nstate = "normal"\n',
+                encoding="utf-8",
+            )
+            pcfg = load_pool_config("mix", pool_dir=pdir)
+            self.assertEqual(pcfg.filesystem, DiskFilesystem.EXT4)
+            self.assertEqual(resolve_disk_filesystem(pcfg.disks[0], pcfg.filesystem), DiskFilesystem.XFS)
+            self.assertEqual(resolve_disk_mount_path(pcfg.disks[0], pcfg.disk_mount_base), f"{tmp}/mix-disks/disk01")
+            self.assertFalse(pcfg.disks[1].managed)
+            self.assertEqual(resolve_disk_mount_path(pcfg.disks[1], pcfg.disk_mount_base), f"{tmp}/external/btrfs1")
+            self.assertEqual(resolve_disk_mount_path(pcfg.disks[2], pcfg.disk_mount_base), f"{tmp}/mix-disks/disk03")
+            rendered = render_pool_toml(pcfg)
+            self.assertIn("managed = false", rendered)
+            self.assertIn(f'mount_path = "{tmp}/external/btrfs1"', rendered)
+            self.assertIn('filesystem = "xfs"', rendered)
+            save_pool_config(pcfg, path=p_path)
+            self.assertEqual(load_pool_config("mix", pool_dir=pdir).disks, pcfg.disks)
+
+            # Invalid combinations
+            bad_pools = [
+                '[[disks]]\nslot = "01"\ndevice = "/dev/sda"\nmount_path = "/mnt/x"\n',
+                '[[disks]]\nslot = "01"\nmanaged = false\nfilesystem = "xfs"\n',
+                '[[disks]]\nslot = "01"\nmanaged = false\nmount_path = "/"\n',
+                '[[disks]]\nslot = "01"\ndevice = "/dev/sda"\nfilesystem = "btrfs"\n',
+                f'[[disks]]\nslot = "01"\ndevice = "/dev/sda"\n[[disks]]\nslot = "02"\nmanaged = false\nmount_path = "{tmp}/bad-disks/disk01"\n',
+            ]
+            for idx, snippet in enumerate(bad_pools):
+                bad_p = pdir / f"bad{idx}.toml"
+                bad_p.write_text(
+                    f'name = "bad{idx}"\ndisk_mount_base = "{tmp}/bad-disks"\ndisk_label_prefix = "pelago-"\n{snippet}',
+                    encoding="utf-8",
+                )
+                with self.subTest(idx=idx), self.assertRaises(ConfigError):
+                    load_pool_config(f"bad{idx}", pool_dir=pdir)
+
+            # Collision between unmanaged disk mount_path and vault mount / staging / mirror / seed
+            bad_v = cdir / "vcol.toml"
+            for bad_field in (
+                f'mount = "{tmp}/external/btrfs1"',
+                f'mount = "{tmp}/mnt/vcol"\n[staging]\npaths = [{{ path = "{tmp}/external/btrfs1/sub" }}]',
+                f'mount = "{tmp}/mnt/vcol"\n[mirrors]\nseeds = ["{tmp}/external/btrfs1/seed"]',
+                f'mount = "{tmp}/mnt/vcol"\n[mirrors]\npaths = [{{ path = "{tmp}/external/btrfs1/mir" }}]',
+            ):
+                bad_v.write_text(f'name = "vcol"\npool = "mix"\n{bad_field}\n', encoding="utf-8")
+                with self.subTest(bad_field=bad_field), self.assertRaises(ConfigError):
+                    load_vault_config("vcol", conf_dir=cdir, pool_dir=pdir)
 
 
 if __name__ == "__main__":

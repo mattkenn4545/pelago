@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Literal
@@ -42,6 +43,13 @@ class DiskState(StrEnum):
     CORDONED = "cordoned"
     DRAINED = "drained"
     REMOVING = "removing"
+
+
+class DiskFilesystem(StrEnum):
+    """Supported managed filesystems for Pelago backing disks."""
+
+    EXT4 = "ext4"
+    XFS = "xfs"
 
 
 class BalanceStrategy(StrEnum):
@@ -252,11 +260,44 @@ class MountEntry:
 
 @dataclass(frozen=True, slots=True)
 class DiskSpec:
-    """Configured physical disk slot binding."""
+    """Configured physical or unmanaged disk slot binding."""
 
     slot: str
-    device: str
+    device: str = ""
     state: DiskState = DiskState.NORMAL
+    managed: bool = True
+    mount_path: str = ""
+    filesystem: str = ""
+
+
+def resolve_disk_mount_path(disk: DiskSpec, disk_mount_base: str) -> str:
+    """Resolve the backing disk mountpoint directory for a DiskSpec."""
+    if disk.mount_path:
+        return disk.mount_path.rstrip("/") or "/"
+    base = disk_mount_base.rstrip("/")
+    return f"{base}/disk{disk.slot}" if base else f"/disk{disk.slot}"
+
+
+def resolve_disk_filesystem(
+    disk: DiskSpec,
+    default_fs: DiskFilesystem = DiskFilesystem.EXT4,
+) -> DiskFilesystem:
+    """Resolve the managed filesystem type for a DiskSpec."""
+    if disk.filesystem:
+        return DiskFilesystem(disk.filesystem)
+    return default_fs
+
+
+def resolve_disk_mkfs_args(
+    fs: DiskFilesystem,
+    *,
+    mkfs_args: Sequence[str] = (),
+    ext4_mkfs_args: Sequence[str] = ("-m", "0"),
+) -> tuple[str, ...]:
+    """Resolve mkfs flags for fs without leaking ext4-specific flags into mkfs.xfs."""
+    if fs == DiskFilesystem.EXT4:
+        return tuple(mkfs_args) if mkfs_args else tuple(ext4_mkfs_args)
+    return tuple(mkfs_args)
 
 
 @dataclass(frozen=True, slots=True)
@@ -421,6 +462,8 @@ class PoolConfig:
     disk_mount_base: str
     disk_label_prefix: str
     ext4_mkfs_args: tuple[str, ...] = ("-m", "0")
+    filesystem: DiskFilesystem = DiskFilesystem.EXT4
+    mkfs_args: tuple[str, ...] = ()
     disks: tuple[DiskSpec, ...] = ()
     staging: tuple[StageSpec, ...] = ()
     mirrors: tuple[MirrorSpec, ...] = ()
@@ -440,6 +483,8 @@ class VaultConfig:
     disk_mount_base: str = ""
     disk_label_prefix: str = ""
     ext4_mkfs_args: tuple[str, ...] = ("-m", "0")
+    filesystem: DiskFilesystem = DiskFilesystem.EXT4
+    mkfs_args: tuple[str, ...] = ()
     disks: tuple[DiskSpec, ...] = ()
     storage: StorageConfig = field(default_factory=StorageConfig)
     colocate: ColocateConfig = field(default_factory=ColocateConfig)

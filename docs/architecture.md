@@ -22,18 +22,16 @@ This document covers Pelago's internal storage stack, reconciliation pipeline, S
 
 ## Storage Stack & Filesystem Design
 
-### Why Managed Pool Drives Use `ext4`
+### Managed Pool Drives (`ext4` & `xfs`) vs. Pre-Mounted Drives
 
-Pelago's managed physical pool and vault drives (`[[disks]]`) are intentionally tied to independent `ext4` filesystems pooled by `mergerfs`:
+Pelago supports both Pelago-managed backing drives (`ext4` default, or `xfs`) and pre-mounted unmanaged POSIX drives under `mergerfs`:
 
-- **Systemd disk mount units** ([`share/systemd/disk.mount.in`](../share/systemd/disk.mount.in)) render `Type=ext4` with `noatime,nodiratime,nofail,x-systemd.device-timeout=12s` and `TimeoutSec=90` to tolerate USB/JBOD cold spin-up without blocking boot.
-- **Provisioning** (`pelago setup` / `pelago pool setup`) validates hardware IDs and SMART health, verifies the absence of foreign/ZFS signatures (`zfs_member`), creates a GPT `ext4` partition (`parted -s <dev> mklabel gpt mkpart primary ext4 1MiB 100%`), formats uninitialized drives via `mkfs.ext4 -F <ext4_mkfs_args> -L <label> <part>`, and locks unmounted mountpoint directories with `chattr +i` (via `e2fsprogs`) so stray writes can never fill the root filesystem.
-- **Formatting profiles** are controlled via `ext4_mkfs_args` (or `pelago pool init --ext4-args ...`), defaulting to `["-m", "0"]` and using `["-m", "0", "-T", "largefile4"]` in the `largefile` and `chia-plots` presets.
-- **Fault isolation & zero-tool recovery**: Every drive is a standard standalone `ext4` volume. Pulling a single drive to inspect or recover data on any Linux system requires no array assembly or Pelago runtime.
+- **Managed `ext4` (default)**: Systemd disk mount units ([`share/systemd/disk.mount.in`](../share/systemd/disk.mount.in)) mount by filesystem label (`What=/dev/disk/by-label/@LABEL@`, `Type=ext4`, `noatime,nodiratime,nofail,x-systemd.device-timeout=12s`). Provisioning (`pelago setup` / `pelago pool setup`) validates hardware IDs, SMART health, and absence of foreign/ZFS signatures (`zfs_member`), creates a GPT partition (`parted`), formats with `mkfs.ext4 -F <ext4_mkfs_args> -L <label>`, and protects unmounted mountpoints (`chattr +i` with `chmod 0555` fallback if the parent filesystem does not support immutable flags).
+- **Managed `xfs` (`filesystem = "xfs"`)**: Configured per pool/vault via `filesystem = "xfs"` and `mkfs_args` (or `pelago pool init --filesystem xfs --mkfs-args ...`) or per-disk `filesystem = "xfs"`. Because XFS filesystem labels are limited to 12 bytes, Pelago names the GPT partition (`parted ... name 1 <label>`), formats with `mkfs.xfs -f <mkfs_args> -L <label[:12]>`, and mounts via `/dev/disk/by-partlabel/@LABEL@` (`Type=xfs`, `noatime,nofail,x-systemd.device-timeout=12s`). Requires `xfsprogs` (`mkfs.xfs`) on the host.
+- **Unmanaged / Pre-Mounted POSIX Drives (`managed = false`)**: Any `[[disks]]` entry with `managed = false` (and optional `mount_path = "/path/to/mount"`) skips partitioning, `mkfs`, disk `.mount` unit generation, and unmount/lock lifecycle steps. During `setup`, Pelago verifies the path is already mounted and POSIX-capable (rejecting non-POSIX filesystems); rendered `mergerfs` vault units order `After=local-fs.target` without `RequiresMountsFor=` so an offline external drive never blocks boot.
+- **Fault isolation & zero-tool recovery**: Every drive remains an independent volume—pulling a single drive to inspect or recover data on any Linux host requires no array assembly or Pelago runtime.
 
-### Where Pelago Is Filesystem-Agnostic
-
-Only managed `[[disks]]` pool drives require `ext4`. All auxiliary storage tiers are filesystem-agnostic:
+### Auxiliary Storage Tiers
 
 - **Fast Staging (`[[staging]]` / `[[staging.paths]]`)**: Works on NVMe `ext4`, `xfs`, `tmpfs`, or ZFS datasets. When staging resides on ZFS, `pelago status`, `pelago pool status`, and `stage-add` automatically inspect ZFS properties and recommend tuning (`recordsize=1M`, `compression=off`, `primarycache=metadata`, `direct=disabled`, `sync=disabled`) when suboptimal.
 - **Read-Only Seeds (`mirrors.seeds`)**: Attaches any existing mounted POSIX directory as an immutable `=RO` branch.

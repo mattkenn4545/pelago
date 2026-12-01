@@ -3,10 +3,10 @@ Description=Pelago Vault (@VAULT_NAME@) Disk @SLOT@ (@DISK_ID@)
 After=local-fs-pre.target
 
 [Mount]
-What=/dev/disk/by-label/@LABEL@
+What=@MOUNT_WHAT@
 Where=@MOUNT_PATH@
-Type=ext4
-Options=noatime,nodiratime,nofail,x-systemd.device-timeout=12s
+Type=@FS_TYPE@
+Options=@MOUNT_OPTIONS@
 TimeoutSec=90
 
 [Install]

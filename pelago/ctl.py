@@ -8,6 +8,7 @@ import json
 import os
 import pwd
 import secrets
+import shlex
 import shutil
 import sqlite3
 import stat
@@ -55,6 +56,7 @@ from pelago.models import (
     ActiveTransfer,
     BalanceStrategy,
     DbHealthStatus,
+    DiskFilesystem,
     DiskSpec,
     DiskState,
     IntegrityHealthSummary,
@@ -73,6 +75,8 @@ from pelago.models import (
     format_human_bytes,
     parse_duration,
     parse_size,
+    resolve_disk_filesystem,
+    resolve_disk_mount_path,
     validate_name,
 )
 from pelago.planner import compute_reapable_headroom, resolve_vault_role
@@ -654,19 +658,29 @@ def _load_pool_vault_configs(
 
 def _disk_dirs_for_config(disk_mount_base: str, disks: Sequence[DiskSpec]) -> list[tuple[str, DiskSpec | None]]:
     """Return ordered (disk_dir_path, DiskSpec | None) pairs covering config and disk* dirs."""
-    by_name: dict[str, DiskSpec | None] = {}
+    by_key: dict[str, tuple[str, DiskSpec | None]] = {}
+    configured_paths: set[str] = set()
     base = Path(disk_mount_base)
     for d in disks:
         dname = f"disk{d.slot}"
-        by_name[dname] = d
+        dpath = resolve_disk_mount_path(d, disk_mount_base)
+        by_key[dname] = (dpath, d)
+        configured_paths.add(dpath.rstrip("/") or "/")
     if base.is_dir():
         try:
             for child in sorted(base.iterdir(), key=lambda p: p.name):
-                if child.is_dir() and child.name.startswith("disk") and child.name not in by_name:
-                    by_name[child.name] = None
+                if child.is_dir() and child.name.startswith("disk") and child.name not in by_key:
+                    cpath = str(child).rstrip("/") or "/"
+                    if cpath not in configured_paths:
+                        by_key[child.name] = (str(child), None)
         except OSError:
             pass
-    return [(str(base / dname), by_name[dname]) for dname in sorted(by_name)]
+    return [by_key[dname] for dname in sorted(by_key)]
+
+
+def _find_disk_spec_for_slot(disks: Sequence[DiskSpec], slot: str) -> DiskSpec | None:
+    """Find matching DiskSpec for slot, or None."""
+    return next((d for d in disks if d.slot == slot), None)
 
 
 def _format_df_like(stats: Any) -> str:
@@ -971,7 +985,7 @@ def collect_vault_status(
     drives_out: list[dict[str, Any]] = []
     orphan_transfers: list[dict[str, Any]] = []
     for dpath, dspec in _disk_dirs_for_config(vcfg.disk_mount_base, disks_cfg):
-        dname = os.path.basename(dpath)
+        dname = f"disk{dspec.slot}" if dspec is not None else os.path.basename(dpath)
         online = active_backend.is_mounted(dpath)
         br_path = os.path.join(dpath, vcfg.branch_subdir)
         if online:
@@ -989,11 +1003,18 @@ def collect_vault_status(
             except OSError:
                 tot_b, av_b = 0, 0
             d_reap = reap_by_disk.get(dpath, 0)
+            d_fs = (
+                resolve_disk_filesystem(dspec, vcfg.filesystem).value
+                if dspec is not None and dspec.managed
+                else (active_backend.get_fstype(dpath) or "unmanaged")
+            )
             drives_out.append(
                 {
                     "name": dname,
                     "path": safe_display(dpath),
                     "state": dspec.state.value if dspec is not None else "normal",
+                    "managed": dspec.managed if dspec is not None else True,
+                    "filesystem": d_fs,
                     "online": True,
                     "file_count": fcnt,
                     "file_bytes": fbytes,
@@ -1013,11 +1034,18 @@ def collect_vault_status(
                 except OSError:
                     pass
         else:
+            d_fs = (
+                resolve_disk_filesystem(dspec, vcfg.filesystem).value
+                if dspec is not None and dspec.managed
+                else "unmanaged"
+            )
             drives_out.append(
                 {
                     "name": dname,
                     "path": safe_display(dpath),
                     "state": dspec.state.value if dspec is not None else "normal",
+                    "managed": dspec.managed if dspec is not None else True,
+                    "filesystem": d_fs,
                     "online": False,
                 }
             )
@@ -1752,6 +1780,15 @@ def run_init_cli(
         raw_data = tomllib.loads(raw_text)
         data = _subst_placeholders(raw_data, placeholders)
         lbl_pref = str(data.get("disk_label_prefix") or f"pelago-{target_pool}-")
+        raw_fs = str(data.get("filesystem") or "ext4").strip().lower()
+        pool_fs = DiskFilesystem(raw_fs)
+        raw_generic_mkfs = data.get("mkfs_args")
+        if isinstance(raw_generic_mkfs, str):
+            generic_mkfs_tuple = tuple(shlex.split(raw_generic_mkfs))
+        elif isinstance(raw_generic_mkfs, list):
+            generic_mkfs_tuple = tuple(str(x) for x in raw_generic_mkfs)
+        else:
+            generic_mkfs_tuple = ()
         raw_mkfs = data.get("ext4_mkfs_args", ["-m", "0"])
         if isinstance(raw_mkfs, str):
             mkfs_tuple = tuple(raw_mkfs.split()) or ("-m", "0")
@@ -1760,7 +1797,14 @@ def run_init_cli(
         else:
             mkfs_tuple = ("-m", "0")
 
-        for phys_key in ("disk_mount_base", "disk_label_prefix", "ext4_mkfs_args", "disks"):
+        for phys_key in (
+            "disk_mount_base",
+            "disk_label_prefix",
+            "filesystem",
+            "mkfs_args",
+            "ext4_mkfs_args",
+            "disks",
+        ):
             data.pop(phys_key, None)
 
         data["name"] = vname
@@ -1794,6 +1838,8 @@ def run_init_cli(
                 disk_mount_base=normalize_abs_path(v_disks_base, label="disks-base"),
                 disk_label_prefix=lbl_pref,
                 ext4_mkfs_args=mkfs_tuple,
+                filesystem=pool_fs,
+                mkfs_args=generic_mkfs_tuple,
                 conf_path=str(pool_toml_path),
             )
 
@@ -1880,9 +1926,12 @@ def _parse_hotplug_args(action: str, argv: Sequence[str], *, vault_name: str | N
 
 
 def _lock_if_empty_unmounted(mount_dir: str, backend: SystemBackend) -> None:
-    """Restore immutable bit (+i) on an empty, unmounted disk mountpoint."""
+    """Restore immutable bit (+i) on an empty, unmounted disk mountpoint (fallback 0555)."""
     if not backend.is_mounted(mount_dir) and os.path.isdir(mount_dir) and not any(os.scandir(mount_dir)):
-        backend.run_command(["chattr", "+i", mount_dir])
+        res = backend.run_command(["chattr", "+i", mount_dir])
+        if res.returncode != 0:
+            with suppress(OSError):
+                os.chmod(mount_dir, 0o555)
 
 
 def _hot_remove_vault_disk(
@@ -1892,7 +1941,13 @@ def _hot_remove_vault_disk(
     simulate: bool,
     backend: SystemBackend,
 ) -> int:
-    mount_dir = os.path.join(vcfg.disk_mount_base, disk)
+    disks = vcfg.pool_config.disks if vcfg.pool_config is not None else vcfg.disks
+    d_spec = _find_disk_spec_for_slot(disks, disk[4:])
+    mount_dir = (
+        resolve_disk_mount_path(d_spec, vcfg.disk_mount_base)
+        if d_spec is not None
+        else os.path.join(vcfg.disk_mount_base, disk)
+    )
     branch = os.path.join(mount_dir, vcfg.branch_subdir)
     if _is_vault_mounted(vcfg.mount, backend):
         cur = _get_live_mergerfs_branches(vcfg.mount, backend)
@@ -1907,6 +1962,15 @@ def _hot_remove_vault_disk(
                     "user.mergerfs.branches",
                     f"-{branch}",
                 )
+
+    if d_spec is not None and not d_spec.managed:
+        if simulate:
+            print(
+                f"[SIMULATE] Unmanaged disk {disk} ({mount_dir}): would leave external mount mounted."
+            )
+        else:
+            print(f"Unmanaged disk {disk} detached from '{vcfg.name}' (external mount left intact).")
+        return 0
 
     still_in_use_by: list[str] = []
     if vcfg.pool:
@@ -1949,20 +2013,34 @@ def _hot_add_vault_disk(
     simulate: bool,
     backend: SystemBackend,
 ) -> int:
-    mount_dir = os.path.join(vcfg.disk_mount_base, disk)
+    disks = vcfg.pool_config.disks if vcfg.pool_config is not None else vcfg.disks
+    d_spec = _find_disk_spec_for_slot(disks, disk[4:])
+    mount_dir = (
+        resolve_disk_mount_path(d_spec, vcfg.disk_mount_base)
+        if d_spec is not None
+        else os.path.join(vcfg.disk_mount_base, disk)
+    )
+    is_managed = True if d_spec is None else d_spec.managed
     branch = os.path.join(mount_dir, vcfg.branch_subdir)
     unit = systemd_escape_mount(mount_dir)
     if simulate:
-        print(
-            f"[SIMULATE] Would start {unit} (mount {mount_dir}), ensure {branch} "
-            f"({vcfg.user}:{vcfg.group}), attach +>{branch} to {vcfg.mount}, and sync spanning dirs."
-        )
+        if is_managed:
+            print(
+                f"[SIMULATE] Would start {unit} (mount {mount_dir}), ensure {branch} "
+                f"({vcfg.user}:{vcfg.group}), attach +>{branch} to {vcfg.mount}, and sync spanning dirs."
+            )
+        else:
+            print(
+                f"[SIMULATE] Would verify unmanaged mount {mount_dir}, ensure {branch} "
+                f"({vcfg.user}:{vcfg.group}), attach +>{branch} to {vcfg.mount}, and sync spanning dirs."
+            )
         return 0
 
-    backend.systemctl(["start", unit], check=True)
-    if not backend.is_mounted(mount_dir):
+    if is_managed:
+        backend.systemctl(["start", unit], check=True)
+    if not backend.is_test_mode and not backend.is_mounted(mount_dir):
         print(
-            f"ERROR: {mount_dir} failed to mount; refusing to attach unmounted directory to {vcfg.mount}.",
+            f"ERROR: {mount_dir} is not mounted; refusing to attach unmounted directory to {vcfg.mount}.",
             file=sys.stderr,
         )
         return 1
@@ -1972,7 +2050,7 @@ def _hot_add_vault_disk(
         try:
             uid = pwd.getpwnam(vcfg.user).pw_uid
             gid = grp.getgrnam(vcfg.group).gr_gid
-            if not vcfg.pool:
+            if is_managed and not vcfg.pool:
                 os.chown(mount_dir, uid, gid)
             os.chown(branch, uid, gid)
         except KeyError:
@@ -2135,8 +2213,9 @@ def collect_pool_status(
     disks_out: list[dict[str, Any]] = []
     reap_by_disk: dict[str, int] = reap_info["by_disk"]
     for d in pcfg.disks:
-        mdir = os.path.join(pcfg.disk_mount_base, f"disk{d.slot}")
+        mdir = resolve_disk_mount_path(d, pcfg.disk_mount_base)
         online = active_backend.is_mounted(mdir)
+        dev_disp = os.path.basename(d.device) if d.device else f"unmanaged: {safe_display(mdir)}"
         if online:
             try:
                 dfs = active_backend.statvfs_info(mdir)
@@ -2145,13 +2224,20 @@ def collect_pool_status(
                 tot_b, av_b = 0, 0
             raw_free_total += av_b
             d_reap = reap_by_disk.get(mdir, 0)
+            d_fs = (
+                resolve_disk_filesystem(d, pcfg.filesystem).value
+                if d.managed
+                else (active_backend.get_fstype(mdir) or "unmanaged")
+            )
             disks_out.append(
                 {
                     "slot": d.slot,
                     "name": f"disk{d.slot}",
                     "device": d.device,
-                    "device_name": os.path.basename(d.device),
+                    "device_name": dev_disp,
                     "state": d.state.value,
+                    "managed": d.managed,
+                    "filesystem": d_fs,
                     "mount_path": safe_display(mdir),
                     "online": True,
                     "total_bytes": tot_b,
@@ -2160,13 +2246,20 @@ def collect_pool_status(
                 }
             )
         else:
+            d_fs = (
+                resolve_disk_filesystem(d, pcfg.filesystem).value
+                if d.managed
+                else "unmanaged"
+            )
             disks_out.append(
                 {
                     "slot": d.slot,
                     "name": f"disk{d.slot}",
                     "device": d.device,
-                    "device_name": os.path.basename(d.device),
+                    "device_name": dev_disp,
                     "state": d.state.value,
+                    "managed": d.managed,
+                    "filesystem": d_fs,
                     "mount_path": safe_display(mdir),
                     "online": False,
                 }
@@ -2512,7 +2605,9 @@ def _pool_init_cmd(argv: Sequence[str], *, simulate: bool) -> int:
     pname = ""
     dbase = ""
     lpref = ""
-    eargs = "-m 0"
+    eargs = ""
+    margs = ""
+    fs_raw = "ext4"
     force = False
     idx = 0
     while idx < len(argv):
@@ -2520,7 +2615,8 @@ def _pool_init_cmd(argv: Sequence[str], *, simulate: bool) -> int:
         if arg in ("-h", "--help"):
             print(
                 "Usage: sudo pelago pool init <pool> [--disks-base <path>] "
-                "[--label-prefix <pref>] [--ext4-args <args>] [--force]"
+                "[--label-prefix <pref>] [--filesystem ext4|xfs] [--mkfs-args <args>] "
+                "[--ext4-args <args>] [--force]"
             )
             return 0
         if arg == "--disks-base":
@@ -2535,6 +2631,20 @@ def _pool_init_cmd(argv: Sequence[str], *, simulate: bool) -> int:
                 return 1
             idx += 1
             lpref = argv[idx]
+        elif arg in ("--filesystem", "--fs"):
+            if idx + 1 >= len(argv):
+                print(f"ERROR: {arg} requires a filesystem (ext4 or xfs).", file=sys.stderr)
+                return 1
+            idx += 1
+            fs_raw = argv[idx].strip().lower()
+        elif arg.startswith("--filesystem="):
+            fs_raw = arg.split("=", 1)[1].strip().lower()
+        elif arg == "--mkfs-args":
+            if idx + 1 >= len(argv):
+                print("ERROR: --mkfs-args requires args.", file=sys.stderr)
+                return 1
+            idx += 1
+            margs = argv[idx]
         elif arg == "--ext4-args":
             if idx + 1 >= len(argv):
                 print("ERROR: --ext4-args requires args.", file=sys.stderr)
@@ -2558,6 +2668,14 @@ def _pool_init_cmd(argv: Sequence[str], *, simulate: bool) -> int:
     except ValueError:
         print(f"ERROR: Invalid pool name '{pname}'.", file=sys.stderr)
         return 1
+    try:
+        eff_fs = DiskFilesystem(fs_raw)
+    except ValueError:
+        print(f"ERROR: Invalid filesystem '{fs_raw}' (expected ext4 or xfs).", file=sys.stderr)
+        return 1
+    if eff_fs == DiskFilesystem.XFS and eargs:
+        print("ERROR: --ext4-args cannot be combined with --filesystem xfs (use --mkfs-args).", file=sys.stderr)
+        return 1
 
     pdir = get_pool_dir()
     pconf = pdir / f"{pname}.toml"
@@ -2567,12 +2685,22 @@ def _pool_init_cmd(argv: Sequence[str], *, simulate: bool) -> int:
 
     eff_base = dbase or f"/mnt/{pname}-disks"
     eff_pref = lpref or f"pelago-{pname}-"
-    eff_mkfs = tuple(eargs.split()) or ("-m", "0")
+    eff_generic_mkfs = tuple(shlex.split(margs)) if margs else ()
+    if eff_fs == DiskFilesystem.XFS:
+        eff_ext4 = ("-m", "0")
+    else:
+        if eargs:
+            eff_ext4 = tuple(shlex.split(eargs)) or ("-m", "0")
+        elif eff_generic_mkfs:
+            eff_ext4 = eff_generic_mkfs
+        else:
+            eff_ext4 = ("-m", "0")
 
     if simulate:
         print(
             f"[SIMULATE] Would create pool configuration: {pconf} "
-            f"(disk_mount_base={eff_base}, disk_label_prefix={eff_pref}, ext4_mkfs_args={eff_mkfs!r})"
+            f"(disk_mount_base={eff_base}, disk_label_prefix={eff_pref}, "
+            f"filesystem={eff_fs.value}, mkfs_args={eff_generic_mkfs or eff_ext4!r})"
         )
         return 0
 
@@ -2581,7 +2709,9 @@ def _pool_init_cmd(argv: Sequence[str], *, simulate: bool) -> int:
             name=pname,
             disk_mount_base=normalize_abs_path(eff_base, label="disks-base"),
             disk_label_prefix=eff_pref,
-            ext4_mkfs_args=eff_mkfs,
+            ext4_mkfs_args=eff_ext4,
+            filesystem=eff_fs,
+            mkfs_args=eff_generic_mkfs,
             conf_path=str(pconf),
         )
         save_pool_config(pcfg, path=pconf)
@@ -2665,6 +2795,8 @@ def _pool_import_cmd(argv: Sequence[str], *, simulate: bool) -> int:
             disk_mount_base=vcfg.disk_mount_base or f"/mnt/{target_pool}-disks",
             disk_label_prefix=vcfg.disk_label_prefix or f"pelago-{target_pool}-",
             ext4_mkfs_args=vcfg.ext4_mkfs_args,
+            filesystem=vcfg.filesystem,
+            mkfs_args=vcfg.mkfs_args,
             disks=vcfg.disks,
             conf_path=str(p_toml),
         )
@@ -2676,6 +2808,8 @@ def _pool_import_cmd(argv: Sequence[str], *, simulate: bool) -> int:
         disk_mount_base="",
         disk_label_prefix="",
         ext4_mkfs_args=("-m", "0"),
+        filesystem=DiskFilesystem.EXT4,
+        mkfs_args=(),
         disks=(),
         pool_config=pcfg,
     )
@@ -2692,7 +2826,14 @@ def _update_vault_branches_for_disk_state(
     *,
     backend: SystemBackend,
 ) -> None:
-    branch = os.path.join(vcfg.disk_mount_base, f"disk{slot}", vcfg.branch_subdir)
+    disks = vcfg.pool_config.disks if vcfg.pool_config is not None else vcfg.disks
+    d_spec = _find_disk_spec_for_slot(disks, slot)
+    mdir = (
+        resolve_disk_mount_path(d_spec, vcfg.disk_mount_base)
+        if d_spec is not None
+        else os.path.join(vcfg.disk_mount_base, f"disk{slot}")
+    )
+    branch = os.path.join(mdir, vcfg.branch_subdir)
     u_dir = systemd_unit_dir()
     unit_path = u_dir / systemd_escape_mount(vcfg.mount)
     if unit_path.is_file() and (get_share_dir() / "systemd" / "vault.mount.in").is_file():
@@ -2717,12 +2858,24 @@ def _finalize_pool_disk_remove(
     backend: SystemBackend,
 ) -> int:
     disk = f"disk{slot}"
-    mount_dir = os.path.join(pcfg.disk_mount_base, disk)
+    d_spec = _find_disk_spec_for_slot(pcfg.disks, slot)
+    mount_dir = (
+        resolve_disk_mount_path(d_spec, pcfg.disk_mount_base)
+        if d_spec is not None
+        else os.path.join(pcfg.disk_mount_base, disk)
+    )
+    is_managed = True if d_spec is None else d_spec.managed
     if simulate:
-        print(
-            f"[SIMULATE] Would detach {mount_dir}/* from all vaults in pool '{pcfg.name}', "
-            f"disable/remove mount unit for {mount_dir}, and remove slot '{slot}' from {pcfg.conf_path}."
-        )
+        if is_managed:
+            print(
+                f"[SIMULATE] Would detach {mount_dir}/* from all vaults in pool '{pcfg.name}', "
+                f"disable/remove mount unit for {mount_dir}, and remove slot '{slot}' from {pcfg.conf_path}."
+            )
+        else:
+            print(
+                f"[SIMULATE] Would detach {mount_dir}/* from all vaults in pool '{pcfg.name}' "
+                f"(leaving unmanaged mount intact) and remove slot '{slot}' from {pcfg.conf_path}."
+            )
         return 0
 
     for vcfg in _load_pool_vault_configs(pcfg.name):
@@ -2740,7 +2893,7 @@ def _finalize_pool_disk_remove(
                 except OSError:
                     pass
 
-    if not backend.is_test_mode:
+    if is_managed and not backend.is_test_mode:
         d_unit = systemd_escape_mount(mount_dir)
         res = backend.systemctl(["disable", "--now", d_unit])
         if res.returncode != 0:
@@ -2784,7 +2937,8 @@ def _pool_set_disk_state(
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    if not any(d.slot == slot for d in pcfg.disks):
+    d_spec = _find_disk_spec_for_slot(pcfg.disks, slot)
+    if d_spec is None:
         print(f"ERROR: Disk slot '{slot}' not found in {pcfg.conf_path}.", file=sys.stderr)
         return 1
 
@@ -2802,6 +2956,7 @@ def _pool_set_disk_state(
         replace(d, state=target_state) if d.slot == slot else d for d in pcfg.disks
     )
     updated_pcfg = replace(pcfg, disks=updated_disks)
+    disk_mdir = resolve_disk_mount_path(d_spec, pcfg.disk_mount_base)
 
     if simulate:
         print(
@@ -2810,7 +2965,7 @@ def _pool_set_disk_state(
         )
         has_repl_data = False
         for vcfg in _load_pool_vault_configs(pcfg.name):
-            branch = os.path.join(pcfg.disk_mount_base, disk, vcfg.branch_subdir)
+            branch = os.path.join(disk_mdir, vcfg.branch_subdir)
             print(f"[SIMULATE] Would update vault '{vcfg.name}' ({vcfg.mount}): {branch}={target_mode}")
             if action == "remove-queue" and vcfg.storage.replication >= 1 and os.path.isdir(branch):
                 for _r, _d, files in os.walk(branch):
@@ -2833,7 +2988,7 @@ def _pool_set_disk_state(
     trigger_reconcile = False
     for vcfg in _load_pool_vault_configs(pcfg.name):
         _update_vault_branches_for_disk_state(vcfg, slot, target_mode, backend=backend)
-        branch = os.path.join(pcfg.disk_mount_base, disk, vcfg.branch_subdir)
+        branch = os.path.join(disk_mdir, vcfg.branch_subdir)
         if action == "remove-queue":
             if vcfg.storage.replication >= 1 and os.path.isdir(branch):
                 for _r, _d, files in os.walk(branch):
@@ -2967,18 +3122,29 @@ def run_pool_cli(
         except (ConfigError, FileNotFoundError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
-        mount_dir = os.path.join(pcfg.disk_mount_base, disk)
+        d_spec = _find_disk_spec_for_slot(pcfg.disks, disk[4:])
+        mount_dir = (
+            resolve_disk_mount_path(d_spec, pcfg.disk_mount_base)
+            if d_spec is not None
+            else os.path.join(pcfg.disk_mount_base, disk)
+        )
+        is_managed = True if d_spec is None else d_spec.managed
         unit = systemd_escape_mount(mount_dir)
         if is_sim:
-            print(f"[SIMULATE] Would start {unit} (mount {mount_dir})")
+            if is_managed:
+                print(f"[SIMULATE] Would start {unit} (mount {mount_dir})")
+            else:
+                print(f"[SIMULATE] Would verify unmanaged mount {mount_dir}")
         else:
-            active_backend.systemctl(["start", unit], check=True)
-            if not active_backend.is_mounted(mount_dir):
+            if is_managed:
+                active_backend.systemctl(["start", unit], check=True)
+            if not active_backend.is_test_mode and not active_backend.is_mounted(mount_dir):
                 print(f"ERROR: {mount_dir} failed to mount.", file=sys.stderr)
                 return 1
-            if os.geteuid() == 0:
-                os.chown(mount_dir, 0, 0)
-            os.chmod(mount_dir, 0o755)
+            if is_managed:
+                if os.geteuid() == 0:
+                    os.chown(mount_dir, 0, 0)
+                os.chmod(mount_dir, 0o755)
         for vcfg in _load_pool_vault_configs(pcfg.name):
             rc = _hot_add_vault_disk(vcfg, disk, simulate=is_sim, backend=active_backend)
             if rc != 0:
@@ -2999,7 +3165,13 @@ def run_pool_cli(
         except (ConfigError, FileNotFoundError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
-        mount_dir = os.path.join(pcfg.disk_mount_base, disk)
+        d_spec = _find_disk_spec_for_slot(pcfg.disks, disk[4:])
+        mount_dir = (
+            resolve_disk_mount_path(d_spec, pcfg.disk_mount_base)
+            if d_spec is not None
+            else os.path.join(pcfg.disk_mount_base, disk)
+        )
+        is_managed = True if d_spec is None else d_spec.managed
         for vcfg in _load_pool_vault_configs(pcfg.name):
             branch = os.path.join(mount_dir, vcfg.branch_subdir)
             if _is_vault_mounted(vcfg.mount, active_backend):
@@ -3017,13 +3189,22 @@ def run_pool_cli(
                         )
         unit = systemd_escape_mount(mount_dir)
         if is_sim:
-            print(f"[SIMULATE] Would stop {unit} / unmount {mount_dir} and mark immutable if empty.")
+            if is_managed:
+                print(f"[SIMULATE] Would stop {unit} / unmount {mount_dir} and mark immutable if empty.")
+            else:
+                print(f"[SIMULATE] Unmanaged disk {disk} ({mount_dir}): would leave external mount mounted.")
         else:
-            res = active_backend.systemctl(["stop", unit])
-            if res.returncode != 0:
-                active_backend.run_command(["umount", "-l", mount_dir])
-            _lock_if_empty_unmounted(mount_dir, active_backend)
-            print(f"Pool '{pcfg.name}' disk {disk} detached from all vaults and unmounted.")
+            if is_managed:
+                res = active_backend.systemctl(["stop", unit])
+                if res.returncode != 0:
+                    active_backend.run_command(["umount", "-l", mount_dir])
+                _lock_if_empty_unmounted(mount_dir, active_backend)
+                print(f"Pool '{pcfg.name}' disk {disk} detached from all vaults and unmounted.")
+            else:
+                print(
+                    f"Pool '{pcfg.name}' unmanaged disk {disk} detached from all vaults "
+                    "(external mount left intact)."
+                )
         return 0
     if sub in ("cordon", "uncordon", "drain"):
         if len(rest) < 2:
@@ -4955,9 +5136,9 @@ def _discover_vault_disk_branches(
         seen_paths.add(clean)
         ordered_specs.append((clean, mode))
 
-    if disk_base and not tb_override:
+    if (disk_base or disks) and not tb_override:
         for d in disks:
-            d_root = os.path.join(disk_base.rstrip("/"), f"disk{d.slot}")
+            d_root = resolve_disk_mount_path(d, disk_base)
             bpath = os.path.join(d_root, vcfg.branch_subdir).rstrip("/") or "/"
             if bpath in seen_paths:
                 continue
@@ -4980,10 +5161,11 @@ def _discover_vault_disk_branches(
         matched_spec: DiskSpec | None = None
         for d in disks:
             expected_root = (
-                os.path.join(disk_base.rstrip("/"), f"disk{d.slot}") if disk_base else ""
+                resolve_disk_mount_path(d, disk_base) if (disk_base or d.mount_path) else ""
             )
             if d_name == f"disk{d.slot}" or (expected_root and d_root == expected_root):
                 matched_spec = d
+                d_name = f"disk{d.slot}"
                 break
         is_cordoned = matched_spec.state == DiskState.CORDONED if matched_spec else mode == "NC"
         is_drained = matched_spec.state == DiskState.DRAINED if matched_spec else False

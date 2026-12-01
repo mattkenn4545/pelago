@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from pelago.conf import resolve_vault_config
 from pelago.models import (
     ColocateConfig,
     DiskSpec,
@@ -1159,6 +1160,45 @@ class TestDirCacheScanner(unittest.TestCase):
                     )
                     self.assertNotIn("media", snap_err.dir_cache_used)
                     self.assertIn(("media", str(base / "disk01" / "media")), snap_err.branch_units)
+
+    def test_scan_pool_snapshot_normalizes_unmanaged_custom_mount_disk_name(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base = root / "disks"
+            ext_mnt = root / "external" / "btrfs_drive"
+            (base / "disk01" / "media" / "Movies").mkdir(parents=True)
+            (ext_mnt / "media" / "Shows").mkdir(parents=True)
+            (base / "disk01" / "media" / "Movies" / "m.mkv").write_bytes(b"a" * 128)
+            (ext_mnt / "media" / "Shows" / "s.mkv").write_bytes(b"b" * 256)
+
+            pool_cfg = PoolConfig(
+                name="mix",
+                disk_mount_base=str(base),
+                disk_label_prefix="pelago-mix-",
+                disks=(
+                    DiskSpec(slot="01", device="d1", managed=True),
+                    DiskSpec(slot="02", managed=False, mount_path=str(ext_mnt)),
+                ),
+            )
+            v_media = resolve_vault_config(
+                VaultConfig(
+                    name="media",
+                    pool="mix",
+                    mount=str(root / "mnt" / "media"),
+                    branch_subdir="media",
+                ),
+                pool_cfg=pool_cfg,
+                check_siblings=False,
+            )
+            backend = TestBackend()
+            snap = scan_pool_snapshot(pool_cfg, backend, vaults=[v_media])
+            branches = {br.disk_name: br for br in snap.vault_branches["media"]}
+            self.assertIn("disk01", branches)
+            self.assertIn("disk02", branches)
+            self.assertEqual(branches["disk02"].disk_root, str(ext_mnt))
+            self.assertEqual(branches["disk02"].slot, "02")
+            u2 = snap.branch_units[("media", str(ext_mnt / "media"))]["Shows"]
+            self.assertEqual(u2.disk_name, "disk02")
 
 
 if __name__ == "__main__":

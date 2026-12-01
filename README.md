@@ -1,11 +1,11 @@
 # pelago
 
-[![Version](https://img.shields.io/badge/version-0.8.0-blue.svg)](debian/changelog)
+[![Version](https://img.shields.io/badge/version-0.9.0-blue.svg)](debian/changelog)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Debian%20%2F%20Ubuntu-red.svg)](debian/control)
-[![Built With](https://img.shields.io/badge/stack-Python%203.11%2B%20%E2%80%A2%20ext4%20%E2%80%A2%20mergerfs%20%E2%80%A2%20systemd-informational.svg)](#architecture)
+[![Built With](https://img.shields.io/badge/stack-Python%203.11%2B%20%E2%80%A2%20ext4%20%2F%20XFS%20%E2%80%A2%20mergerfs%20%E2%80%A2%20systemd-informational.svg)](#architecture)
 
-**Multi-vault JBOD union manager, per-vault replicator, and folder-aware space balancer** built in zero-dependency Python 3.11+ over `ext4` and `mergerfs`.
+**Multi-vault JBOD union manager, per-vault replicator, and folder-aware space balancer** built in zero-dependency Python 3.11+ over independent POSIX drives (`ext4`, `xfs`, or pre-mounted drives) and `mergerfs`.
 
 Combine drives of any size into shared pools where losing a physical drive loses **only** the data on that drive—and optionally replicate, stage, mirror, and verify critical data per workload.
 
@@ -40,18 +40,18 @@ Home labs and bulk-storage servers often face an awkward trade-off:
 - **Traditional RAID / ZFS** requires matching drive sizes, stripes data across disks (spinning up every drive for single-file reads), and turns multi-drive failures into total pool loss.
 - **Raw `mergerfs`** solves mixed-size JBOD pooling, but leaves you writing `fstab`/systemd units by hand, watching TV show episodes scatter across five drives, and manually moving files when adding or retiring a disk.
 
-**Pelago** bridges that gap with a declarative, systemd-native management layer over independent `ext4` drives pooled by `mergerfs`:
+**Pelago** bridges that gap with a declarative, systemd-native management layer over independent drives pooled by `mergerfs`:
 
 - **Mixed-size JBOD native**: Combine any drive capacities with zero parity tax, no array rebuild storms, and simple single-disk recovery on any Linux host.
 - **Workload isolation on shared disks**: Run a `replication = 2` photo vault, a `replication = 1` media vault, and an autonomously reapable `replication = -1` scratch/plot vault on the **same** physical drives.
-- **Filesystem-agnostic auxiliary tiers**: Managed pool drives use `ext4` for standalone reliability, while fast staging tiers (including NVMe or ZFS), read-only seed paths, and outbound mirrors (including exFAT/NTFS/SMB/rclone) work across filesystems.
+- **Flexible backing filesystems**: Provision new drives as `ext4` (default) or `xfs`, attach pre-mounted POSIX drives (`managed = false`, e.g. existing `XFS`, `Btrfs`, `ZFS`, or `LUKS` mounts), and pair with any filesystem for staging (NVMe/ZFS), read-only seeds, or outbound mirrors (exFAT/NTFS/SMB/rclone).
 - **Zero legacy runtime bloat**: Pure Python 3.11+ standard library—no `attr`, `rsync`, or `screen` dependencies.
 
 ---
 
 ## Key Features
 
-- **Fault-Isolated Storage**: Independent `ext4` filesystems pooled under `mergerfs`, with immutable mountpoint guards that prevent accidental writes if a drive is unmounted ([architecture](docs/architecture.md#storage-stack--filesystem-design)).
+- **Fault-Isolated Storage**: Independent POSIX filesystems (`ext4` default, optional `xfs`, or pre-mounted unmanaged drives) pooled under `mergerfs`, with unmounted mountpoint guards that prevent accidental writes to the root disk ([architecture](docs/architecture.md#storage-stack--filesystem-design)).
 - **Shared Drive Pools**: Share one set of physical disks across multiple vaults with priority-ordered reconciliation and mixed-strategy conflict resolution ([architecture](docs/architecture.md#pool-reconciliation-priority--scope)).
 - **Folder-Aware Placement**: Keep categories like `series/` spanning all drives while keeping each `series/<showname>/` intact on one drive during both writes and rebalancing ([architecture](docs/architecture.md#storage-stack--filesystem-design)).
 - **Per-Vault Replication & Conflict Safety**: Maintain 2+ file-level replicas across distinct drives with never-clobber commits, split-write union merging, and `.pelago-conflicts/` preservation ([architecture](docs/architecture.md#3-way-replication-never-clobber-commits--conflict-preservation)).
@@ -92,7 +92,7 @@ See the full technical deep-dive in [docs/architecture.md](docs/architecture.md)
 
 ### Prerequisites
 
-- **Target OS**: Debian / Ubuntu with `python3 (>= 3.11)`, `mergerfs (>= 2.35)`, `e2fsprogs`, `parted`, `smartmontools`, and `systemd`.
+- **Target OS**: Debian / Ubuntu with `python3 (>= 3.11)`, `mergerfs (>= 2.35)`, `e2fsprogs`, `parted`, `smartmontools`, and `systemd` (plus optional `xfsprogs` when provisioning managed `xfs` drives).
 - **Build tools** (to build `.deb` packages from source via `make`):
 
 ```bash
@@ -111,13 +111,20 @@ sudo apt install ./dist/pelago_*_all.deb    # optionally add ./dist/pelago-chia_
 ### 2. Create a Shared Pool & Vaults
 
 ```bash
-# 1. Initialize a shared physical drive pool
+# 1. Initialize a shared physical drive pool (defaults to ext4; pass --filesystem xfs for XFS)
 sudo pelago pool init main --disks-base /mnt/main-disks
 # Edit /etc/pelago/pools.d/main.toml and populate [[disks]] entries:
 #   [[disks]]
 #   slot = "01"
 #   device = "/dev/disk/by-id/ata-..."
 #   state = "normal"
+#
+#   # Optional: attach an existing pre-mounted POSIX drive (XFS/Btrfs/ZFS/LUKS) without formatting:
+#   # [[disks]]
+#   # slot = "02"
+#   # managed = false
+#   # mount_path = "/mnt/existing-drive"
+#   # state = "normal"
 
 # Preview partitioning, formatting, and mount units first:
 pelago pool setup main --simulate
@@ -311,7 +318,7 @@ All managed vault mounts enable `parallel-direct-writes=true` by default for dir
 | `pelago stage-evict [<vault>] [--all \| --older-than <dur> \| --target-free <size>] [--force]` | Safely evict verified warm files from staging |
 | `pelago config migrate [--all \| <path>...] [--dry-run] [--quiet] [--overwrite] [--json]` | Inertly convert legacy 0.5.x `.conf` files into `.toml` (`*.conf.bak` retained) |
 | `pelago pool status [<pool> \| --all] [--json]` | Show pool disk states (`normal`, `cordoned`, `drained`, `removing`), member vaults, and aggregate alerts |
-| `pelago pool init / setup <pool>` | Create `/etc/pelago/pools.d/<pool>.toml` and partition/format/mount all pool disks |
+| `pelago pool init / setup <pool>` | Create `/etc/pelago/pools.d/<pool>.toml` (`--filesystem ext4\|xfs`, `--mkfs-args`) and partition/format/mount managed pool disks (or verify unmanaged mounts) |
 | `pelago pool reconcile [<pool>] [--plan] [--full-scan] [--force-prune] [--json]` | Run priority-ordered reconciliation across all member vaults using a single shared snapshot |
 | `pelago pool hot-add / hot-remove <pool> <diskXX>` | Mount/unmount a configured disk across all vaults in the pool |
 | `pelago pool cordon / uncordon / drain <pool> <diskXX>` | Transition a disk across `=NC` (cordoned), `=RW` (normal), and `=RO` (draining) |

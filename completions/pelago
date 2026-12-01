@@ -43,6 +43,11 @@ _pelago() {
     return 0
   fi
 
+  if [[ "${prev}" == "--filesystem" || "${prev}" == "--fs" ]]; then
+    mapfile -t COMPREPLY < <(compgen -W "ext4 xfs" -- "${cur}")
+    return 0
+  fi
+
   for (( i = 1; i < COMP_CWORD; i++ )); do
     case "${COMP_WORDS[i]}" in
       status|top|init|setup|rebalance|reconcile|migrate|hot-add|hot-remove|seed-add|seed-remove|branch-add|branch-remove|mirror-add|mirror-remove|stage-add|stage-remove|stage-evict|conflicts|scrub|db|pool|config|presets|help)
@@ -78,7 +83,7 @@ _pelago() {
       mapfile -t COMPREPLY < <(compgen -W "--preset -p --pool --mount --disks-base --branch-subdir --user --strategy -s --colocate-depth --replication --priority --rebalance-scope --force --list-presets --simulate --dry-run --help" -- "${cur}")
       ;;
     pool)
-      mapfile -t COMPREPLY < <(compgen -W "status init setup hot-add hot-remove cordon uncordon drain remove-disk reconcile stage-add stage-remove mirror-add mirror-remove import ${pools} --all --disks-base --label-prefix --ext4-args --force --ttl --min-free --high-water --low-water --backfill-age --backfill-max-pct --skip-flush --skip-drain --transient --mode --max-delete-pct --stale-after --include --require-mount --plan --full-scan --force-prune --json --simulate --dry-run --help" -- "${cur}")
+      mapfile -t COMPREPLY < <(compgen -W "status init setup hot-add hot-remove cordon uncordon drain remove-disk reconcile stage-add stage-remove mirror-add mirror-remove import ${pools} --all --disks-base --label-prefix --filesystem --fs --mkfs-args --ext4-args --force --ttl --min-free --high-water --low-water --backfill-age --backfill-max-pct --skip-flush --skip-drain --transient --mode --max-delete-pct --stale-after --include --require-mount --plan --full-scan --force-prune --json --simulate --dry-run --help" -- "${cur}")
       ;;
     config)
       if [[ " ${COMP_WORDS[*]} " == *" migrate "* && "${cur}" != -* ]]; then

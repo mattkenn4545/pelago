@@ -12,6 +12,7 @@ import sys
 import tempfile
 import types
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -43,6 +44,7 @@ from pelago.ctl import (
 )
 from pelago.models import (
     BalanceStrategy,
+    DiskFilesystem,
     DiskSpec,
     DiskState,
     IntegrityConfig,
@@ -61,10 +63,12 @@ from pelago.models import (
 )
 from pelago.scanner import scan_branch_units_cached
 from pelago.setup import (
+    _lock_unmounted_dir,
     ensure_timer_enabled,
     render_disk_mount_unit,
     render_vault_mount_unit,
     run_setup_cli,
+    setup_pool,
     sync_vault_live_options,
 )
 from pelago.state_db import CatalogEntry, DirCacheEntry, LogSilenceState, VaultStateDB
@@ -2161,3 +2165,329 @@ class DbCliAndIntegrityStatusTests(unittest.TestCase):
                 self.assertIn("[DB-ERROR] media:", pool_txt)
                 self.assertIn("Integrity  :", pool_txt)
                 self.assertIn("[INTEGRITY-OVERDUE]", pool_txt)
+
+
+class OptionAAndXfsTests(unittest.TestCase):
+    def test_render_disk_and_vault_mount_units_xfs_and_unmanaged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = _setup_env(tmp)
+            root = Path(tmp)
+            unit_dir = Path(env["PELAGO_SYSTEMD_UNIT_DIR"])
+
+            ext4_u = render_disk_mount_unit(
+                "mainpool",
+                "01",
+                "ata-E1",
+                "pelago-main-01",
+                "/mnt/main/disk01",
+                filesystem="ext4",
+                unit_dir=unit_dir,
+            )
+            ext4_txt = ext4_u.read_text(encoding="utf-8")
+            self.assertIn("What=/dev/disk/by-label/pelago-main-01", ext4_txt)
+            self.assertIn("Type=ext4", ext4_txt)
+            self.assertIn("nodiratime", ext4_txt)
+
+            xfs_u = render_disk_mount_unit(
+                "xpool",
+                "01",
+                "ata-X1",
+                "pelago-xpool-01",
+                "/mnt/xpool/disk01",
+                filesystem=DiskFilesystem.XFS,
+                unit_dir=unit_dir,
+            )
+            xfs_txt = xfs_u.read_text(encoding="utf-8")
+            self.assertIn("What=/dev/disk/by-partlabel/pelago-xpool-01", xfs_txt)
+            self.assertIn("Type=xfs", xfs_txt)
+            self.assertIn("Options=noatime,nofail,x-systemd.device-timeout=12s", xfs_txt)
+
+            with mock.patch.dict(os.environ, env, clear=False):
+                pcfg = PoolConfig(
+                    name="mixpool",
+                    disk_mount_base=str(root / "mnt" / "disks"),
+                    disk_label_prefix="pelago-mix-",
+                    disks=(
+                        DiskSpec(slot="01", device="/dev/disk/by-id/ata-M1", managed=True),
+                        DiskSpec(
+                            slot="02",
+                            managed=False,
+                            mount_path=str(root / "mnt" / "external_btrfs"),
+                        ),
+                    ),
+                    conf_path=str(Path(env["PELAGO_POOL_DIR"]) / "mixpool.toml"),
+                )
+                vcfg = VaultConfig(
+                    name="media",
+                    mount=str(root / "mnt" / "media"),
+                    pool="mixpool",
+                    pool_config=pcfg,
+                    branch_subdir="media",
+                )
+                v_u = render_vault_mount_unit(vcfg, unit_dir=unit_dir)
+                v_txt = v_u.read_text(encoding="utf-8")
+                self.assertIn(f"{root}/mnt/disks/disk01/media=RW", v_txt)
+                self.assertIn(f"{root}/mnt/external_btrfs/media=RW", v_txt)
+                self.assertIn("Wants=", v_txt)
+                wants_line = next(ln for ln in v_txt.splitlines() if ln.startswith("Wants="))
+                self.assertIn("disk01.mount", wants_line)
+                self.assertNotIn("external_btrfs", wants_line)
+                self.assertIn("After=local-fs.target", v_txt)
+                self.assertNotIn("RequiresMountsFor=", v_txt)
+
+    def test_setup_xfs_and_unmanaged_and_chattr_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = _setup_env(td)
+            root = Path(td)
+            unit_dir = Path(env["PELAGO_SYSTEMD_UNIT_DIR"])
+            pdir = Path(env["PELAGO_POOL_DIR"])
+
+            # Verify _lock_unmounted_dir falls back to 0o555 when chattr +i is unsupported
+            lock_dir = root / "lock_target"
+
+            class _NoChattrBackend(TestBackend):
+                def is_mounted(self, path: str | Path) -> bool:
+                    return False
+
+                def run_command(self, args: list[str], *, check: bool = False, capture_output: bool = True):  # type: ignore[override]
+                    if args and args[0] == "chattr" and "+i" in args:
+                        return subprocess.CompletedProcess(args, 1, "", "Operation not supported")
+                    return subprocess.CompletedProcess(args, 0, "", "")
+
+            _lock_unmounted_dir(str(lock_dir), _NoChattrBackend())
+            self.assertEqual(os.stat(lock_dir).st_mode & 0o777, 0o555)
+            os.chmod(lock_dir, 0o755)
+
+            ext_dir = root / "ext_btrfs"
+            ext_dir.mkdir(parents=True)
+            recorded_cmds: list[list[str]] = []
+
+            class _SetupMockBackend(TestBackend):
+                def __init__(self, *, non_posix_ext: bool = False) -> None:
+                    super().__init__()
+                    self.non_posix_ext = non_posix_ext
+
+                def is_non_posix(self, path: str | Path) -> bool:
+                    if str(path).rstrip("/") == str(ext_dir):
+                        return self.non_posix_ext
+                    return False
+
+                def get_fstype(self, path: str | Path) -> str:
+                    if str(path).rstrip("/") == str(ext_dir):
+                        return "exfat" if self.non_posix_ext else "btrfs"
+                    return "xfs"
+
+                def run_command(self, args: list[str], *, check: bool = False, capture_output: bool = True):  # type: ignore[override]
+                    recorded_cmds.append(list(args))
+                    return subprocess.CompletedProcess(args, 0, "", "")
+
+            pcfg = PoolConfig(
+                name="xpool",
+                disk_mount_base=str(root / "xpool-disks"),
+                disk_label_prefix="pelago-xpool-",
+                filesystem=DiskFilesystem.XFS,
+                mkfs_args=("-m", "crc=1"),
+                disks=(
+                    DiskSpec(slot="01", device="/dev/disk/by-id/ata-XFS1", managed=True),
+                    DiskSpec(slot="02", managed=False, mount_path=str(ext_dir)),
+                ),
+                conf_path=str(pdir / "xpool.toml"),
+            )
+            with mock.patch.dict(os.environ, env, clear=False):
+                save_pool_config(pcfg)
+
+                import stat as _stat
+
+                fake_blk = os.stat_result((_stat.S_IFBLK | 0o660, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+                real_stat = os.stat
+                real_exists = os.path.exists
+
+                def _fake_stat(path: str | Path, *a: object, **kw: object) -> os.stat_result:
+                    if str(path) == "/dev/disk/by-id/ata-XFS1":
+                        return fake_blk
+                    return real_stat(path, *a, **kw)  # type: ignore[arg-type]
+
+                def _fake_exists(path: str | Path) -> bool:
+                    if str(path) == "/dev/disk/by-id/ata-XFS1":
+                        return True
+                    return real_exists(path)
+
+                with (
+                    mock.patch("pelago.setup.os.stat", side_effect=_fake_stat),
+                    mock.patch("pelago.setup.os.path.exists", side_effect=_fake_exists),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    rc = setup_pool(
+                        "xpool",
+                        backend=_SetupMockBackend(non_posix_ext=False),
+                        pool_dir=pdir,
+                        unit_dir=unit_dir,
+                    )
+                self.assertEqual(rc, 0)
+                self.assertTrue(any(c[:2] == ["parted", "-s"] and "xfs" in c and "name" in c for c in recorded_cmds))
+                mkfs_xfs_cmds = [c for c in recorded_cmds if c and c[0] == "mkfs.xfs"]
+                self.assertEqual(len(mkfs_xfs_cmds), 1)
+                self.assertIn("-L", mkfs_xfs_cmds[0])
+                l_idx = mkfs_xfs_cmds[0].index("-L")
+                self.assertEqual(mkfs_xfs_cmds[0][l_idx + 1], "pelago-xpool")
+                self.assertEqual(len(list(unit_dir.glob("*.mount"))), 1)
+
+                # Non-POSIX unmanaged disk must be rejected cleanly
+                err_buf = io.StringIO()
+                with (
+                    mock.patch("pelago.setup.os.stat", side_effect=_fake_stat),
+                    mock.patch("pelago.setup.os.path.exists", side_effect=_fake_exists),
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(err_buf),
+                ):
+                    rc_bad = setup_pool(
+                        "xpool",
+                        backend=_SetupMockBackend(non_posix_ext=True),
+                        pool_dir=pdir,
+                        unit_dir=unit_dir,
+                    )
+                self.assertEqual(rc_bad, 1)
+                self.assertIn("non-POSIX", err_buf.getvalue())
+
+    def test_pool_init_xfs_flags_and_unmanaged_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env = _setup_env(td)
+            root = Path(td)
+            pdir = Path(env["PELAGO_POOL_DIR"])
+            cdir = Path(env["PELAGO_CONF_DIR"])
+            with mock.patch.dict(os.environ, env, clear=False):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(
+                        run_pool_cli(
+                            ["init", "xpool", "--filesystem", "xfs", "--mkfs-args", "-m crc=1"]
+                        ),
+                        0,
+                    )
+                loaded = load_pool_config("xpool", pool_dir=pdir)
+                self.assertEqual(loaded.filesystem, DiskFilesystem.XFS)
+                self.assertEqual(loaded.mkfs_args, ("-m", "crc=1"))
+
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(
+                        run_pool_cli(
+                            ["init", "badx", "--filesystem", "xfs", "--ext4-args", "-m 0"]
+                        ),
+                        1,
+                    )
+
+                ext_dir = root / "ext_drive"
+                (ext_dir / "media").mkdir(parents=True)
+                d1_dir = root / "disks" / "disk01"
+                (d1_dir / "media").mkdir(parents=True)
+                v_mnt = root / "mnt" / "media"
+                v_mnt.mkdir(parents=True)
+
+                mix_p = PoolConfig(
+                    name="mix",
+                    disk_mount_base=str(root / "disks"),
+                    disk_label_prefix="pelago-mix-",
+                    disks=(
+                        DiskSpec(slot="01", device="/dev/disk/by-id/ata-1", managed=True),
+                        DiskSpec(slot="02", managed=False, mount_path=str(ext_dir)),
+                    ),
+                    conf_path=str(pdir / "mix.toml"),
+                )
+                save_pool_config(mix_p)
+                mix_v = VaultConfig(
+                    name="media",
+                    mount=str(v_mnt),
+                    pool="mix",
+                    pool_config=mix_p,
+                    branch_subdir="media",
+                    conf_path=str(cdir / "media.toml"),
+                )
+                save_vault_config(mix_v)
+
+                backend = TestBackend()
+                pst = collect_pool_status("mix", backend=backend)
+                self.assertFalse(pst["disks"][1]["managed"])
+                self.assertEqual(pst["disks"][1]["mount_path"], str(ext_dir))
+
+                vst = collect_vault_status("media", backend=backend)
+                d2_drv = next(d for d in vst["drives"] if d["name"] == "disk02")
+                self.assertFalse(d2_drv["managed"])
+                self.assertEqual(d2_drv["path"], str(ext_dir))
+
+                # Unmanaged hot-remove / hot-add / remove-disk --skip-drain must never stop/umount/chattr ext_dir
+                recorded_sys: list[list[str]] = []
+                recorded_cmd: list[list[str]] = []
+
+                class _LifecycleBackend(TestBackend):
+                    def systemctl(self, args, *, check=False):  # type: ignore[override]
+                        recorded_sys.append(list(args))
+                        return subprocess.CompletedProcess(["systemctl", *args], 0, "", "")
+
+                    def run_command(self, args, *, check=False, capture_output=True):  # type: ignore[override]
+                        recorded_cmd.append(list(args))
+                        return subprocess.CompletedProcess(args, 0, "", "")
+
+                lc_backend = _LifecycleBackend()
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(
+                        run_pool_cli(["hot-remove", "mix", "disk02"], backend=lc_backend), 0
+                    )
+                    self.assertEqual(
+                        run_pool_cli(["hot-add", "mix", "disk02"], backend=lc_backend), 0
+                    )
+                    self.assertEqual(
+                        run_pool_cli(["cordon", "mix", "disk02"], backend=lc_backend), 0
+                    )
+                    self.assertEqual(
+                        run_pool_cli(
+                            ["remove-disk", "mix", "disk02", "--skip-drain"], backend=lc_backend
+                        ),
+                        0,
+                    )
+                self.assertEqual(
+                    [c for c in recorded_cmd if c and c[0] in ("umount", "chattr")], []
+                )
+                self.assertFalse(
+                    any("ext_drive" in " ".join(c) and c[0] in ("stop", "disable") for c in recorded_sys)
+                )
+                self.assertEqual([d.slot for d in load_pool_config("mix", pool_dir=pdir).disks], ["01"])
+
+                # Also verify reconcile._finalize_removing_disk leaves unmanaged mount untouched
+                from pelago.models import PoolSnapshot
+                from pelago.reconcile import _VaultLogger, _finalize_removing_disk
+
+                mix_rem = replace(
+                    mix_p,
+                    disks=(
+                        mix_p.disks[0],
+                        replace(mix_p.disks[1], state=DiskState.REMOVING),
+                    ),
+                )
+                save_pool_config(mix_rem)
+                snap_rem = PoolSnapshot(pool_name="mix")
+                rec_sys2: list[list[str]] = []
+                rec_cmd2: list[list[str]] = []
+
+                class _FinBackend(TestBackend):
+                    @property
+                    def is_test_mode(self) -> bool:
+                        return False
+
+                    def is_mounted(self, path: str | Path) -> bool:
+                        return os.path.isdir(path)
+
+                    def systemctl(self, args, *, check=False):  # type: ignore[override]
+                        rec_sys2.append(list(args))
+                        return subprocess.CompletedProcess(["systemctl", *args], 0, "", "")
+
+                    def run_command(self, args, *, check=False, capture_output=True):  # type: ignore[override]
+                        rec_cmd2.append(list(args))
+                        return subprocess.CompletedProcess(args, 0, "", "")
+
+                fin_be = _FinBackend()
+                v_logger = _VaultLogger(mix_v, fin_be, None, simulate=False, verbose=False)
+                updated_fin = _finalize_removing_disk(
+                    mix_rem, mix_rem.disks[1], [mix_v], snap_rem, fin_be, v_logger
+                )
+                self.assertEqual([d.slot for d in updated_fin.disks], ["01"])
+                self.assertEqual(rec_sys2, [["daemon-reload"]])
+                self.assertEqual(rec_cmd2, [])

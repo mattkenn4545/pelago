@@ -20,11 +20,13 @@ Depends:
  systemd,
  ${misc:Depends}
 Suggests:
- pelago-chia
+ pelago-chia,
+ xfsprogs
 Description: multi-vault JBOD union manager and split-level free-space equalizer
  Pelago provisions, mounts, migrates, and reconciles multi-drive
  JBOD vaults (with optional per-vault file-level replication) backed by
- independent ext4 filesystems pooled under mergerfs.
+ independent POSIX filesystems (ext4 default, optional managed xfs, or
+ pre-mounted drives) pooled under mergerfs.
  Losing any single physical drive loses only the data stored on that drive
  while keeping the remaining namespace mounted and accessible across reboots.
  .

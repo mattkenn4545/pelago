@@ -1,4 +1,4 @@
-.TH PELAGO 1 "November 2026" "pelago 0.8.0" "User Commands"
+.TH PELAGO 1 "November 2026" "pelago 0.9.0" "User Commands"
 .SH NAME
 pelago \- multi-vault JBOD union manager and split-level free-space equalizer
 .SH SYNOPSIS
@@ -10,7 +10,8 @@ pelago \- multi-vault JBOD union manager and split-level free-space equalizer
 .SH DESCRIPTION
 \fBpelago\fR provisions, mounts, migrates, and reconciles multi-drive
 \fBmergerfs\fR JBOD vaults (with optional per-vault file-level replication)
-backed by independent \fBext4\fR filesystems.
+backed by independent POSIX filesystems (\fBext4\fR default, optional managed
+\fBxfs\fR, or pre-mounted unmanaged drives).
 Implemented in standard-library Python 3.11+, \fBpelago\fR requires no external
 \fBattr\fR, \fBrsync\fR, or \fBscreen\fR tools and preserves fault isolation:
 losing any single drive loses only the data stored on that drive while keeping
@@ -57,8 +58,8 @@ for file-level 3-way mirroring across distinct drives, automatically translating
 into underlying mount policies and background reconciliation.
 .TP
 .B setup \fR[\fIvault\fR] [\fB\-\-skip\-fail\-test\fR]
-Verify hardware IDs and SMART health, partition and format uninitialized drives,
-lock unmounted mountpoints (\fBchattr +i\fR), render systemd \fI.mount\fR units,
+Verify hardware IDs and SMART health, partition and format uninitialized managed drives (\fBext4\fR or \fBxfs\fR, or verify pre-mounted unmanaged POSIX drives when \fBmanaged = false\fR),
+lock unmounted managed mountpoints (\fBchattr +i\fR with \fB0555\fR fallback), render systemd \fI.mount\fR units,
 sync live \fBmergerfs\fR xattrs, mirror spanning directories across branches, and
 enable \fBpelago\-pool\-reconcile@\fIpool\fB.timer\fR (for pooled vaults) or
 \fBpelago\-reconcile@\fIvault\fB.timer\fR (for standalone vaults).
@@ -185,7 +186,7 @@ Flush remaining staged units into the vault pool (unless \fB\-\-skip\-flush\fR i
 Manually evict warm staging files after re\-verifying SQLite catalog signatures, \fBF_SETLEASE\fR / \fB/proc\fR open\-writer checks, and live HDD replica counts (refusing to delete any un\-backed, dirty, or open files).
 .TP
 .B pool \fIsubcommand\fR [\fIargs\fR]
-Manage shared physical backing-drive pools in \fI/etc/pelago/pools.d/<pool>.toml\fR (\fBstatus\fR, \fBinit\fR, \fBsetup\fR, \fBhot\-add\fR, \fBhot\-remove\fR, \fBcordon\fR, \fBuncordon\fR, \fBdrain\fR, \fBremove\-disk\fR, \fBreconcile\fR, \fBstage\-add\fR, \fBstage\-remove\fR, \fBmirror\-add\fR, \fBmirror\-remove\fR, \fBimport\fR). \fBpelago pool reconcile\fR [\fB\-\-plan\fR] [\fB\-\-full\-scan\fR] [\fB\-\-force\-prune\fR] [\fB\-\-json\fR] executes one priority-ordered pass across all member vaults using a single shared \fBPoolSnapshot\fR and pool lock (isolating per-vault SQLite \fB[DB\-ERROR]\fR failures so healthy vaults still reconcile, and running autonomous \fB[integrity]\fR passes after releasing the pool lock). Pool\-wide staging (\fB[[staging]]\fR) applies by default to \fBreplication <= 1\fR vaults (\fBuse_pool_staging = "auto"\fR) and is opt\-in for \fBreplication > 1\fR vaults. Pool\-wide mirrors (\fB[[mirrors]]\fR) apply by default to \fBreplication >= 1\fR vaults (\fBuse_pool_mirror = "auto"\fR) and sync each vault into \fI<path>/<branch_subdir>\fR. \fBpelago pool status\fR surfaces \fB[DB\-ERROR]\fR, \fB[INTEGRITY\-OVERDUE]\fR, \fB[INTEGRITY\-BUDGET]\fR, and aggregate \fB[CONFLICTS]\fR (\fBopen_conflicts\fR) across member vaults.
+Manage shared physical backing-drive pools in \fI/etc/pelago/pools.d/<pool>.toml\fR (\fBstatus\fR, \fBinit\fR [\fB\-\-filesystem\fR \fIext4\fR|\fIxfs\fR] [\fB\-\-mkfs\-args\fR \fIargs\fR], \fBsetup\fR, \fBhot\-add\fR, \fBhot\-remove\fR, \fBcordon\fR, \fBuncordon\fR, \fBdrain\fR, \fBremove\-disk\fR, \fBreconcile\fR, \fBstage\-add\fR, \fBstage\-remove\fR, \fBmirror\-add\fR, \fBmirror\-remove\fR, \fBimport\fR). Unmanaged pre-mounted POSIX drives can also be attached via \fB[[disks]]\fR with \fBmanaged = false\fR (and optional \fBmount_path\fR). \fBpelago pool reconcile\fR [\fB\-\-plan\fR] [\fB\-\-full\-scan\fR] [\fB\-\-force\-prune\fR] [\fB\-\-json\fR] executes one priority-ordered pass across all member vaults using a single shared \fBPoolSnapshot\fR and pool lock (isolating per-vault SQLite \fB[DB\-ERROR]\fR failures so healthy vaults still reconcile, and running autonomous \fB[integrity]\fR passes after releasing the pool lock). Pool\-wide staging (\fB[[staging]]\fR) applies by default to \fBreplication <= 1\fR vaults (\fBuse_pool_staging = "auto"\fR) and is opt\-in for \fBreplication > 1\fR vaults. Pool\-wide mirrors (\fB[[mirrors]]\fR) apply by default to \fBreplication >= 1\fR vaults (\fBuse_pool_mirror = "auto"\fR) and sync each vault into \fI<path>/<branch_subdir>\fR. \fBpelago pool status\fR surfaces \fB[DB\-ERROR]\fR, \fB[INTEGRITY\-OVERDUE]\fR, \fB[INTEGRITY\-BUDGET]\fR, and aggregate \fB[CONFLICTS]\fR (\fBopen_conflicts\fR) across member vaults.
 .TP
 .B config migrate \fR[\fB\-\-all\fR | \fIpath\fR...] [\fB\-\-dry\-run\fR] [\fB\-\-quiet\fR] [\fB\-\-overwrite\fR] [\fB\-\-json\fR]
 Inertly convert legacy 0.5.x Bash \fI.conf\fR pool and vault configurations into \fI.toml\fR files without executing shell code, retaining originals as \fI*.conf.bak\fR.
